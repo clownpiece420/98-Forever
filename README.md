@@ -30,38 +30,44 @@ Boot directly into **Windows 98 SE (`4.10.2222A`)** on modern bare-metal x86_64 
 
 Authentic Microsoft DirectX DLLs (`ddraw.dll`, `d3dim700.dll`, `d3d8.dll`) run directly on our native `viogpudd.dll` VirGL HAL — **no DX8→DX9 wrapper DLLs**.
 
-### DirectDraw & DirectX 1–6
-- **Supported:** `DDHAL` 2D blits (`Blt32` color-key/stretch/`IDirectDrawClipper`), `Flip32`, `Lock32`, `WaitForVerticalBlank`, 8-bit `IDirectDrawPalette`, `DDIGammaRamp`, BT.601 YUV FourCC blits (`YUY2`, `UYVY`, `YV12`, `I420`, `IYUV`), legacy DX5/DX6 render-state aliases (`WRAPU/V`, `BORDERCOLOR`, `MIPMAPLODBIAS`), `D3DFILL_POINT`, `COLORKEYBLENDENABLE`, `LASTPIXEL`, per-pixel Z/W table fog, and runtime-translated pre-DP2 `ExecuteBuffer` paths.
-- **Left to implement:**
+| API | Features Implemented | Tested |
+|---|---|---|
+| **DirectDraw / DX1–6** | **11 / 15** (73%) | `ddtest`, `shakec`, `shaked3d` |
+| **DirectX 7 (HW T&L)** | **14 / 16** (88%) | **3DMark2000**, `shakedb`, `shaked3d` |
+| **DirectX 8 / 8.1** | **16 / 18** (89%) | **3DMark2001 SE**, **Halo CE**, **Touhou 7**, `shaked8` |
+| **DirectX 9 / OpenGL** | **0** (Planned) | — |
+
+<details>
+<summary><b>DirectX feature checklist & remaining functions</b></summary>
+
+#### DirectDraw & DirectX 1–6 (11 / 15)
+- **Implemented (11):** `Blt32` (colorkey/stretch/`IDirectDrawClipper`), `Flip32`, `Lock32`, `WaitForVerticalBlank`, 8-bit `IDirectDrawPalette`, `DDIGammaRamp`, BT.601 YUV FourCC blits (`YUY2`/`UYVY`/`YV12`/`I420`/`IYUV`), legacy DX5/DX6 RS aliases (`WRAPU/V`, `BORDERCOLOR`, `MIPMAPLODBIAS`), `D3DFILL_POINT`, `COLORKEYBLENDENABLE` + `LASTPIXEL`, per-pixel Z/W table fog & pre-DP2 `ExecuteBuffer` path.
+- **Left to implement (4):**
   - Hardware video overlays (`DDSCAPS_OVERLAY` / `UpdateOverlay32`)
   - Native W-buffer depth storage (`D3DPRASTERCAPS_WBUFFER`; currently Z-buffered with W-fog)
-  - `D3DRENDERSTATE_STIPPLEDALPHA`, `D3DRENDERSTATE_EDGEANTIALIAS`
-- **Tested:** `ddtest`, `shaked3d` (14/14 PASS), `shakec` (8/8 PASS — windowed clipper & YUV FourCC).
+  - `D3DRENDERSTATE_STIPPLEDALPHA`
+  - `D3DRENDERSTATE_EDGEANTIALIAS`
 
-### DirectX 7 (`D3D7` Hardware T&L)
-- **Supported:** Full GPU-side Hardware T&L (`vs_cache[256]` TGSI generator: 4-matrix vertex blending, 8 Directional/Point/Spot lights with Blinn-Phong specular, TexGen, 6 hardware user clip planes), O(1) persistent 64 MB VRAM static VB/IB pool, 8-stage multi-texturing, 6-face cubemaps, EMBM (`V8U8`, `L6V5U5`, `X8L8V8U8`), GPU Render-to-Texture (2D, mipmapped, dynamic cubemap RTT with `Z24S8` preservation), `StateBlocks`, 16× anisotropic filtering, `DXT1`–`DXT5`, 8-bit palettized textures, zero-readback fullscreen 3D flip.
-- **Left to implement:**
+#### DirectX 7 — Hardware T&L (14 / 16)
+- **Implemented (14):** GPU Hardware T&L (`vs_cache[256]` TGSI generator: 4-matrix skinning, 8 lights, Blinn-Phong specular, TexGen), 6 hardware user clip planes, persistent 64 MB VRAM static VB/IB pool, 8-stage multi-texturing, 6-face cubemaps, EMBM (`V8U8`/`L6V5U5`/`X8L8V8U8`), GPU RTT (2D/mipmapped/dynamic cubemap + `Z24S8`), `StateBlocks`, 16× anisotropic filtering, `DXT1`–`DXT5`, 8-bit palettized textures, `BORDER` + `MIPMAPLODBIAS`, `WRAP0..7`, zero-readback fullscreen 3D flip.
+- **Left to implement (2):**
   - Hardware MSAA / FSAA (`D3DRS_MULTISAMPLEANTIALIAS`)
   - Hardware resource priority hints (`D3DDP2OP_SETPRIORITY`)
-- **Tested:**
-  - **3DMark2000 Pro** — **34,111** 3D marks (22/22 tests, 1024×768×16 HW T&L, 2,193 FPS EMBM, 0 VirGL errors)
-  - `shakedb` (8/8 PASS), `shaked3d` (14/14 PASS)
+- **Benchmark:** **3DMark2000 Pro** — 34,111 3D marks (22/22 tests, 1024×768×16 HW T&L).
 
-### DirectX 8 / 8.1 (Native `d3d8.dll` HAL)
-- **Supported:** Full `GetDriverInfo2` (`D3DCAPS8`, 30+ `D3DFORMAT` entries including `D15S1`, `D24X4S4`, `Q8W8V8U8`, `V16U16`, `W11V11U10`, `A2B10G10R10`, `G16R16`, uncapped `PRESENT_INTERVAL_IMMEDIATE`), 16 hardware vertex streams (`D3DVSD_*`), 16/32-bit HW index buffers, **native `vs_1_1` → TGSI compiler** (all opcodes, 96 constants, `a0.x` relative indexing, `DCL`/`DEF`, user clip planes), **native `ps_1_0`..`ps_1_4` → TGSI compiler** (co-issue, `phase`, `texbem`/`texm3x3*`/`texkill`/`texdepth`, signed bump decode, 2,048-shader pool), hardware point sprites (`MaxPointSize=64`), 16-matrix indexed vertex blending & tweening, 3D volume textures (`VOLUMEBLT`/`ADDDIRTYBOX`), `COLORWRITEENABLE`, `BLENDOP` (`ADD`/`SUB`/`REVSUB`/`MIN`/`MAX`), `MULTIPLYADD`/`LERP`/`D3DTA_TEMP`, `BUFFERBLT`, zero-readback `D3DSWAPEFFECT_COPY` fullscreen present.
-- **Left to implement:**
+#### DirectX 8 / 8.1 — Native `d3d8.dll` HAL (16 / 18)
+- **Implemented (16):** `GetDriverInfo2` (`D3DCAPS8`, 30+ `D3DFORMAT`s, uncapped `PRESENT_INTERVAL_IMMEDIATE`), 16 HW vertex streams (`D3DVSD_*`), 16/32-bit HW index buffers, native `vs_1_1` → TGSI compiler (all opcodes, 96 constants, `a0.x` relative indexing, `DCL`/`DEF`, clip planes), native `ps_1_0`..`ps_1_4` → TGSI compiler (co-issue, `phase`, `texbem`/`texm3x3*`/`texkill`/`texdepth`, 2,048-shader pool), HW point sprites (`MaxPointSize=64`), 16-matrix indexed vertex blending & tweening, 3D volume textures (`VOLUMEBLT`/`ADDDIRTYBOX`), `COLORWRITEENABLE`, `BLENDOP` (`ADD`/`SUB`/`REVSUB`/`MIN`/`MAX`), `MULTIPLYADD`/`LERP`/`D3DTA_TEMP`, `BUFFERBLT`, signed bump/normal formats (`Q8W8V8U8`/`V16U16`/`W11V11U10`), extended formats (`A2B10G10R10`/`G16R16`/`D15S1`/`D24X4S4`), `DDIGammaRamp`, zero-readback `D3DSWAPEFFECT_COPY` fullscreen present.
+- **Left to implement (2):**
   - Higher-order surface tessellation (`D3DDP2OP_DRAWRECTPATCH`, `D3DDP2OP_DRAWTRIPATCH`, `D3DRS_PATCHSEGMENTS` / N-Patches — currently safely parsed and skipped)
   - Hardware MSAA (`D3DRS_MULTISAMPLEANTIALIAS`, `D3DRS_MULTISAMPLEMASK`)
-- **Tested:**
-  - **3DMark2001 SE Pro** — **38,184** 3D marks (21/21 tests, 1024×768×32 DXTC HW T&L, Nature @ 562 FPS peak, 0 VirGL errors)
-  - **Halo: Combat Evolved** — Playable with active camo & `ps_1_1..1_4` shaders intact
-  - **Touhou 7: Perfect Cherry Blossom** — 60.0 FPS locked fullscreen & windowed (authentic `d3d8.dll`, zero wrappers)
-  - `shaked8` (12/12 PASS)
+- **Benchmarks & Games:** **3DMark2001 SE** — 38,184 3D marks (21/21 tests, Nature @ 562 FPS peak); **Halo CE**; **Touhou 7** (60.0 FPS locked).
 
-### DirectX 9 & OpenGL
+#### DirectX 9 & OpenGL (Planned)
 - **Left to implement:**
   - Native DirectX 9.0c DDI (`D3DGDI2_TYPE_GETD3DCAPS9`, `vs_2_0`/`vs_3_0`, `ps_2_0`/`ps_3_0`, MRT, occlusion queries `D3DDP2OP_CREATEQUERY`/`ISSUEQUERY`)
   - VirGL-backed Win98 `opengl32.dll` ICD
+
+</details>
 
 ---
 
