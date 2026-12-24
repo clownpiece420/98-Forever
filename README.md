@@ -79,6 +79,7 @@ Authentic Microsoft DirectX DLLs (`ddraw.dll`, `d3dim700.dll`, `d3d8.dll`) run d
 ### Hardware Requirements
 - **Windows 98 SE only:** Dual-core x86_64 CPU (VT-x / AMD-V), **4 GB RAM** *(limit Win98 guest RAM to **1–2 GB** on 4 GB hosts so Linux, Xorg, and VirGL have headroom)*, GPU with OpenGL/Mesa or NVIDIA drivers. Developed and tuned on a dual-core Celeron.
 - **Windows 98 SE + Stage-3 Linux apps (Steam/Proton, Chromium, Discord):** **Quad-core+ CPU** and **8 GB+ RAM** *(16 GB recommended if running modern games + browser/Discord alongside a 3 GB Win98 guest)*.
+- *Note: RAM allocated to Windows 98 SE stays dedicated to the guest for the duration of the session (not dynamically reclaimed by Linux).*
 
 > **Media & Legal Note:** Microsoft Windows 98 SE is proprietary and is **not** included in this repository or any builds. Bring your own **original, unmodified Microsoft Windows 98 Second Edition Full** CD/ISO (Retail Full or bootable OEM Full — custom, slipstreamed, Upgrade, or First Edition ISOs are out of scope).
 
