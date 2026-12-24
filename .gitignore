@@ -46,6 +46,9 @@ drivers/portal98/win98-fuse
 drivers/portal98/*-protocol.c
 drivers/portal98/*-server-protocol.h
 
+# Internal working roadmaps / scratch notes
+TODO*.txt
+
 # Python & OS clutter
 __pycache__/
 *.pyc
