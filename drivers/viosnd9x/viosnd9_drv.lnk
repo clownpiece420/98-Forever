@@ -1,0 +1,32 @@
+# viosnd9_drv.lnk - Open Watcom wlink script for 16-bit Win98SE WaveOut Driver (NE DLL)
+format windows dll
+option quiet
+option map=viosnd9_drv.map
+option nodefaultlibs
+option modname='VIOSND9'
+option description 'Win98SE Native VirtIO-Sound 1.0 WaveOut Driver'
+option heapsize=1024
+option stack=0
+option start=LIBENTRY
+name viosnd9.drv
+
+file drv_thunks.obj
+file viosnd9_drv.obj
+
+segment CLASS 'CODE' PRELOAD FIXED SHARED
+segment CLASS 'DATA' PRELOAD FIXED SHARED
+
+# Win16 KERNEL / USER / MMSYSTEM imports (verified against Win98SE system binaries)
+import GETSELECTORBASE  KERNEL.186
+import DEFDRIVERPROC    USER.255
+import DRIVERCALLBACK   MMSYSTEM.31
+import TIMESETEVENT     MMSYSTEM.602
+import TIMEKILLEVENT    MMSYSTEM.603
+import TIMEBEGINPERIOD  MMSYSTEM.605
+import TIMEENDPERIOD    MMSYSTEM.606
+
+# Standard Win98 MMSYSTEM WaveOut + Mixer Driver exports
+export WEP.1
+export DRIVERPROC.2
+export WODMESSAGE.3
+export MXDMESSAGE.4

@@ -1,0 +1,44 @@
+; viofs9.inf - Windows 98 SE Pure VirtIO-9P Native Host Filesystem Driver
+[Version]
+Signature="$CHICAGO$"
+Class=System
+ClassGUID={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Mfg%
+DriverVer=12/21/2026,4.00.0001
+
+[Manufacturer]
+%Mfg%=VirtIOFS
+
+[VirtIOFS]
+%VirtIOFS.DeviceDesc%=VioFS9_Install, PCI\VEN_1AF4&DEV_1049
+%VirtIOFS.DeviceDesc%=VioFS9_Install, PCI\VEN_1AF4&DEV_1009
+
+[VioFS9_Install]
+CopyFiles=VioFS9_CopySys
+AddReg=VioFS9_AddReg
+UpdateInis=VioFS9_UpdateIni
+
+[VioFS9_CopySys]
+viofs9.vxd
+
+[VioFS9_AddReg]
+HKR,,DevLoader,,*vmm
+HKR,,DriverDesc,,%VirtIOFS.DeviceDesc%
+HKLM,"System\CurrentControlSet\Services\VxD\VIOFS9","StaticVxD",0,"viofs9.vxd"
+HKLM,"System\CurrentControlSet\Services\VxD\VIOFS9","Start",1,00
+
+[VioFS9_UpdateIni]
+system.ini,386Enh,,"device=viofs9.vxd"
+
+[DestinationDirs]
+VioFS9_CopySys=11
+
+[SourceDisksNames]
+1="Windows 98 SE VirtIO-9P Driver Disk",,0
+
+[SourceDisksFiles]
+viofs9.vxd=1
+
+[Strings]
+Mfg="Win98SE Pure-VirtIO Lab"
+VirtIOFS.DeviceDesc="VirtIO-9P Native Linux Filesystem Bridge (L:\)"

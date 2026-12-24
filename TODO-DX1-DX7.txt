@@ -1,0 +1,221 @@
+================================================================================
+  Win98SE Pure-VirtIO Graphics Stack — DX1-DX7 Driver TODO & Game Test Suite
+================================================================================
+Driver:    drivers/viogpu9x/ (viogpu9.vxd, viogpu9.drv, viogpudd.dll)
+Backend:   Host GTX 1080 Ti via QEMU virtio-gpu-gl + VirGL (TGSI -> GLSL)
+Baseline:  3DMark2000 Pro Default (1024x768x16, D3D HW T&L) completes all 22
+           tests cleanly (cold boot, zero VirGL errors, zero reaps):
+             - CPU T&L baseline: 2,225-2,733 3D marks (~17 FPS HighPoly 8L)
+             - GPU T&L + IBO + Inline Writes + Tear-Free Front Scanout:
+               15,090 3D marks (5.5x speedup!), 22.8M tris/s (1L) / 21.0M tris/s (8L),
+               327 FPS Helicopter Low, 307 FPS Adventure Low, 310 FPS Emboss 3-pass,
+               8.5 GTexels/s Multi-Tex Fill Rate.
+             - Hardening Pass + Track A (O(1) Hash + Static GPU VB Pool + PAL8/Legacy
+               Formats + Atomic Flip-Chain Ring Sync):
+               30,452 3D marks (2.02x over GPU T&L), 42.3M tris/s (1L), 543.6 FPS
+               Helicopter Low / 162.9 FPS High, 2,005 FPS 8MB Tex, Emboss 3/2/1-pass.
+             - Track B (4-Stage Multi-Tex + EMBM + Cubemaps + GPU RTT Fast Path)
+               (CURRENT — ALL 22/22 3DMark2000 TESTS SUPPORTED, ZERO "Not supported"):
+               33,375 3D marks (12.2x over CPU T&L!), 604.4 / 448.1 / 285.7 FPS
+               Helicopter (Low/Med/High, +75% High!), 814.8 / 389.3 / 238.8 FPS
+               Adventure, 42.1M / 41.3M / 40.1M tris/s (1L/4L/8L),
+               2,000 / 1,442 / 876 / 460 FPS Tex Speed (8/16/32/64MB),
+               1,306 / 1,557 / 2,038 FPS Emboss (3/2/1-pass),
+               2,192.9 FPS Environment-Mapped Bump Mapping (EMBM!),
+               8.13 GTexels/s Multi-Tex Fill Rate, ScanoutDMABUF = 54, zero errors.
+               Plus 8/8 PASS on shakedb.exe (4-Stage, EMBM V8U8/L6V5U5/X8L8V8U8,
+               6-Face Cubemaps, 2D GPU RTT + Z preserve + lazy Lock, Dynamic Cube RTT).
+================================================================================
+
+
+--------------------------------------------------------------------------------
+1. P0 — CORE ARCHITECTURE & PERFORMANCE (ACTIVE / IMMEDIATE)
+--------------------------------------------------------------------------------
+[x] 1.1 True GPU-Side Hardware T&L (TGSI Vertex Shaders) [DONE 2026-12-19]
+        - Replaced CPU unpack_fvf_vert / eval_dx7_lighting / eval_stage_texcoord
+          with dynamic 128-bit keyed TGSI vertex shaders cached in ctx->vs_cache[256].
+        - Full GPU-side 4-matrix vertex blending (XYZB1..B5), up to 8 Directional/
+          Point/Spot lights with Blinn-Phong specular, Table/Vertex/Range fog,
+          TexGen (CameraSpaceNormal/Position/ReflectionVector), and 2-stage
+          texture transforms + projection.
+        - Dirty-tracked VS constant buffer (CONST[0..82]) with redundant state skip.
+
+[x] 1.2 Native Raw-FVF Vertex Elements + Hardware Index Buffers [DONE 2026-12-19]
+        - Cached VIRGL_OBJECT_VERTEX_ELEMENTS per raw FVF layout (R32G32B32_FLOAT
+          pos/normal, native B8G8R8A8_UNORM D3DCOLOR diffuse/specular, raw UVs &
+          blend weights) — zero CPU vertex unpacking loop.
+        - Streaming 1 MB 16-bit VirGL IBO (VIRGL_CCMD_SET_INDEX_BUFFER + indexed
+          DRAW_VBO) + 4 MB VB ring.
+        - Exact-range VB upload + VIRGL_CCMD_RESOURCE_INLINE_WRITE (<= 32 KB) inside
+          128 KB VirGL batch buffer (eliminates per-draw TRANSFER_TO_3D VMEXITs).
+
+[x] 1.3 Eliminate 2D<->3D Scanout Thrashing + Tear-Free Front Scanout [DONE 2026-12-19]
+        - Fixed triple-buffer flip-chain matching in viogpu_d3d_try_present_3d()
+          (cut ScanoutDMABUF flips during pure 3D tests from ~10,000 -> ~1/test).
+        - Added dedicated pure-VRAM front scanout texture (ctx->pres_res_id) updated
+          atomically via VIRGL_CCMD_RESOURCE_COPY_REGION (glCopyImageSubData) on
+          Flip32 — completely eliminated mid-frame tearing / partial-HUD captures
+          at 300+ FPS.
+        - Note: Cold-boot benchmark runs now complete cleanly on first try with zero
+          VirGL errors or debugcon anomalies.
+
+[x] 1.4 O(1) Surface Table Lookup (Hash Table for g_surfs[]) [DONE 2026-12-19]
+        - Replaced linear scans with 3 open-addressed 8,192-slot Knuth-R hash tables
+          (g_ht_hdl, g_ht_lcl, g_ht_fp) + free-stack allocator + spinlocks.
+        - Added atomic 2-pass flip-chain handle/fpVidMem ring sync and strict per-dd_lcl
+          isolation so triple-buffered Flip() rotations never orphan or cross-match handles.
+
+[x] 1.5 Persistent / Cached Static Vertex Buffers [DONE 2026-12-19]
+        - Implemented full DDHAL_DDEXEBUFCALLBACKS (CanCreate/Create/Lock/Unlock/Destroy)
+          with global 2,048-slot O(1) VB tracker (generation + dirty-range tracking).
+        - Per-context 1,024-slot (64 MB pure-VRAM) O(1) static GPU VB pool with cross-frame
+          promotion & 4-frame anti-thrash LRU guard (0 evictions, ~99.97% hit rate in
+          3DMark2000; lifted Adventure Low 307->830 FPS & HighPoly 22.8M->42.3M tris/s).
+
+
+--------------------------------------------------------------------------------
+2. P1 — MISSING DX1-DX7 FEATURES FOR BROAD GAME COMPATIBILITY
+--------------------------------------------------------------------------------
+[x] 2.1 8-Bit Palettized Textures (DDPF_PALETTEINDEXED8 + IDirectDrawPalette) [DONE 2026-12-19]
+        - Wired CreatePalette/SetPalette/SetEntries/DestroyPalette HAL callbacks +
+          DP2 D3DDP2OP_CREATEPALETTE/SETPALETTE/UPDATEPALETTE with O(1) generation
+          tracking and BGRA8 upload decoding (including alpha-palette & colorkey).
+
+[x] 2.2 Expand Multi-Texturing from 2 Stages to 4 Stages (Parameterized MAX_TEX_STAGES) [DONE 2026-12-19]
+        - Raised wMaxTextureBlendStages / wMaxSimultaneousTextures from 2 -> 4 with
+          unified 1-GENERIC-per-stage VS->FS varyings, tgsi_buf_t FS codegen, 160-bit
+          FS cache keys, relocated VS_C_FOG/VS_C_TEX_BASE, and per-pixel TXP projection.
+        - Lifted Helicopter High Detail 162.9 -> 285.7 FPS (+75%!) and unlocked single-pass
+          3/4-stage multi-texturing.
+
+[x] 2.3 GPU Render-to-Texture (RTT) Fast Path [DONE 2026-12-19]
+        - Decoupled persistent Backbuffer/Pres/Z pool from active FBO; unified
+          ctx_set_render_target() handles 2D RTT, mipmapped RTT (with aux level-0 sview),
+          and 6-face dynamic cubemap RTT with per-Z-buffer Z24S8 preservation, GL
+          feedback-loop unbind guards, and lazy CPU Lock/Blt/TEXBLT readback (32/565/1555/4444).
+
+[x] 2.4 Cubemaps (DDSCAPS2_CUBEMAP) [DONE 2026-12-19]
+        - Wired MY_GUID_DDMoreSurfaceCaps (DDSCAPS2_CUBEMAP_ALLFACES), D3DPTEXTURECAPS_CUBEMAP,
+          VIRGL_PIPE_TEXTURE_CUBE (array_size=6, per-face z=0..5 upload, CLAMP_TO_EDGE),
+          3D (u,v,w) VS output + CAMERASPACEREFLECTIONVECTOR + D3DTTFF_COUNT3, and
+          6-face surface tree / mip / TEXBLT tracking.
+
+[x] 2.5 Environment-Mapped Bump Mapping (D3DTOP_BUMPENVMAP / BUMPENVMAPLUMINANCE) [DONE 2026-12-19]
+        - Added V8U8, L6V5U5, X8L8V8U8 formats (g_tex_formats[15..17], 18 total formats)
+          with zero-drift biased B8G8R8A8_UNORM upload (255/128 = 1.9921875 exact flat zero),
+          FS bump matrix/luminance CONST[2..7], RGB-only luminance modulation, and full DX7
+          ValidateTextureStageState32 rules — 3DMark2000 EMBM runs cleanly at 2,192.9 FPS!
+
+[x] 2.6 Additional Texture Pixel Formats (Legacy RGB/Lum/Alpha + Bump) [DONE 2026-12-19]
+        - Implemented L8 (DDPF_LUMINANCE), A8L8, A8, 24-bit RGB888/BGR888, X1R5G5B5,
+          X4R4G4B4, plus V8U8, L6V5U5, and X8L8V8U8 bump formats (18 enumerated formats total).
+
+[x] 2.7 User Clip Planes (D3DDP2OP_SETCLIPPLANE / D3DRENDERSTATE_CLIPPLANEENABLE) [DONE 2026-12-19]
+        - Implemented all 6 hardware user clip planes in TGSI VS (PROPERTY NUM_CLIPDIST_ENABLED,
+          OUT CLIPDIST[0..1], VS_C_CLIP_BASE=91..96), VirGL RS S3 clip_plane_enable (bits 24..31),
+          StateBlock capture/replay (D3DSBT_ALL + BeginStateBlock/EndStateBlock), and extended
+          caps (wMaxUserClipPlanes = 6). Verified 6-plane box+diagonal slice on bare metal.
+
+[x] 2.8 Legacy DX1-DX5 D3D & Edge-Case Render States [DONE 2026-12-19]
+        - Verified DX7 runtime translation of legacy ExecuteBuffers / pre-DP2 paths and mapped
+          legacy DX5/DX6 RS aliases (WRAPU/WRAPV/BORDERCOLOR/MIPMAPLODBIAS).
+        - Implemented D3DRENDERSTATE_WRAP0..7 cylindrical/spherical shortest-path UV unwrapping
+          with zero-overhead fast path when inactive (wrap_active_mask == 0).
+        - Implemented D3DTADDRESS_BORDER + D3DTSS_BORDERCOLOR + D3DTSS_MIPMAPLODBIAS in VirGL
+          sampler states (cache_u96_t) and advertised D3DPTADDRESSCAPS_BORDER / MIPMAPLODBIAS.
+        - Verified unlit D3DRENDERSTATE_SPECULARENABLE, D3DRENDERSTATE_COLORKEYBLENDENABLE
+          (auto SRCALPHA/INVSRCALPHA on keyed edges), D3DRENDERSTATE_LASTPIXEL (RS S0 bit 28),
+          D3DRENDERSTATE_CLIPPING, D3DFILL_POINT, and negative-determinant reflection matrices.
+        - Upgraded D3DRENDERSTATE_FOGTABLEMODE to true per-pixel FS Linear/Exp/Exp2 fog with
+          ortho-vs-perspective W-fog vs Z-fog detection (D3DPRASTERCAPS_WFOG | ZFOG).
+
+[x] 2.9 Windowed 3D Clipping & DirectDraw YUV FourCC Blt [DONE 2026-12-19]
+        - Hardened Blt32 with 64-bit overflow-safe negative/offscreen rect clipping and verified
+          clean IDirectDrawClipper windowed 3D presentation (110/110 sibling window pixels
+          preserved with 0 overdraw).
+        - Wired DDCAPS_BLTFOURCC, DDCAPS2_COPYFOURCC, and 5 FourCC codes (YUY2, UYVY, YV12,
+          I420, IYUV) in viogpu9.drv + CanCreateSurface32 / CreateSurface32
+          (DDHAL_PLEASEALLOC_BLOCKSIZE linear VIDMEM) / Lock32 / Blt32 exact BT.601 integer
+          YUV->RGB565/XRGB8888 (1:1 & stretched) + same-FourCC copies in viogpudd.dll.
+        - Verified 8/8 PASS in shakec.exe, 8/8 PASS in shakedb.exe, and 34,111 3D marks
+          (22/22 tests, 0 VirGL errors, ScanoutDMABUF=54) in 3DMark2000 Pro on bare metal!
+
+[ ] 2.10 DX8 / DX9 / OpenGL Strategy Gate (Decision Point)
+        - Keep viogpu9x native DDI for 2D GDI + DirectDraw + DX1-DX7.
+        - Evaluate VirGL-backed Mesa opengl32.dll + WineD3D (for OpenGL games and
+          DX8/DX9 programmable shaders vs_1_1..3_0 / ps_1_1..3_0) once DX7 is solid.
+
+
+--------------------------------------------------------------------------------
+3. CURATED REAL-WORLD DX1-DX7 COMPATIBILITY & STRESS TEST SUITE
+--------------------------------------------------------------------------------
+Each title targets distinct engine eras and D3D/DDraw edge cases:
+
+--- TIER 1: BENCHMARKS & SDK TARGETED TESTS (Run First / Regression Suite) ---
+  1. 3DMark2000 Pro (DX7)
+     Tests: HW T&L, 1/4/8 lights, vertex blending, StateBlocks, 64MB texture
+     thrash, Emboss + EMBM bump mapping, 16-bpp RGB565, Image Quality Lock().
+  2. 3DMark99 MAX (DX6)
+     Tests: Early DP2 path, 16-bpp multi-texturing, lightmaps, classic additive
+     particle sprites, CPU/fillrate scaling.
+  3. Final Reality 1.01 (1997, DX5)
+     Tests: Legacy pre-DP2 / ExecuteBuffer paths, 16-bpp fog/alpha, early D3D5
+     state handling (great canary for DX1-DX5 regressions).
+  4. DirectX 7 SDK Samples (BumpEarth, CubeMap, ShadowVol, VBlend, D3DTextr)
+     Tests: Isolated unit verification for EMBM, cubemaps, stencil shadow
+     volumes, multi-matrix skinning, and texture format loading.
+  5. Expendable Timedemo (1999, DX6/DX7)
+     Tests: EMBM bump mapping, heavy multi-layered particle alpha blending,
+     colored dynamic lighting, fast explosion overdraw.
+
+--- TIER 2: 1997-1999 DX5 / DX6 CLASSICS (Palettes, Legacy States, 2D+3D) ---
+  6. Half-Life (D3D Mode, 1998, GoldSrc)
+     Tests: 16-bpp D3D lightmaps, alpha-tested grates/decals, 2D DDraw/GDI menu
+     to 3D mode switching, console overlay, dynamic sprites.
+  7. Unreal / Unreal Tournament (UT99, D3DDrv, 1998-1999, UE1)
+     Tests: Multi-texture lightmaps + detail textures, S3TC/DXT1 & palettized
+     textures, volumetric fog, corona flares, high-FPS timing.
+  8. Need for Speed III: Hot Pursuit / High Stakes (1998-1999, DX5/DX6)
+     Tests: Car specular highlights, additive headlights/lens flares, wet road
+     reflections, Z-bias tire tracks/decals, 16-bpp UI-to-3D transitions.
+  9. Tomb Raider II / III / IV (1997-1999, DX5/DX6)
+     Tests: 8-bit palettized textures, underwater tinted lighting/fog,
+     alpha-blended water & flares, quirky 16-bpp DDraw setup.
+ 10. Thief: The Dark Project / System Shock 2 (1998-1999, Dark Engine)
+     Tests: 8-bit palettized textures, dynamic lightmaps, skyboxes, 2D FMV
+     cutscenes -> 3D gameplay handoff.
+ 11. Star Wars: Rogue Squadron 3D (1998, DX6)
+     Tests: Large terrain draw distances, Z-buffer precision, distance fog,
+     additive lasers & explosions.
+ 12. MechWarrior 3 (1999, DX6)
+     Tests: Z-table fog, translucent cockpit HUD overlays over 3D viewport,
+     multi-pass weapon/explosion effects.
+
+--- TIER 3: 1999-2001 DX7 SHOWCASES (HW T&L, Stencil, Skinning, Mirrors) ---
+ 13. Diablo II (Direct3D Mode, 2000)
+     Tests: Heavy 2D-in-3D isometric sprite batching, perspective mode,
+     additive colored lighting, 16-bpp/palette quirks (notorious driver killer).
+ 14. Deus Ex (D3D Mode, 2000, UE1)
+     Tests: Complex indoor multi-pass lighting, planar mirrors, HUD/menus,
+     extended D3D7 UE1 renderer.
+ 15. Severance: Blade of Darkness (2001, DX7)
+     Tests: Real-time stencil shadow volumes, dynamic colored point lights,
+     specular reflections — ultimate Z24S8 stencil + lighting stress test.
+ 16. Sacrifice (2000, DX7)
+     Tests: Heavy Hardware T&L geometry, high triangle counts, dynamic lights,
+     dense particle storms.
+ 17. Giants: Citizen Kabuto / MDK2 (2000, DX7)
+     Tests: Hardware T&L showcase, vertex blending, EMBM/cubemap reflections,
+     large outdoor terrain.
+ 18. No One Lives Forever (NOLF, 2000, Lithtech 2.5)
+     Tests: DX7 T&L, mirrors/portals, lightmaps, alpha decals, high-poly NPCs.
+ 19. Black & White (2001, DX7)
+     Tests: Vertex-blended morphing creature meshes, reflective water, StateBlocks,
+     massive dynamic LOD terrain.
+
+--- TIER 4: DIRECTDRAW 2D / PALETTIZED REGRESSION CHECKS ---
+ 20. StarCraft / Age of Empires II / SimCity 3000 (8-bpp / 16-bpp DDraw)
+     Tests: 8-bit palettized full-screen DirectDraw, hardware color-keyed Blt,
+     dirty-rect flipping, rapid Alt-Tab & mode switches.
+
+================================================================================

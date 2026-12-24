@@ -1,0 +1,123 @@
+Template: win98/title
+Type: title
+Description: Windows 98 SE Pure-VirtIO Appliance Setup
+
+Template: win98/disk_size
+Type: select
+Choices: 16G, 32G, 64G, 120G, Custom
+Default: 32G
+Description: Windows 98 SE virtual disk size (thin-provisioned qcow2):
+ Choose the maximum virtual disk size for C:\ (thin-provisioned qcow2 only
+ consumes actual written space on your Linux drive).
+ .
+ 32G is recommended for most setups: modern Linux apps and Steam games live
+ natively on the host drive (L:\). Sizes above 127G are discouraged during
+ initial IDE-mode Win98SE setup due to stock ESDI_506.PDR LBA28 limits.
+
+Template: win98/disk_size_custom
+Type: string
+Default: 40G
+Description: Custom Windows 98 SE virtual disk size (e.g. 24G, 80G, 120G; max 127G):
+ Enter a size between 512M and 127G (digits followed by G or M, such as 40G).
+ Windows 98 SE Setup runs on stock IDE (ESDI_506.PDR), which is limited to
+ 28-bit LBA (128 GiB max).
+
+Template: win98/disk_size_invalid
+Type: error
+Description: Invalid virtual disk size
+ Please enter a size between 512M and 127G followed by G or M (for example: 32G or 8192M).
+
+Template: win98/media_choice
+Type: select
+Choices: ${CHOICES}
+Description: Windows 98 SE installation media (.iso, physical CD, or .qcow2):
+ Select a detected Windows 98 SE ISO, physical CD/DVD drive (retail or
+ bootable OEM CDs supported), or VirtIO-ready qcow2 disk image; enter a
+ path/URL; or skip to provide it after reboot.
+ .
+ Because Microsoft Windows 98 SE is proprietary, this installer ships only
+ open-source Pure-VirtIO guest drivers (deploy.iso) and no Windows files.
+
+Template: win98/media_custom
+Type: string
+Default:
+Description: Path, optical drive (/dev/sr0), or HTTP/HTTPS URL to Windows 98 SE media:
+ Enter a local .iso/.qcow2 path (e.g. /mnt/usb/win98se.iso), a physical
+ CD/DVD drive (e.g. /dev/sr0), or an http:// / https:// URL on your LAN.
+ Leave blank to skip and provide media after first boot.
+
+Template: win98/cdrom_insert
+Type: note
+Description: Insert your physical Windows 98 SE CD-ROM into ${CDDEV}
+ Place your Windows 98 Second Edition CD-ROM (retail or bootable OEM CDs
+ supported) into ${CDDEV}, wait a few seconds for the drive to spin up,
+ and select Continue to read the disc.
+ .
+ The disc will be copied cleanly to the host SSD and pre-staged onto C:\WIN98\
+ so Windows 98 SE Setup runs at full disk speed without OAKCDROM.SYS PIO.
+
+Template: win98/media_error
+Type: error
+Description: Unable to access Windows 98 SE media
+ The selected path or URL could not be found or validated: ${ERR}
+ .
+ Please choose another option or skip to provide the file after reboot.
+
+Template: win98/ram_mb
+Type: select
+Choices: 512, 1024, 2048, 3072
+Default: 512
+Description: Windows 98 SE guest RAM (MB) for normal boots:
+ Initial Win98SE Setup automatically boots with 512 MB so stock Windows 98 SE
+ never hits the >512 MB memory crash before patching.
+ .
+ Choose 512 MB for stock unpatched Win98SE, or up to 3072 MB once patcher9x
+ (PATCHMEM) is applied. You can change WIN98_RAM_MB anytime later.
+
+Template: win98/mode
+Type: select
+Choices: auto, kiosk, headless
+Default: auto
+Description: Appliance display mode:
+  - auto: Bare-metal fullscreen Direct-Flip kiosk if a monitor is attached;
+    otherwise headless LAN mode (VNC + noVNC + WebAudio).
+  - kiosk: Always launch fullscreen Win98SE on TTY1.
+  - headless: Always run headless LAN server (no monitor required).
+
+Template: win98/options
+Type: multiselect
+Choices: ${OPT_CHOICES}
+Description: Hardware drivers & host appliance options:
+ Select the features to configure on this Debian 13 micro-host:
+ .
+ ${GPU_NOTE}
+
+Template: win98/patches
+Type: multiselect
+Choices: patcher9x (MIT - CPU speed/TLB and >512MB RAM fix), Stage an extra patch or DirectX installer (local path or URL)
+Default: patcher9x (MIT - CPU speed/TLB and >512MB RAM fix)
+Description: Optional Windows 98 SE helper patches:
+  - patcher9x (MIT): Open-source JHRobotics/patcher9x fixes modern CPU/KVM
+    crashes and integrates PATCHMEM (>512 MB -> 3 GB RAM). Verified by SHA-256.
+  - Extra patch / DirectX: Optionally copy or fetch your own DirectX 9.0c
+    (Dec 2006) redistributable or patch file into L:\shared\ for first boot.
+
+Template: win98/extra_patch_src
+Type: string
+Default:
+Description: Local path or HTTP/HTTPS URL for extra patch / DirectX installer:
+ Leave blank to skip (you can drop directx_dec2006_redist.exe or other
+ installers into L:\shared\ anytime after reboot).
+
+Template: win98/progress_install
+Type: text
+Description: Installing Windows 98 SE Pure-VirtIO Appliance stack (${STEP})...
+
+Template: win98/install_warning
+Type: note
+Description: Windows 98 SE Appliance setup finished with warnings
+ Some optional steps logged warnings during installation:
+ .
+ ${WARN}
+ .
+ Full log saved to /var/log/win98-appliance/installer.log on the installed system.

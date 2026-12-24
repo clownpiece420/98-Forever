@@ -1,0 +1,41 @@
+[Version]
+Signature="$CHICAGO$"
+Class=SCSIAdapter
+ClassGUID={4d36e97b-e325-11ce-bfc1-08002be10318}
+Provider=%Mfg%
+DriverVer=12/16/2026,0.2.1.0
+
+[DestinationDirs]
+DefaultDestDir=12 ; C:\WINDOWS\SYSTEM\IOSUBSYS
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+vioscsi9.mpd=1
+
+[Manufacturer]
+%Mfg%=VirtIO
+
+[VirtIO]
+%VIOSCSI.DeviceDesc%=VIOSCSI_Inst,PCI\VEN_1AF4&DEV_1004
+%VIOSCSI.DeviceDesc%=VIOSCSI_Inst,PCI\VEN_1AF4&DEV_1004&SUBSYS_00081AF4
+
+[VIOSCSI_Inst]
+CopyFiles=VIOSCSI_Copy
+AddReg=IOS,VIOSCSI_Reg
+
+[VIOSCSI_Copy]
+vioscsi9.mpd,,,4
+
+[IOS]
+HKR,,DevLoader,,*IOS
+HKR,,DontLoadIfConflict,,"Y"
+
+[VIOSCSI_Reg]
+HKR,,PortDriver,,vioscsi9.mpd
+
+[Strings]
+Mfg="Win98 VirtIO Project"
+DiskName="Windows 98 VirtIO-SCSI Driver Disk"
+VIOSCSI.DeviceDesc="VirtIO-SCSI Paravirtual Storage Controller (Win98)"

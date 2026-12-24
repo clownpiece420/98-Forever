@@ -1,0 +1,1163 @@
+/*
+ * viosnd9_drv.c - 16-bit Windows 98 SE Native VirtIO-Sound WaveOut Driver (viosnd9.drv)
+ *
+ * Registered in SYSTEM.INI [drivers] as: wave=viosnd9.drv
+ * Supports MMSYSTEM waveOut + DirectSound / DirectSound8 (via DSOUND.DLL WaveOut path).
+ * All code & data live in PRELOAD FIXED segments for interrupt-safe timeSetEvent callbacks.
+ */
+
+#include "virtio_snd.h"
+#include "viosnd_shm.h"
+
+typedef unsigned char  BYTE;
+typedef unsigned short WORD;
+typedef unsigned short UINT;
+typedef unsigned long  DWORD;
+typedef signed long    LONG;
+typedef int            BOOL;
+
+#define FAR            __far
+#define PASCAL         __pascal
+#define LOADDS         __loadds
+
+typedef void FAR *LPVOID;
+typedef BYTE FAR *LPBYTE;
+typedef char FAR *LPSTR;
+typedef DWORD FAR *LPDWORD;
+
+/* Win16 Imports (resolved via viosnd9_drv.lnk) */
+extern DWORD FAR PASCAL GETSELECTORBASE(WORD sel);
+extern LONG  FAR PASCAL DEFDRIVERPROC(DWORD dwDriverID, UINT hDriver, UINT wMsg, LONG lParam1, LONG lParam2);
+extern BOOL  FAR PASCAL DRIVERCALLBACK(DWORD dwCallback, UINT uFlags, UINT hDevice, UINT uMsg,
+                                       DWORD dwUser, DWORD dwParam1, DWORD dwParam2);
+extern UINT  FAR PASCAL TIMESETEVENT(UINT uDelay, UINT uResolution, LPVOID lpTimeProc, DWORD dwUser, UINT uFlags);
+extern UINT  FAR PASCAL TIMEKILLEVENT(UINT uTimerID);
+extern UINT  FAR PASCAL TIMEBEGINPERIOD(UINT uPeriod);
+extern UINT  FAR PASCAL TIMEENDPERIOD(UINT uPeriod);
+
+/* 16-bit ASM thunks in drv_thunks.asm */
+extern void  __cdecl dbg16_outb(BYTE ch);
+extern DWORD __cdecl vxd_get_pm_api(WORD dev_id);
+extern DWORD __cdecl viosnd_pm_call(DWORD api, WORD fn, WORD bx_v, WORD cx_v, WORD dx_v, WORD si_v);
+extern DWORD __cdecl viosnd_pm_call_cx_dx(DWORD api, WORD fn, WORD bx_v);
+
+/* Win16 Multimedia Constants */
+#define DRV_LOAD                0x0001u
+#define DRV_ENABLE              0x0002u
+#define DRV_OPEN                0x0003u
+#define DRV_CLOSE               0x0004u
+#define DRV_DISABLE             0x0005u
+#define DRV_FREE                0x0006u
+#define DRV_CONFIGURE           0x0007u
+#define DRV_QUERYCONFIGURE      0x0008u
+#define DRV_INSTALL             0x0009u
+#define DRV_REMOVE              0x000Au
+
+#define MMSYSERR_NOERROR        0u
+#define MMSYSERR_ERROR          1u
+#define MMSYSERR_BADDEVICEID    2u
+#define MMSYSERR_ALLOCATED      4u
+#define MMSYSERR_INVALHANDLE    5u
+#define MMSYSERR_NOMEM          7u
+#define MMSYSERR_NOTSUPPORTED   8u
+#define MMSYSERR_INVALPARAM     11u
+#define WAVERR_BADFORMAT        32u
+#define WAVERR_STILLPLAYING     33u
+
+#define WODM_GETNUMDEVS         3u
+#define WODM_GETDEVCAPS         4u
+#define WODM_OPEN               5u
+#define WODM_CLOSE              6u
+#define WODM_PREPARE            7u
+#define WODM_UNPREPARE          8u
+#define WODM_WRITE              9u
+#define WODM_PAUSE              10u
+#define WODM_RESTART            11u
+#define WODM_RESET              12u
+#define WODM_GETPOS             13u
+#define WODM_GETVOLUME          16u
+#define WODM_SETVOLUME          17u
+#define WODM_INIT               100u
+
+#define WOM_OPEN                0x03BBu
+#define WOM_CLOSE               0x03BCu
+#define WOM_DONE                0x03BDu
+
+#define WAVE_FORMAT_PCM         1u
+#define WAVE_FORMAT_QUERY       0x0001u
+#define CALLBACK_TYPEMASK       0x00070000UL
+
+#define WHDR_DONE               0x0001UL
+#define WHDR_PREPARED           0x0002UL
+#define WHDR_INQUEUE            0x0010UL
+
+#define TIME_MS                 0x0001u
+#define TIME_SAMPLES            0x0002u
+#define TIME_BYTES              0x0004u
+#define TIME_PERIODIC           0x0001u
+
+#define WAVECAPS_VOLUME         0x0004UL
+#define WAVECAPS_LRVOLUME       0x0008UL
+#define ALL_PCM_FORMATS         0x0FFFUL
+
+/* Win16 Mixer API Constants (verified against Wine mmsystem16.h & mmddk.h) */
+#define MXDM_INIT               100u
+#define MXDM_GETNUMDEVS         1u
+#define MXDM_GETDEVCAPS         2u
+#define MXDM_OPEN               3u
+#define MXDM_CLOSE              4u
+#define MXDM_GETLINEINFO        5u
+#define MXDM_GETLINECONTROLS    6u
+#define MXDM_GETCONTROLDETAILS  7u
+#define MXDM_SETCONTROLDETAILS  8u
+
+#define MM_MIXM_LINE_CHANGE     0x03D0u
+#define MM_MIXM_CONTROL_CHANGE  0x03D1u
+
+#define MIXERR_INVALLINE        1024u
+#define MIXERR_INVALCONTROL     1025u
+#define MIXERR_INVALVALUE       1026u
+
+#define MIXERLINE_LINEF_ACTIVE               0x00000001UL
+#define MIXERLINE_LINEF_SOURCE               0x80000000UL
+#define MIXERLINE_COMPONENTTYPE_DST_SPEAKERS 0x00000004UL
+#define MIXERLINE_COMPONENTTYPE_SRC_LINE     0x00001002UL
+#define MIXERLINE_COMPONENTTYPE_SRC_WAVEOUT  0x00001008UL
+#define MIXERLINE_TARGETTYPE_UNDEFINED       0UL
+#define MIXERLINE_TARGETTYPE_WAVEOUT         1UL
+
+#define MIXER_GETLINEINFOF_DESTINATION       0UL
+#define MIXER_GETLINEINFOF_SOURCE            1UL
+#define MIXER_GETLINEINFOF_LINEID            2UL
+#define MIXER_GETLINEINFOF_COMPONENTTYPE     3UL
+#define MIXER_GETLINEINFOF_TARGETTYPE        4UL
+#define MIXER_GETLINEINFOF_QUERYMASK         0x0FUL
+
+#define MIXERCONTROL_CONTROLF_UNIFORM        0x00000001UL
+#define MIXERCONTROL_CONTROLTYPE_MUTE        0x20010002UL
+#define MIXERCONTROL_CONTROLTYPE_VOLUME      0x50030001UL
+
+#define MIXER_GETLINECONTROLSF_ALL           0UL
+#define MIXER_GETLINECONTROLSF_ONEBYID       1UL
+#define MIXER_GETLINECONTROLSF_ONEBYTYPE     2UL
+#define MIXER_GETLINECONTROLSF_QUERYMASK     0x0FUL
+
+#define MIXER_GETCONTROLDETAILSF_VALUE       0UL
+#define MIXER_GETCONTROLDETAILSF_QUERYMASK   0x0FUL
+
+#define LINE_ID_DST_SPEAKERS                 0xFFFF0000UL
+#define LINE_ID_SRC_WAVE                     0x00000000UL
+#define LINE_ID_SRC_APPS                     0x00010000UL
+#define MAX_MIX_CLIENTS                      8u
+
+#pragma pack(push, 1)
+
+typedef struct {
+    WORD  wMid;
+    WORD  wPid;
+    WORD  vDriverVersion;
+    char  szPname[32];
+    DWORD dwFormats;
+    WORD  wChannels;
+    DWORD dwSupport;
+} WAVEOUTCAPS16;
+
+typedef struct {
+    WORD  wFormatTag;
+    WORD  nChannels;
+    DWORD nSamplesPerSec;
+    DWORD nAvgBytesPerSec;
+    WORD  nBlockAlign;
+    WORD  wBitsPerSample;
+} PCMWAVEFORMAT16;
+
+typedef struct {
+    UINT hWave;
+    PCMWAVEFORMAT16 FAR *lpFormat;
+    DWORD dwCallback;
+    DWORD dwInstance;
+} WAVEOPENDESC16;
+
+typedef struct wavehdr16_tag {
+    LPSTR lpData;
+    DWORD dwBufferLength;
+    DWORD dwBytesRecorded;
+    DWORD dwUser;
+    DWORD dwFlags;
+    DWORD dwLoops;
+    struct wavehdr16_tag FAR *lpNext;
+    DWORD reserved;
+} WAVEHDR16;
+
+typedef struct {
+    UINT wType;
+    union {
+        DWORD ms;
+        DWORD sample;
+        DWORD cb;
+    } u;
+} MMTIME16;
+
+typedef struct {
+    WORD  wMid;
+    WORD  wPid;
+    WORD  vDriverVersion;
+    char  szPname[32];
+    DWORD fdwSupport;
+    DWORD cDestinations;
+} MIXERCAPS16;
+
+typedef struct {
+    UINT   hmx;
+    LPVOID pReserved0;
+    DWORD  dwCallback;
+    DWORD  dwInstance;
+} MIXEROPENDESC16;
+
+typedef struct {
+    DWORD cbStruct;
+    DWORD dwDestination;
+    DWORD dwSource;
+    DWORD dwLineID;
+    DWORD fdwLine;
+    DWORD dwUser;
+    DWORD dwComponentType;
+    DWORD cChannels;
+    DWORD cConnections;
+    DWORD cControls;
+    char  szShortName[16];
+    char  szName[64];
+    struct {
+        DWORD dwType;
+        DWORD dwDeviceID;
+        WORD  wMid;
+        WORD  wPid;
+        WORD  vDriverVersion;
+        char  szPname[32];
+    } Target;
+} MIXERLINE16;
+
+typedef struct {
+    DWORD cbStruct;
+    DWORD dwControlID;
+    DWORD dwControlType;
+    DWORD fdwControl;
+    DWORD cMultipleItems;
+    char  szShortName[16];
+    char  szName[64];
+    DWORD Bounds[6];
+    DWORD Metrics[6];
+} MIXERCONTROL16;
+
+typedef struct {
+    DWORD cbStruct;
+    DWORD dwLineID;
+    DWORD dwCtrlOrType;
+    DWORD cControls;
+    DWORD cbmxctrl;
+    MIXERCONTROL16 FAR *pamxctrl;
+} MIXERLINECONTROLS16;
+
+typedef struct {
+    DWORD  cbStruct;
+    DWORD  dwControlID;
+    DWORD  cChannels;
+    DWORD  cMultipleItems;
+    DWORD  cbDetails;
+    LPVOID paDetails;
+} MIXERCONTROLDETAILS16;
+
+typedef struct {
+    DWORD dwValue;
+} MIXERCONTROLDETAILS_UNSIGNED16;
+
+#pragma pack(pop)
+
+#define MAX_PENDING_HDRS 64u
+
+typedef struct {
+    WAVEHDR16 FAR *lpHdr;
+    DWORD lin_base;
+    DWORD pushed;       /* bytes already pushed to viosnd9.vxd */
+    DWORD total;        /* lpHdr->dwBufferLength */
+    DWORD end_byte;     /* stream byte offset when this hdr finishes playing */
+} pending_hdr_t;
+
+typedef struct {
+    BYTE  in_use;
+    BYTE  vxd_slot;
+    UINT  hWave;
+    DWORD dwCallback;
+    DWORD dwInstance;
+    DWORD dwOpenFlags;
+    WORD  sample_rate;
+    WORD  frame_bytes;
+    DWORD bytes_queued_end; /* cumulative end_byte of all queued headers */
+    WORD  q_head;
+    WORD  q_tail;
+    WORD  q_count;
+    pending_hdr_t q[MAX_PENDING_HDRS];
+} drv_client_t;
+
+typedef struct {
+    BYTE  in_use;
+    BYTE  dev_id;
+    UINT  hmx;
+    DWORD dwCallback;
+    DWORD dwInstance;
+    DWORD dwOpenFlags;
+} mix_client_t;
+
+static DWORD g_vxd_api = 0;
+static BYTE  g_vxd_ready = 0;
+static UINT  g_timer_id = 0;
+static UINT  g_mix_timer_id = 0;
+static WORD  g_open_count = 0;
+static WORD  g_mix_open_count = 0;
+static DWORD g_last_host_seq = 0;
+static volatile BYTE g_in_timer = 0;
+static volatile BYTE g_in_mix_timer = 0;
+static drv_client_t g_clients[VIOSND9_MAX_CLIENTS];
+static mix_client_t g_mix_clients[MAX_MIX_CLIENTS];
+
+static void dbg_str(const char *s) {
+    while (*s) dbg16_outb((BYTE)*s++);
+}
+
+static void notify_client(drv_client_t *cl, UINT msg, DWORD p1) {
+    if (cl->dwCallback && (cl->dwOpenFlags & CALLBACK_TYPEMASK)) {
+        DRIVERCALLBACK(cl->dwCallback, (UINT)(cl->dwOpenFlags >> 16),
+                       cl->hWave, msg, cl->dwInstance, p1, 0UL);
+    }
+}
+
+static void init_vxd_link(void) {
+    DWORD res;
+    if (g_vxd_api) return;
+    g_vxd_api = vxd_get_pm_api(VIOSND9_DEV_ID);
+    if (g_vxd_api) {
+        res = viosnd_pm_call(g_vxd_api, VIOSND_API_GET_INFO, 0, 0, 0, 0);
+        if ((WORD)(res & 0xFFFFu) == 1u) {
+            g_vxd_ready = 1;
+            dbg_str("[viosnd9.drv] Linked to VIOSND9.VXD (VirtIO-Sound 1.0 ready!)\r\n");
+        }
+    }
+}
+
+/* Push as much pending WAVEHDR PCM data as fits into viosnd9.vxd's 64 KB ring */
+static void feed_client_vxd(drv_client_t *cl) {
+    WORD idx = cl->q_head;
+    WORD rem = cl->q_count;
+    while (rem > 0) {
+        pending_hdr_t *ph = &cl->q[idx];
+        while (ph->pushed < ph->total) {
+            DWORD left = ph->total - ph->pushed;
+            WORD chunk = (left > 16384UL) ? 16384u : (WORD)left;
+            DWORD src_lin = ph->lin_base + ph->pushed;
+            DWORD res = viosnd_pm_call(g_vxd_api, VIOSND_API_WRITE,
+                                       (WORD)cl->vxd_slot,
+                                       (WORD)(src_lin >> 16),
+                                       (WORD)(src_lin & 0xFFFFu),
+                                       chunk);
+            WORD accepted = (WORD)(res & 0xFFFFu);
+            ph->pushed += (DWORD)accepted;
+            if (accepted < chunk) {
+                return; /* VxD ring full for now; next 10ms tick will continue */
+            }
+        }
+        idx = (WORD)((idx + 1u) % MAX_PENDING_HDRS);
+        rem--;
+    }
+}
+
+/* Pump VirtIO txq and fire WOM_DONE callbacks for any completed headers */
+static void pump_client(drv_client_t *cl) {
+    DWORD played;
+    if (!cl->in_use) return;
+    feed_client_vxd(cl);
+    played = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
+    while (cl->q_count > 0) {
+        pending_hdr_t *ph = &cl->q[cl->q_head];
+        if (ph->pushed >= ph->total && (LONG)(played - ph->end_byte) >= 0) {
+            WAVEHDR16 FAR *hdr = ph->lpHdr;
+            cl->q_head = (WORD)((cl->q_head + 1u) % MAX_PENDING_HDRS);
+            cl->q_count--;
+            hdr->dwFlags &= ~WHDR_INQUEUE;
+            hdr->dwFlags |= WHDR_DONE;
+            notify_client(cl, WOM_DONE, (DWORD)hdr);
+        } else {
+            break;
+        }
+    }
+}
+
+void LOADDS FAR PASCAL viosnd_timer_cb(UINT uID, UINT uMsg, DWORD dwUser, DWORD dw1, DWORD dw2) {
+    WORD i;
+    (void)uID; (void)uMsg; (void)dwUser; (void)dw1; (void)dw2;
+    if (g_in_timer || !g_vxd_ready) return;
+    g_in_timer = 1;
+    for (i = 0; i < VIOSND9_MAX_CLIENTS; i++) {
+        if (g_clients[i].in_use) {
+            pump_client(&g_clients[i]);
+        }
+    }
+    g_in_timer = 0;
+}
+
+static void start_timer_if_needed(void) {
+    if (!g_timer_id) {
+        TIMEBEGINPERIOD(10u);
+        g_timer_id = TIMESETEVENT(10u, 5u, (LPVOID)viosnd_timer_cb, 0UL, TIME_PERIODIC);
+    }
+}
+
+static void stop_timer_if_idle(void) {
+    if (g_open_count == 0 && g_timer_id) {
+        TIMEKILLEVENT(g_timer_id);
+        TIMEENDPERIOD(10u);
+        g_timer_id = 0;
+    }
+}
+
+static drv_client_t *get_client(DWORD dwUser) {
+    if (dwUser < 1UL || dwUser > VIOSND9_MAX_CLIENTS) return 0;
+    if (!g_clients[dwUser - 1u].in_use) return 0;
+    return &g_clients[dwUser - 1u];
+}
+
+static DWORD u32_div(DWORD num, DWORD den) {
+    DWORD q = 0, r = 0;
+    int i;
+    if (den == 0) return 0;
+    for (i = 31; i >= 0; i--) {
+        r = (r << 1) | ((num >> i) & 1UL);
+        if (r >= den) { r -= den; q |= (1UL << i); }
+    }
+    return q;
+}
+
+static DWORD u32_mul(DWORD a, DWORD b) {
+    DWORD res = 0;
+    while (b) {
+        if (b & 1UL) res += a;
+        a <<= 1;
+        b >>= 1;
+    }
+    return res;
+}
+
+static void str_copy_far(char FAR *dst, const char *src, WORD maxlen) {
+    WORD i = 0;
+    if (!dst || maxlen == 0u) return;
+    while (src[i] && i + 1u < maxlen) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static WORD get_host_sink_count(void) {
+    DWORD res;
+    WORD cnt;
+    init_vxd_link();
+    if (!g_vxd_ready) return 0u;
+    res = viosnd_pm_call(g_vxd_api, VIOSND_API_GET_SINK_COUNT, 0, 0, 0, 0);
+    cnt = (WORD)(res & 0xFFFFu);
+    if (cnt < 1u) cnt = 1u;
+    if (cnt > VIOSND_MAX_HOST_SINKS) cnt = VIOSND_MAX_HOST_SINKS;
+    return cnt;
+}
+
+static void get_host_sink_name(WORD dev_id, WORD is_long, char FAR *dst, WORD maxlen) {
+    DWORD sel_base, lin;
+    WORD sel, off;
+    if (!dst || maxlen == 0u) return;
+    dst[0] = '\0';
+    init_vxd_link();
+    if (!g_vxd_ready) {
+        str_copy_far(dst, "VirtIO-Sound 1.0 Audio", maxlen);
+        return;
+    }
+    sel = (WORD)((DWORD)dst >> 16);
+    off = (WORD)((DWORD)dst & 0xFFFFu);
+    sel_base = GETSELECTORBASE(sel);
+    lin = sel_base + (DWORD)off;
+    viosnd_pm_call(g_vxd_api, VIOSND_API_GET_SINK_NAME,
+                   (WORD)((dev_id & 0xFFu) | (is_long ? 0x0100u : 0u)),
+                   (WORD)(lin >> 16), (WORD)(lin & 0xFFFFu), maxlen);
+    if (dst[0] == '\0') {
+        str_copy_far(dst, "VirtIO-Sound 1.0 Audio", maxlen);
+    }
+}
+
+static void notify_mixer_ctrl(WORD dev_id, DWORD ctrl_id) {
+    WORD i;
+    for (i = 0; i < MAX_MIX_CLIENTS; i++) {
+        mix_client_t *mc = &g_mix_clients[i];
+        if (mc->in_use && (dev_id == 0xFFFFu || (WORD)mc->dev_id == dev_id) &&
+            mc->dwCallback && (mc->dwOpenFlags & CALLBACK_TYPEMASK)) {
+            DRIVERCALLBACK(mc->dwCallback, (UINT)(mc->dwOpenFlags >> 16),
+                           mc->hmx, MM_MIXM_CONTROL_CHANGE,
+                           mc->dwInstance, ctrl_id, 0UL);
+        }
+    }
+}
+
+void LOADDS FAR PASCAL viosnd_mix_timer_cb(UINT uID, UINT uMsg, DWORD dwUser, DWORD dw1, DWORD dw2) {
+    DWORD seq;
+    (void)uID; (void)uMsg; (void)dwUser; (void)dw1; (void)dw2;
+    if (g_in_mix_timer || !g_vxd_ready || g_mix_open_count == 0u) return;
+    g_in_mix_timer = 1;
+    seq = viosnd_pm_call(g_vxd_api, VIOSND_API_POLL_HOST_SEQ, 0, 0, 0, 0);
+    if (seq != 0UL && seq != g_last_host_seq) {
+        g_last_host_seq = seq;
+        notify_mixer_ctrl(0xFFFFu, VIOSND_CTRL_MASTER_VOL);
+        notify_mixer_ctrl(0xFFFFu, VIOSND_CTRL_MASTER_MUTE);
+        notify_mixer_ctrl(0xFFFFu, VIOSND_CTRL_APPS_VOL);
+        notify_mixer_ctrl(0xFFFFu, VIOSND_CTRL_APPS_MUTE);
+    }
+    g_in_mix_timer = 0;
+}
+
+static void start_mix_timer_if_needed(void) {
+    if (!g_mix_timer_id && g_vxd_ready) {
+        g_last_host_seq = viosnd_pm_call(g_vxd_api, VIOSND_API_POLL_HOST_SEQ, 0, 0, 0, 0);
+        g_mix_timer_id = TIMESETEVENT(250u, 50u, (LPVOID)viosnd_mix_timer_cb, 0UL, TIME_PERIODIC);
+    }
+}
+
+static void stop_mix_timer_if_idle(void) {
+    if (g_mix_open_count == 0u && g_mix_timer_id) {
+        TIMEKILLEVENT(g_mix_timer_id);
+        g_mix_timer_id = 0;
+    }
+}
+
+/* ============================================================================
+ * Exported Win16 MMSYSTEM Entry Points: WEP, DriverProc, wodMessage, mxdMessage
+ * ============================================================================ */
+WORD LOADDS FAR PASCAL WEP(WORD nParam) {
+    (void)nParam;
+    if (g_timer_id) {
+        TIMEKILLEVENT(g_timer_id);
+        TIMEENDPERIOD(10u);
+        g_timer_id = 0;
+    }
+    if (g_mix_timer_id) {
+        TIMEKILLEVENT(g_mix_timer_id);
+        g_mix_timer_id = 0;
+    }
+    return 1;
+}
+
+LONG LOADDS FAR PASCAL DriverProc(DWORD dwDriverID, UINT hDriver, UINT wMsg, LONG lParam1, LONG lParam2) {
+    switch (wMsg) {
+    case DRV_LOAD:
+        init_vxd_link();
+        return 1L;
+    case DRV_ENABLE:
+        init_vxd_link();
+        return 1L;
+    case DRV_OPEN:
+        init_vxd_link();
+        return 1L;
+    case DRV_CLOSE:
+        return 1L;
+    case DRV_DISABLE:
+    case DRV_FREE:
+        stop_timer_if_idle();
+        return 1L;
+    case DRV_QUERYCONFIGURE:
+        return 0L;
+    case DRV_CONFIGURE:
+        return 0L;
+    case DRV_INSTALL:
+    case DRV_REMOVE:
+        return 1L;
+    default:
+        return DEFDRIVERPROC(dwDriverID, hDriver, wMsg, lParam1, lParam2);
+    }
+}
+
+DWORD LOADDS FAR PASCAL wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD dwParam2) {
+    drv_client_t *cl;
+
+    switch (uMsg) {
+    case WODM_INIT:
+        init_vxd_link();
+        return MMSYSERR_NOERROR;
+
+    case WODM_GETNUMDEVS:
+        return (DWORD)get_host_sink_count();
+
+    case WODM_GETDEVCAPS: {
+        WAVEOUTCAPS16 caps;
+        WORD i, copy_sz, cnt;
+        LPBYTE dst = (LPBYTE)dwParam1;
+        LPBYTE src = (LPBYTE)&caps;
+        cnt = get_host_sink_count();
+        if (uDeviceID >= cnt || !dst) return MMSYSERR_BADDEVICEID;
+        for (i = 0; i < sizeof(caps); i++) src[i] = 0;
+        caps.wMid = 1u;
+        caps.wPid = 0x1059u;
+        caps.vDriverVersion = 0x0200u;
+        get_host_sink_name(uDeviceID, 0u, (char FAR *)caps.szPname, 32u);
+        caps.dwFormats = ALL_PCM_FORMATS;
+        caps.wChannels = 2u;
+        caps.dwSupport = WAVECAPS_VOLUME | WAVECAPS_LRVOLUME;
+        copy_sz = (dwParam2 < sizeof(caps)) ? (WORD)dwParam2 : (WORD)sizeof(caps);
+        for (i = 0; i < copy_sz; i++) dst[i] = src[i];
+        return MMSYSERR_NOERROR;
+    }
+
+    case WODM_OPEN: {
+        WAVEOPENDESC16 FAR *desc = (WAVEOPENDESC16 FAR *)dwParam1;
+        PCMWAVEFORMAT16 FAR *wf;
+        WORD slot, i, cnt;
+        DWORD res;
+        cnt = get_host_sink_count();
+        if (uDeviceID >= cnt) return MMSYSERR_BADDEVICEID;
+        if (!g_vxd_ready) return MMSYSERR_ERROR;
+        if (!desc || !desc->lpFormat) return MMSYSERR_INVALPARAM;
+
+        wf = desc->lpFormat;
+        if (wf->wFormatTag != WAVE_FORMAT_PCM ||
+            (wf->nChannels != 1u && wf->nChannels != 2u) ||
+            (wf->wBitsPerSample != 8u && wf->wBitsPerSample != 16u) ||
+            wf->nSamplesPerSec < 4000UL || wf->nSamplesPerSec > 48000UL) {
+            return WAVERR_BADFORMAT;
+        }
+        if (dwParam2 & WAVE_FORMAT_QUERY) {
+            return MMSYSERR_NOERROR;
+        }
+
+        /* Route host PipeWire default sink to match whichever Win98 audio device was opened! */
+        viosnd_pm_call(g_vxd_api, VIOSND_API_SET_DEFAULT_SINK, uDeviceID, 0, 0, 0);
+
+        slot = VIOSND9_MAX_CLIENTS;
+        for (i = 0; i < VIOSND9_MAX_CLIENTS; i++) {
+            if (!g_clients[i].in_use) { slot = i; break; }
+        }
+        if (slot >= VIOSND9_MAX_CLIENTS) return MMSYSERR_ALLOCATED;
+
+        /* Open stream in viosnd9.vxd (returns AX=0 ok, BX=vxd_slot; wait: check AX!) */
+        res = viosnd_pm_call(g_vxd_api, VIOSND_API_OPEN,
+                             (WORD)wf->nSamplesPerSec, wf->nChannels, wf->wBitsPerSample, 0);
+        if ((WORD)(res & 0xFFFFu) != 0u) return MMSYSERR_ALLOCATED;
+
+        cl = &g_clients[slot];
+        cl->in_use           = 1;
+        cl->vxd_slot         = (BYTE)(res >> 16);
+        cl->hWave            = desc->hWave;
+        cl->dwCallback       = desc->dwCallback;
+        cl->dwInstance       = desc->dwInstance;
+        cl->dwOpenFlags      = dwParam2;
+        cl->sample_rate      = (WORD)wf->nSamplesPerSec;
+        cl->frame_bytes      = (WORD)(wf->nChannels * (wf->wBitsPerSample >> 3));
+        cl->bytes_queued_end = 0;
+        cl->q_head           = 0;
+        cl->q_tail           = 0;
+        cl->q_count          = 0;
+
+        /* Store exact client id into caller's *dwUser */
+        *(LPDWORD)dwUser = (DWORD)(slot + 1u);
+        g_open_count++;
+        start_timer_if_needed();
+        notify_client(cl, WOM_OPEN, 0UL);
+        return MMSYSERR_NOERROR;
+    }
+
+    case WODM_CLOSE:
+        cl = get_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        if (cl->q_count > 0) return WAVERR_STILLPLAYING;
+        viosnd_pm_call(g_vxd_api, VIOSND_API_CLOSE, (WORD)cl->vxd_slot, 0, 0, 0);
+        cl->in_use = 0;
+        if (g_open_count > 0) g_open_count--;
+        stop_timer_if_idle();
+        notify_client(cl, WOM_CLOSE, 0UL);
+        return MMSYSERR_NOERROR;
+
+    case WODM_PREPARE:
+    case WODM_UNPREPARE:
+        return MMSYSERR_NOTSUPPORTED; /* Let MMSYSTEM lock/unlock pages automatically */
+
+    case WODM_WRITE: {
+        WAVEHDR16 FAR *hdr = (WAVEHDR16 FAR *)dwParam1;
+        pending_hdr_t *ph;
+        DWORD sel_base;
+        WORD sel, off;
+        cl = get_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        if (!hdr) return MMSYSERR_INVALPARAM;
+        if (cl->q_count >= MAX_PENDING_HDRS) return MMSYSERR_NOMEM;
+
+        hdr->dwFlags &= ~WHDR_DONE;
+        hdr->dwFlags |= WHDR_INQUEUE;
+
+        sel = (WORD)((DWORD)hdr->lpData >> 16);
+        off = (WORD)((DWORD)hdr->lpData & 0xFFFFu);
+        sel_base = GETSELECTORBASE(sel);
+
+        ph = &cl->q[cl->q_tail];
+        ph->lpHdr    = hdr;
+        ph->lin_base = sel_base + (DWORD)off;
+        ph->pushed   = 0;
+        ph->total    = hdr->dwBufferLength;
+        cl->bytes_queued_end += hdr->dwBufferLength;
+        ph->end_byte = cl->bytes_queued_end;
+
+        cl->q_tail = (WORD)((cl->q_tail + 1u) % MAX_PENDING_HDRS);
+        cl->q_count++;
+
+        /* Push immediately so audio begins without waiting for next 10ms tick */
+        pump_client(cl);
+        return MMSYSERR_NOERROR;
+    }
+
+    case WODM_PAUSE:
+        cl = get_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        viosnd_pm_call(g_vxd_api, VIOSND_API_PAUSE, (WORD)cl->vxd_slot, 1u, 0, 0);
+        return MMSYSERR_NOERROR;
+
+    case WODM_RESTART:
+        cl = get_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        viosnd_pm_call(g_vxd_api, VIOSND_API_PAUSE, (WORD)cl->vxd_slot, 0u, 0, 0);
+        return MMSYSERR_NOERROR;
+
+    case WODM_RESET:
+        cl = get_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        viosnd_pm_call(g_vxd_api, VIOSND_API_RESET, (WORD)cl->vxd_slot, 0, 0, 0);
+        while (cl->q_count > 0) {
+            WAVEHDR16 FAR *hdr = cl->q[cl->q_head].lpHdr;
+            cl->q_head = (WORD)((cl->q_head + 1u) % MAX_PENDING_HDRS);
+            cl->q_count--;
+            hdr->dwFlags &= ~WHDR_INQUEUE;
+            hdr->dwFlags |= WHDR_DONE;
+            notify_client(cl, WOM_DONE, (DWORD)hdr);
+        }
+        cl->bytes_queued_end = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
+        return MMSYSERR_NOERROR;
+
+    case WODM_GETPOS: {
+        MMTIME16 FAR *mmt = (MMTIME16 FAR *)dwParam1;
+        DWORD played;
+        cl = get_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        if (!mmt) return MMSYSERR_INVALPARAM;
+        played = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
+        if (mmt->wType == TIME_SAMPLES && cl->frame_bytes) {
+            mmt->u.sample = u32_div(played, (DWORD)cl->frame_bytes);
+        } else if (mmt->wType == TIME_MS && cl->frame_bytes && cl->sample_rate) {
+            DWORD samples = u32_div(played, (DWORD)cl->frame_bytes);
+            DWORD secs    = u32_div(samples, (DWORD)cl->sample_rate);
+            DWORD rem     = samples - u32_mul(secs, (DWORD)cl->sample_rate);
+            mmt->u.ms     = u32_mul(secs, 1000UL) + u32_div(u32_mul(rem, 1000UL), (DWORD)cl->sample_rate);
+        } else {
+            mmt->wType = TIME_BYTES;
+            mmt->u.cb  = played;
+        }
+        return MMSYSERR_NOERROR;
+    }
+
+    case WODM_GETVOLUME: {
+        LPDWORD lpVol = (LPDWORD)dwParam1;
+        WORD slot = 0;
+        if (!lpVol) return MMSYSERR_INVALPARAM;
+        cl = get_client(dwUser);
+        if (cl) slot = cl->vxd_slot;
+        *lpVol = viosnd_pm_call_cx_dx(g_vxd_api, VIOSND_API_GET_VOLUME, slot);
+        return MMSYSERR_NOERROR;
+    }
+
+    case WODM_SETVOLUME: {
+        WORD vl = (WORD)(dwParam1 & 0xFFFFu);
+        WORD vr = (WORD)(dwParam1 >> 16);
+        cl = get_client(dwUser);
+        if (cl) {
+            viosnd_pm_call(g_vxd_api, VIOSND_API_SET_VOLUME, (WORD)cl->vxd_slot, vl, vr, 0);
+        } else {
+            WORD i;
+            for (i = 0; i < VIOSND9_MAX_CLIENTS; i++) {
+                viosnd_pm_call(g_vxd_api, VIOSND_API_SET_VOLUME, i, vl, vr, 0);
+            }
+        }
+        return MMSYSERR_NOERROR;
+    }
+
+    default:
+        return MMSYSERR_NOTSUPPORTED;
+    }
+}
+
+/* ============================================================================
+ * Win16 Mixer API (mxdMessage) - Real Host PipeWire Audio Control + Wave + Linux Apps
+ * ============================================================================ */
+static mix_client_t *get_mix_client(DWORD dwUser) {
+    if (dwUser < 1UL || dwUser > MAX_MIX_CLIENTS) return 0;
+    if (!g_mix_clients[dwUser - 1u].in_use) return 0;
+    return &g_mix_clients[dwUser - 1u];
+}
+
+static void fill_mixer_line(WORD dev_id, DWORD line_id, MIXERLINE16 FAR *ml) {
+    WORD i;
+    LPBYTE p = (LPBYTE)ml;
+    DWORD saved_cb = ml->cbStruct;
+    for (i = 0; i < sizeof(MIXERLINE16); i++) p[i] = 0;
+    ml->cbStruct = saved_cb ? saved_cb : (DWORD)sizeof(MIXERLINE16);
+    ml->dwLineID = line_id;
+
+    if (line_id == LINE_ID_DST_SPEAKERS) {
+        ml->dwDestination   = 0UL;
+        ml->dwSource        = 0UL;
+        ml->fdwLine         = MIXERLINE_LINEF_ACTIVE;
+        ml->dwComponentType = MIXERLINE_COMPONENTTYPE_DST_SPEAKERS;
+        ml->cChannels       = 2UL;
+        ml->cConnections    = 2UL;
+        ml->cControls       = 2UL;
+        str_copy_far(ml->szShortName, "Volume Control", 16u);
+        str_copy_far(ml->szName,      "Volume Control", 64u);
+        ml->Target.dwType   = MIXERLINE_TARGETTYPE_UNDEFINED;
+    } else if (line_id == LINE_ID_SRC_WAVE) {
+        ml->dwDestination   = 0UL;
+        ml->dwSource        = 0UL;
+        ml->fdwLine         = MIXERLINE_LINEF_ACTIVE | MIXERLINE_LINEF_SOURCE;
+        ml->dwComponentType = MIXERLINE_COMPONENTTYPE_SRC_WAVEOUT;
+        ml->cChannels       = 2UL;
+        ml->cConnections    = 0UL;
+        ml->cControls       = 2UL;
+        str_copy_far(ml->szShortName, "Wave", 16u);
+        str_copy_far(ml->szName,      "Wave", 64u);
+        ml->Target.dwType         = MIXERLINE_TARGETTYPE_WAVEOUT;
+        ml->Target.dwDeviceID     = (DWORD)dev_id;
+        ml->Target.wMid           = 1u;
+        ml->Target.wPid           = 0x1059u;
+        ml->Target.vDriverVersion = 0x0200u;
+        get_host_sink_name(dev_id, 0u, (char FAR *)ml->Target.szPname, 32u);
+    } else {
+        ml->dwDestination   = 0UL;
+        ml->dwSource        = 1UL;
+        ml->fdwLine         = MIXERLINE_LINEF_ACTIVE | MIXERLINE_LINEF_SOURCE;
+        ml->dwComponentType = MIXERLINE_COMPONENTTYPE_SRC_LINE;
+        ml->cChannels       = 2UL;
+        ml->cConnections    = 0UL;
+        ml->cControls       = 2UL;
+        str_copy_far(ml->szShortName, "Linux Apps", 16u);
+        str_copy_far(ml->szName,      "Linux Portal Apps", 64u);
+        ml->Target.dwType   = MIXERLINE_TARGETTYPE_UNDEFINED;
+    }
+}
+
+static void fill_mixer_control(DWORD ctrl_id, MIXERCONTROL16 FAR *mc) {
+    WORD i;
+    LPBYTE p = (LPBYTE)mc;
+    for (i = 0; i < sizeof(MIXERCONTROL16); i++) p[i] = 0;
+    mc->cbStruct    = (DWORD)sizeof(MIXERCONTROL16);
+    mc->dwControlID = ctrl_id;
+
+    switch (ctrl_id) {
+    case VIOSND_CTRL_MASTER_VOL:
+        mc->dwControlType = MIXERCONTROL_CONTROLTYPE_VOLUME;
+        mc->fdwControl    = 0UL;
+        mc->Bounds[0]     = 0UL;
+        mc->Bounds[1]     = 65535UL;
+        mc->Metrics[0]    = 192UL;
+        str_copy_far(mc->szShortName, "Master Vol", 16u);
+        str_copy_far(mc->szName,      "Master Volume", 64u);
+        break;
+    case VIOSND_CTRL_MASTER_MUTE:
+        mc->dwControlType = MIXERCONTROL_CONTROLTYPE_MUTE;
+        mc->fdwControl    = MIXERCONTROL_CONTROLF_UNIFORM;
+        mc->Bounds[0]     = 0UL;
+        mc->Bounds[1]     = 1UL;
+        str_copy_far(mc->szShortName, "Master Mute", 16u);
+        str_copy_far(mc->szName,      "Mute All", 64u);
+        break;
+    case VIOSND_CTRL_WAVE_VOL:
+        mc->dwControlType = MIXERCONTROL_CONTROLTYPE_VOLUME;
+        mc->fdwControl    = 0UL;
+        mc->Bounds[0]     = 0UL;
+        mc->Bounds[1]     = 65535UL;
+        mc->Metrics[0]    = 192UL;
+        str_copy_far(mc->szShortName, "Wave Vol", 16u);
+        str_copy_far(mc->szName,      "Wave Volume", 64u);
+        break;
+    case VIOSND_CTRL_WAVE_MUTE:
+        mc->dwControlType = MIXERCONTROL_CONTROLTYPE_MUTE;
+        mc->fdwControl    = MIXERCONTROL_CONTROLF_UNIFORM;
+        mc->Bounds[0]     = 0UL;
+        mc->Bounds[1]     = 1UL;
+        str_copy_far(mc->szShortName, "Wave Mute", 16u);
+        str_copy_far(mc->szName,      "Wave Mute", 64u);
+        break;
+    case VIOSND_CTRL_APPS_VOL:
+        mc->dwControlType = MIXERCONTROL_CONTROLTYPE_VOLUME;
+        mc->fdwControl    = 0UL;
+        mc->Bounds[0]     = 0UL;
+        mc->Bounds[1]     = 65535UL;
+        mc->Metrics[0]    = 192UL;
+        str_copy_far(mc->szShortName, "Apps Vol", 16u);
+        str_copy_far(mc->szName,      "Linux Apps Volume", 64u);
+        break;
+    case VIOSND_CTRL_APPS_MUTE:
+    default:
+        mc->dwControlType = MIXERCONTROL_CONTROLTYPE_MUTE;
+        mc->fdwControl    = MIXERCONTROL_CONTROLF_UNIFORM;
+        mc->Bounds[0]     = 0UL;
+        mc->Bounds[1]     = 1UL;
+        str_copy_far(mc->szShortName, "Apps Mute", 16u);
+        str_copy_far(mc->szName,      "Linux Apps Mute", 64u);
+        break;
+    }
+}
+
+DWORD LOADDS FAR PASCAL mxdMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD dwParam2) {
+    mix_client_t *mc;
+    WORD dev_id, cnt;
+
+    switch (uMsg) {
+    case MXDM_INIT:
+        init_vxd_link();
+        return MMSYSERR_NOERROR;
+
+    case MXDM_GETNUMDEVS:
+        return (DWORD)get_host_sink_count();
+
+    case MXDM_GETDEVCAPS: {
+        MIXERCAPS16 caps;
+        WORD i, copy_sz;
+        LPBYTE dst = (LPBYTE)dwParam1;
+        LPBYTE src = (LPBYTE)&caps;
+        cnt = get_host_sink_count();
+        if (uDeviceID >= cnt || !dst) return MMSYSERR_BADDEVICEID;
+        for (i = 0; i < sizeof(caps); i++) src[i] = 0;
+        caps.wMid           = 1u;
+        caps.wPid           = 0x1059u;
+        caps.vDriverVersion = 0x0200u;
+        get_host_sink_name(uDeviceID, 0u, (char FAR *)caps.szPname, 32u);
+        caps.fdwSupport     = 0UL;
+        caps.cDestinations  = 1UL;
+        copy_sz = (dwParam2 < sizeof(caps)) ? (WORD)dwParam2 : (WORD)sizeof(caps);
+        for (i = 0; i < copy_sz; i++) dst[i] = src[i];
+        return MMSYSERR_NOERROR;
+    }
+
+    case MXDM_OPEN: {
+        MIXEROPENDESC16 FAR *desc = (MIXEROPENDESC16 FAR *)dwParam1;
+        WORD slot, i;
+        cnt = get_host_sink_count();
+        if (uDeviceID >= cnt) return MMSYSERR_BADDEVICEID;
+        if (!dwUser || !desc) return MMSYSERR_INVALPARAM;
+        slot = MAX_MIX_CLIENTS;
+        for (i = 0; i < MAX_MIX_CLIENTS; i++) {
+            if (!g_mix_clients[i].in_use) { slot = i; break; }
+        }
+        if (slot >= MAX_MIX_CLIENTS) return MMSYSERR_ALLOCATED;
+
+        mc = &g_mix_clients[slot];
+        mc->in_use      = 1u;
+        mc->dev_id      = (BYTE)uDeviceID;
+        mc->hmx         = desc->hmx;
+        mc->dwCallback  = desc->dwCallback;
+        mc->dwInstance  = desc->dwInstance;
+        mc->dwOpenFlags = dwParam2;
+        *(LPDWORD)dwUser = (DWORD)(slot + 1u);
+        g_mix_open_count++;
+        start_mix_timer_if_needed();
+        return MMSYSERR_NOERROR;
+    }
+
+    case MXDM_CLOSE:
+        mc = get_mix_client(dwUser);
+        if (!mc) return MMSYSERR_INVALHANDLE;
+        mc->in_use = 0u;
+        if (g_mix_open_count > 0u) g_mix_open_count--;
+        stop_mix_timer_if_idle();
+        return MMSYSERR_NOERROR;
+
+    case MXDM_GETLINEINFO: {
+        MIXERLINE16 FAR *ml = (MIXERLINE16 FAR *)dwParam1;
+        DWORD q = dwParam2 & MIXER_GETLINEINFOF_QUERYMASK;
+        mc = get_mix_client(dwUser);
+        dev_id = mc ? (WORD)mc->dev_id : uDeviceID;
+        cnt = get_host_sink_count();
+        if (dev_id >= cnt) return MMSYSERR_BADDEVICEID;
+        if (!ml || ml->cbStruct < sizeof(MIXERLINE16)) return MMSYSERR_INVALPARAM;
+
+        if (q == MIXER_GETLINEINFOF_DESTINATION) {
+            if (ml->dwDestination != 0UL) return MIXERR_INVALLINE;
+            fill_mixer_line(dev_id, LINE_ID_DST_SPEAKERS, ml);
+            return MMSYSERR_NOERROR;
+        }
+        if (q == MIXER_GETLINEINFOF_SOURCE) {
+            if (ml->dwDestination != 0UL) return MIXERR_INVALLINE;
+            if (ml->dwSource == 0UL) {
+                fill_mixer_line(dev_id, LINE_ID_SRC_WAVE, ml);
+                return MMSYSERR_NOERROR;
+            }
+            if (ml->dwSource == 1UL) {
+                fill_mixer_line(dev_id, LINE_ID_SRC_APPS, ml);
+                return MMSYSERR_NOERROR;
+            }
+            return MIXERR_INVALLINE;
+        }
+        if (q == MIXER_GETLINEINFOF_LINEID) {
+            if (ml->dwLineID == LINE_ID_DST_SPEAKERS ||
+                ml->dwLineID == LINE_ID_SRC_WAVE ||
+                ml->dwLineID == LINE_ID_SRC_APPS) {
+                fill_mixer_line(dev_id, ml->dwLineID, ml);
+                return MMSYSERR_NOERROR;
+            }
+            return MIXERR_INVALLINE;
+        }
+        if (q == MIXER_GETLINEINFOF_COMPONENTTYPE) {
+            if (ml->dwComponentType == MIXERLINE_COMPONENTTYPE_DST_SPEAKERS) {
+                fill_mixer_line(dev_id, LINE_ID_DST_SPEAKERS, ml);
+                return MMSYSERR_NOERROR;
+            }
+            if (ml->dwComponentType == MIXERLINE_COMPONENTTYPE_SRC_WAVEOUT) {
+                fill_mixer_line(dev_id, LINE_ID_SRC_WAVE, ml);
+                return MMSYSERR_NOERROR;
+            }
+            if (ml->dwComponentType == MIXERLINE_COMPONENTTYPE_SRC_LINE) {
+                fill_mixer_line(dev_id, LINE_ID_SRC_APPS, ml);
+                return MMSYSERR_NOERROR;
+            }
+            return MIXERR_INVALLINE;
+        }
+        if (q == MIXER_GETLINEINFOF_TARGETTYPE) {
+            if (ml->Target.dwType == MIXERLINE_TARGETTYPE_WAVEOUT) {
+                fill_mixer_line(dev_id, LINE_ID_SRC_WAVE, ml);
+                return MMSYSERR_NOERROR;
+            }
+            return MIXERR_INVALLINE;
+        }
+        return MMSYSERR_INVALPARAM;
+    }
+
+    case MXDM_GETLINECONTROLS: {
+        MIXERLINECONTROLS16 FAR *mlc = (MIXERLINECONTROLS16 FAR *)dwParam1;
+        DWORD q = dwParam2 & MIXER_GETLINECONTROLSF_QUERYMASK;
+        DWORD base_ctrl = 0xFFFFFFFFUL;
+        mc = get_mix_client(dwUser);
+        dev_id = mc ? (WORD)mc->dev_id : uDeviceID;
+        cnt = get_host_sink_count();
+        if (dev_id >= cnt) return MMSYSERR_BADDEVICEID;
+        if (!mlc || !mlc->pamxctrl || mlc->cbmxctrl < sizeof(MIXERCONTROL16)) return MMSYSERR_INVALPARAM;
+
+        if (q == MIXER_GETLINECONTROLSF_ONEBYID) {
+            if (mlc->dwCtrlOrType >= VIOSND_CTRL_COUNT) return MIXERR_INVALCONTROL;
+            fill_mixer_control(mlc->dwCtrlOrType, mlc->pamxctrl);
+            return MMSYSERR_NOERROR;
+        }
+
+        if (mlc->dwLineID == LINE_ID_DST_SPEAKERS) base_ctrl = VIOSND_CTRL_MASTER_VOL;
+        else if (mlc->dwLineID == LINE_ID_SRC_WAVE) base_ctrl = VIOSND_CTRL_WAVE_VOL;
+        else if (mlc->dwLineID == LINE_ID_SRC_APPS) base_ctrl = VIOSND_CTRL_APPS_VOL;
+        else return MIXERR_INVALLINE;
+
+        if (q == MIXER_GETLINECONTROLSF_ALL) {
+            if (mlc->cControls < 2UL) return MMSYSERR_INVALPARAM;
+            fill_mixer_control(base_ctrl + 0UL, &mlc->pamxctrl[0]);
+            fill_mixer_control(base_ctrl + 1UL, &mlc->pamxctrl[1]);
+            return MMSYSERR_NOERROR;
+        }
+        if (q == MIXER_GETLINECONTROLSF_ONEBYTYPE) {
+            if (mlc->dwCtrlOrType == MIXERCONTROL_CONTROLTYPE_VOLUME) {
+                fill_mixer_control(base_ctrl + 0UL, mlc->pamxctrl);
+                return MMSYSERR_NOERROR;
+            }
+            if (mlc->dwCtrlOrType == MIXERCONTROL_CONTROLTYPE_MUTE) {
+                fill_mixer_control(base_ctrl + 1UL, mlc->pamxctrl);
+                return MMSYSERR_NOERROR;
+            }
+            return MIXERR_INVALCONTROL;
+        }
+        return MMSYSERR_INVALPARAM;
+    }
+
+    case MXDM_GETCONTROLDETAILS: {
+        MIXERCONTROLDETAILS16 FAR *mcd = (MIXERCONTROLDETAILS16 FAR *)dwParam1;
+        MIXERCONTROLDETAILS_UNSIGNED16 FAR *vals;
+        DWORD raw;
+        WORD vl, vr;
+        mc = get_mix_client(dwUser);
+        dev_id = mc ? (WORD)mc->dev_id : uDeviceID;
+        cnt = get_host_sink_count();
+        if (dev_id >= cnt) return MMSYSERR_BADDEVICEID;
+        if (!mcd || !mcd->paDetails || mcd->cbDetails < 4UL) return MMSYSERR_INVALPARAM;
+        if (mcd->dwControlID >= VIOSND_CTRL_COUNT) return MIXERR_INVALCONTROL;
+
+        vals = (MIXERCONTROLDETAILS_UNSIGNED16 FAR *)mcd->paDetails;
+        raw = viosnd_pm_call_cx_dx(g_vxd_api, VIOSND_API_MIX_GET,
+                                   (WORD)((dev_id & 0xFFu) | ((WORD)mcd->dwControlID << 8)));
+        vl = (WORD)(raw & 0xFFFFu);
+        vr = (WORD)(raw >> 16);
+
+        if (mcd->dwControlID == VIOSND_CTRL_MASTER_MUTE ||
+            mcd->dwControlID == VIOSND_CTRL_WAVE_MUTE ||
+            mcd->dwControlID == VIOSND_CTRL_APPS_MUTE) {
+            vals[0].dwValue = vl ? 1UL : 0UL;
+            if (mcd->cChannels >= 2UL) vals[1].dwValue = vals[0].dwValue;
+        } else {
+            if (mcd->cChannels <= 1UL) {
+                vals[0].dwValue = (vl >= vr) ? (DWORD)vl : (DWORD)vr;
+            } else {
+                vals[0].dwValue = (DWORD)vl;
+                vals[1].dwValue = (DWORD)vr;
+            }
+        }
+        return MMSYSERR_NOERROR;
+    }
+
+    case MXDM_SETCONTROLDETAILS: {
+        MIXERCONTROLDETAILS16 FAR *mcd = (MIXERCONTROLDETAILS16 FAR *)dwParam1;
+        MIXERCONTROLDETAILS_UNSIGNED16 FAR *vals;
+        WORD vl, vr;
+        mc = get_mix_client(dwUser);
+        dev_id = mc ? (WORD)mc->dev_id : uDeviceID;
+        cnt = get_host_sink_count();
+        if (dev_id >= cnt) return MMSYSERR_BADDEVICEID;
+        if (!mcd || !mcd->paDetails || mcd->cbDetails < 4UL) return MMSYSERR_INVALPARAM;
+        if (mcd->dwControlID >= VIOSND_CTRL_COUNT) return MIXERR_INVALCONTROL;
+
+        vals = (MIXERCONTROLDETAILS_UNSIGNED16 FAR *)mcd->paDetails;
+        if (mcd->dwControlID == VIOSND_CTRL_MASTER_MUTE ||
+            mcd->dwControlID == VIOSND_CTRL_WAVE_MUTE ||
+            mcd->dwControlID == VIOSND_CTRL_APPS_MUTE) {
+            vl = vals[0].dwValue ? 1u : 0u;
+            vr = vl;
+        } else if (mcd->cChannels <= 1UL) {
+            /* Uniform taskbar slider: preserve existing L/R balance ratio! */
+            DWORD cur = viosnd_pm_call_cx_dx(g_vxd_api, VIOSND_API_MIX_GET,
+                                             (WORD)((dev_id & 0xFFu) | ((WORD)mcd->dwControlID << 8)));
+            WORD old_l = (WORD)(cur & 0xFFFFu);
+            WORD old_r = (WORD)(cur >> 16);
+            DWORD nv = (vals[0].dwValue > 65535UL) ? 65535UL : vals[0].dwValue;
+            WORD old_max = (old_l >= old_r) ? old_l : old_r;
+            if (old_max == 0u || old_l == old_r) {
+                vl = (WORD)nv;
+                vr = (WORD)nv;
+            } else {
+                vl = (WORD)u32_div(u32_mul(nv, (DWORD)old_l), (DWORD)old_max);
+                vr = (WORD)u32_div(u32_mul(nv, (DWORD)old_r), (DWORD)old_max);
+            }
+        } else {
+            vl = (vals[0].dwValue > 65535UL) ? 65535u : (WORD)vals[0].dwValue;
+            vr = (vals[1].dwValue > 65535UL) ? 65535u : (WORD)vals[1].dwValue;
+        }
+
+        viosnd_pm_call(g_vxd_api, VIOSND_API_MIX_SET,
+                       (WORD)((dev_id & 0xFFu) | ((WORD)mcd->dwControlID << 8)),
+                       vl, vr, 0u);
+        notify_mixer_ctrl(dev_id, mcd->dwControlID);
+        return MMSYSERR_NOERROR;
+    }
+
+    default:
+        return MMSYSERR_NOTSUPPORTED;
+    }
+}

@@ -1,0 +1,51 @@
+; viosnd9.inf - Windows 98 SE Native VirtIO-Sound 1.0 Audio Device INF
+[Version]
+Signature="$CHICAGO$"
+Class=MEDIA
+ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%Mfg%
+DriverVer=12/17/2026,1.0.0.0
+
+[DestinationDirs]
+DefaultDestDir=11
+VioSnd.Copy=11
+
+[Manufacturer]
+%Mfg%=VioSndMfg
+
+[VioSndMfg]
+%VioSnd.DeviceDesc%=VioSnd.Install,PCI\VEN_1AF4&DEV_1059
+
+[VioSnd.Install]
+CopyFiles=VioSnd.Copy
+AddReg=VioSnd.AddReg
+UpdateInis=VioSnd.Ini
+
+[VioSnd.Copy]
+viosnd9.vxd
+viosnd9.drv
+
+[VioSnd.AddReg]
+HKR,,DevLoader,,*vmm
+HKR,,DriverDesc,,%VioSnd.DeviceDesc%
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\viosnd9.drv,Driver,,viosnd9.drv
+HKR,Drivers\wave\viosnd9.drv,Description,,%VioSnd.DeviceDesc%
+HKR,Drivers\mixer\viosnd9.drv,Driver,,viosnd9.drv
+HKR,Drivers\mixer\viosnd9.drv,Description,,%VioSnd.DeviceDesc%
+
+[VioSnd.Ini]
+system.ini,386Enh,,"device=viosnd9.vxd"
+system.ini,drivers,,"wave=viosnd9.drv"
+system.ini,drivers,,"mixer=viosnd9.drv"
+
+[SourceDisksNames]
+1="Win98SE VirtIO-Sound Driver Disk","",1
+
+[SourceDisksFiles]
+viosnd9.vxd=1
+viosnd9.drv=1
+
+[Strings]
+Mfg="Win98 VirtIO Lab"
+VioSnd.DeviceDesc="VirtIO-Sound 1.0 Audio Device"

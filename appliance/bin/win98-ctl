@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# /usr/local/bin/win98-ctl - Host Management CLI for Win98SE Pure-VirtIO Debian Appliance
+set -euo pipefail
+
+CONF="/etc/win98-appliance.conf"
+[[ -f "${CONF}" ]] && source "${CONF}"
+RUN_DIR="/run/win98-appliance"
+LOG_DIR="${WIN98_LOG_DIR:-/var/log/win98-appliance}"
+
+usage() {
+  cat <<EOF
+Win98SE Pure-VirtIO Debian Appliance Control (win98-ctl)
+
+Usage: win98-ctl <command> [args]
+  status                 Show appliance status, GPU, audio, bridges, and URLs
+  diag                   Dump full bare-metal GPU/NIC/audio/KVM/Win98 diagnostics
+  start | stop | restart Control win98-appliance.service
+  mode <kiosk|headless|auto|persist|snapshot|gl-auto|gl-sw|gl-off|stage3-on|stage3-off>
+                         Update display, VirGL, Stage-3 compositor, or disk mode
+  enable-nvidia          Install Debian 13 proprietary NVIDIA driver + modeset=1 + low-latency Xorg
+  install-win98 <iso|/dev/sr0|cdrom> [size]
+                         Stage Win98SE ISO or physical CD-ROM, pre-stage C:\WIN98\, and boot Setup Mode
+  finish-install [--ram <mb>] [--no-start]
+                         Exit Win98 Setup Mode, seal optional golden backup, and boot Pure-VirtIO Stage-3
+  set-ram <mb>           Update WIN98_RAM_MB (512..3072) in /etc/win98-appliance.conf
+  cd-insert <iso|/dev/sr0|cdrom>
+                         Hot-insert an ISO image or physical CD/DVD drive into running Win98SE (VirtIO-SCSI D:)
+  cd-eject               Eject the virtual/physical CD-ROM tray in running Win98SE
+  fetch-patcher9x        Download & SHA-256 verify MIT JHRobotics/patcher9x (CPU/TLB & >512MB RAM fix)
+  reset-golden           Restore working win98.qcow2 from immutable golden backup
+  usb-list               List host USB devices available for passthrough
+  usb-attach <vid:pid>   Hot-plug a host USB device into Win98SE EHCI via QMP
+  sync-apps              Discover Linux .desktop apps and refresh Win98 Start Menu/Desktop icons
+  logs                   Tail live Ring-0 Port 0xE9 debugcon & session logs
+EOF
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "${cmd}" in
+  status)
+    echo "=== Win98SE Pure-VirtIO Debian Micro-Host ==="
+    systemctl is-active --quiet win98-appliance.service 2>/dev/null && st="ACTIVE" || st="INACTIVE"
+    echo " Service:      ${st}"
+    if [[ -f "${RUN_DIR}/state.env" ]]; then
+      source "${RUN_DIR}/state.env"
+      echo " Boot Mode:    $( [[ "${LIVE_BOOT:-0}" == "1" ]] && echo "LIVE ISO (RAM COW)" || echo "INSTALLED (${DISK_MODE})" )"
+      echo " Display Mode: ${EFFECTIVE_MODE} (Backend: ${KIOSK_BACKEND:-auto}, RAM: ${RAM_MB} MB)"
+      echo " GPU / VirGL:  driver=${GPU_DRIVER:-unknown}, node=${GPU_NODE} (${GPU_KIND}), gl=${USE_VIRGL_GL:-1}"
+      echo " Audio Stack:  virtio-sound-pci -> ${AUDIO_DRV}"
+      echo " Linux Portal: 127.0.0.1:${WIN98_PORTAL_PORT:-9898} ($( [[ "${USE_STAGE3:-0}" == "1" ]] && echo "Stage-3 GPU DMA-BUF Chroma-Key" || echo "Stage-2 IVSHMEM" ), pid=${PORTAL_PID:-none})"
+      echo " Native 9P L:: \\\\VIOFS\\LINUX -> ${WIN98_DATA_DIR:-/var/lib/win98} (virtio-9p-pci addr=0xa)"
+      echo " Win98 FUSE C: ${WIN98_C_MOUNT:-/mnt/win98/C} (pid=${FUSE_PID:-none}, appsync=${APPSYNC_PID:-none}, openuri=${OPENURI_PID:-none}, trayd=${TRAYD_PID:-none})"
+      echo " SMB1 Share:   \\\\LINUXHOST\\SHARED -> ${WIN98_SHARED_DIR:-/var/lib/win98/shared} (pid=${SMB_PID:-none})"
+      echo " LAN / SSH:    ${LAN_IP} (win98host.local)"
+      if [[ "${EFFECTIVE_MODE}" == "headless" ]]; then
+        echo " Web + Audio:  http://${LAN_IP}:${AUDIO_PORT}/"
+        echo " Native VNC:   ${LAN_IP}:${VNC_PORT}"
+      fi
+    else
+      echo " Runtime:      (not currently running)"
+    fi
+    ;;
+
+  diag)
+    echo "=== KERNEL & CPU ==="
+    uname -a
+    ls -la /dev/kvm 2>/dev/null || echo "NO /dev/kvm!"
+    echo "=== GPU / PCI ==="
+    lspci -nnk | grep -A3 -iE 'vga|3d|display|audio|network|ethernet' || true
+    ls -la /dev/dri 2>/dev/null || echo "NO /dev/dri"
+    echo "=== NETWORK ==="
+    ip -4 -br addr
+    echo "=== AUDIO ==="
+    ls -la /dev/snd 2>/dev/null || echo "NO /dev/snd"
+    echo "=== STATE.ENV ==="
+    cat "${RUN_DIR}/state.env" 2>/dev/null || echo "(none)"
+    echo "=== SESSION.LOG (last 20) ==="
+    tail -n 20 "${LOG_DIR}/session.log" 2>/dev/null || true
+    echo "=== DEBUGCON.LOG (last 20) ==="
+    tail -n 20 "${LOG_DIR}/debugcon.log" 2>/dev/null || true
+    ;;
+
+  start|stop|restart)
+    sudo systemctl "${cmd}" win98-appliance.service
+    ;;
+
+  mode)
+    val="${1:-}"
+    case "${val}" in
+      kiosk|headless|auto)
+        sudo sed -i "s/^WIN98_MODE=.*/WIN98_MODE=\"${val}\"/" "${CONF}"
+        echo "Updated WIN98_MODE=${val}. Run 'win98-ctl restart' to apply."
+        ;;
+      persist|snapshot)
+        sudo sed -i "s/^WIN98_DISK_MODE=.*/WIN98_DISK_MODE=\"${val}\"/" "${CONF}"
+        echo "Updated WIN98_DISK_MODE=${val}. Run 'win98-ctl restart' to apply."
+        ;;
+      gl-auto|gl-sw|gl-off)
+        glv="${val#gl-}"
+        if grep -q '^WIN98_GL_MODE=' "${CONF}"; then
+          sudo sed -i "s/^WIN98_GL_MODE=.*/WIN98_GL_MODE=\"${glv}\"/" "${CONF}"
+        else
+          echo "WIN98_GL_MODE=\"${glv}\"" | sudo tee -a "${CONF}" >/dev/null
+        fi
+        echo "Updated WIN98_GL_MODE=${glv}. Run 'win98-ctl restart' to apply."
+        ;;
+      stage3-on|stage3-off)
+        s3v="1"; [[ "${val}" == "stage3-off" ]] && s3v="0"
+        if grep -q '^WIN98_STAGE3=' "${CONF}"; then
+          sudo sed -i "s/^WIN98_STAGE3=.*/WIN98_STAGE3=\"${s3v}\"/" "${CONF}"
+        else
+          echo "WIN98_STAGE3=\"${s3v}\"" | sudo tee -a "${CONF}" >/dev/null
+        fi
+        echo "Updated WIN98_STAGE3=${s3v}. Run 'win98-ctl restart' to apply."
+        ;;
+      *)
+        echo "Usage: win98-ctl mode <kiosk|headless|auto|persist|snapshot|gl-auto|gl-sw|gl-off|stage3-on|stage3-off>" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+
+  enable-nvidia)
+    echo "=== Enabling Debian 13 Proprietary NVIDIA Driver ==="
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo "$0" enable-nvidia "$@"; fi
+    cat > /etc/apt/sources.list.d/debian-nonfree.sources <<'EOF'
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: main contrib non-free non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y "linux-headers-$(uname -r)" nvidia-driver firmware-misc-nonfree nvidia-vaapi-driver
+    mkdir -p /etc/modprobe.d /etc/X11/xorg.conf.d
+    echo "options nvidia-drm modeset=1 fbdev=1" > /etc/modprobe.d/nvidia-modeset.conf
+    cat > /etc/X11/xorg.conf.d/20-win98-nvidia-lowlat.conf <<'EOF'
+Section "OutputClass"
+    Identifier "win98-nvidia-lowlat"
+    MatchDriver "nvidia-drm"
+    Driver "nvidia"
+    Option "TripleBuffer" "off"
+    Option "NoFlip" "false"
+EndSection
+EOF
+    update-initramfs -u
+    echo "NVIDIA proprietary driver installed! Reboot to activate hardware VirGL 3D & Stage-3 Direct Flip."
+    ;;
+
+  install-win98)
+    WIN98_ISO="${1:-}"
+    DISK_SIZE="${2:-${WIN98_DISK_SIZE:-32G}}"
+    if [[ "${WIN98_ISO}" == "cdrom" || "${WIN98_ISO}" == "cd" ]]; then
+      WIN98_ISO="$(ls -1 /dev/sr[0-9]* 2>/dev/null | head -n 1 || true)"
+      [[ -b "${WIN98_ISO}" ]] || { echo "ERROR: No physical CD/DVD drive (/dev/sr*) detected." >&2; exit 1; }
+    fi
+    [[ -f "${WIN98_ISO}" || -b "${WIN98_ISO}" ]] || {
+      echo "Usage: win98-ctl install-win98 </path/to/win98se.iso|/dev/sr0|cdrom> [size=${WIN98_DISK_SIZE:-32G}]" >&2
+      exit 1
+    }
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo "$0" install-win98 "${WIN98_ISO}" "${DISK_SIZE}"; fi
+    DATA_DIR="${WIN98_DATA_DIR:-/var/lib/win98}"
+    DISK="${WIN98_DISK_IMAGE:-${DATA_DIR}/win98.qcow2}"
+    STAGED_ISO="${DATA_DIR}/isos/win98se.iso"
+    systemctl stop win98-appliance.service 2>/dev/null || true
+    mkdir -p "$(dirname "${DISK}")" "${DATA_DIR}/isos"
+    if [[ -b "${WIN98_ISO}" ]]; then
+      echo "=== Reading physical Windows 98 SE CD-ROM from ${WIN98_ISO} ==="
+      # Read exact ISO9660 PVD sector count (LBA 16 offset 80, uint32 LE) to avoid optical end-of-track read-ahead I/O errors
+      ISO_BLOCKS="$(python3 -c 'import struct, sys; f=open(sys.argv[1],"rb"); f.seek(16*2048); p=f.read(2048); assert p[1:6]==b"CD001", "Not ISO9660"; print(struct.unpack_from("<I",p,80)[0])' "${WIN98_ISO}" 2>/dev/null || true)"
+      if [[ -n "${ISO_BLOCKS}" && "${ISO_BLOCKS}" -gt 1000 && "${ISO_BLOCKS}" -lt 2400000 ]]; then
+        echo "  ISO9660 volume size: ${ISO_BLOCKS} sectors ($(( ISO_BLOCKS * 2048 / 1048576 )) MiB)"
+        dd if="${WIN98_ISO}" of="${STAGED_ISO}" bs=2048 count="${ISO_BLOCKS}" status=progress
+      else
+        echo "  Note: non-standard volume header; reading full disc cleanly..."
+        dd if="${WIN98_ISO}" of="${STAGED_ISO}" bs=2048 conv=noerror,sync status=progress
+      fi
+    elif [[ "$(readlink -f "${WIN98_ISO}")" != "$(readlink -f "${STAGED_ISO}" 2>/dev/null || true)" ]]; then
+      cp "${WIN98_ISO}" "${STAGED_ISO}"
+    fi
+    if [[ ! -f "${DISK}" ]]; then
+      if [[ -x /usr/local/bin/win98-prepare-disk ]]; then
+        /usr/local/bin/win98-prepare-disk "${DISK}" "${DISK_SIZE}" "${STAGED_ISO}"
+      else
+        qemu-img create -f qcow2 "${DISK}" "${DISK_SIZE}"
+      fi
+      chmod 644 "${DISK}"
+    fi
+    cat > "${DATA_DIR}/.install-win98-pending" <<EOF
+WIN98_SETUP_ISO=${STAGED_ISO}
+WIN98_DISK_SIZE=${DISK_SIZE}
+EOF
+    chown -R win98:win98 "${DATA_DIR}"
+    echo "=== Starting Windows 98 SE Setup Mode (TTY1 kiosk or headless noVNC) ==="
+    echo "  Disk:        ${DISK} (${DISK_SIZE}, pre-staged C:\\WIN98\\ + C:\\DRIVERS\\ + C:\\SETUP98.BAT)"
+    echo "  Win98 ISO:   ${STAGED_ISO} (boot 'WITHOUT CD-ROM support' -> run C:\\SETUP98)"
+    [[ -f /usr/share/win98-appliance/deploy.iso ]] && echo "  Drivers CD:  /usr/share/win98-appliance/deploy.iso (also on C:\\DRIVERS\\)"
+    echo "  After installing Win98SE + Pure-VirtIO drivers, run: sudo win98-ctl finish-install"
+    systemctl start win98-appliance.service
+    ;;
+
+  cd-insert)
+    MEDIA="${1:-}"
+    if [[ "${MEDIA}" == "cdrom" || "${MEDIA}" == "cd" ]]; then
+      MEDIA="$(ls -1 /dev/sr[0-9]* 2>/dev/null | head -n 1 || true)"
+    fi
+    [[ -f "${MEDIA}" || -b "${MEDIA}" ]] || { echo "Usage: win98-ctl cd-insert </path/to/disc.iso|/dev/sr0|cdrom>" >&2; exit 1; }
+    [[ -S "${RUN_DIR}/qmp.sock" ]] || { echo "VM QMP socket not active." >&2; exit 1; }
+    MEDIA_ABS="$(readlink -f "${MEDIA}")"
+    python3 - "${RUN_DIR}/qmp.sock" "${MEDIA_ABS}" <<'PY'
+import json, socket, sys
+sock_path, path = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX)
+s.connect(sock_path)
+s.recv(4096)
+s.sendall(b'{"execute":"qmp_capabilities"}\n'); s.recv(4096)
+cmd = {"execute": "blockdev-change-medium", "arguments": {"id": "cdrom0", "filename": path, "format": "raw"}}
+s.sendall((json.dumps(cmd) + "\n").encode())
+print(s.recv(4096).decode(errors="replace").strip())
+s.close()
+PY
+    ;;
+
+  cd-eject)
+    [[ -S "${RUN_DIR}/qmp.sock" ]] || { echo "VM QMP socket not active." >&2; exit 1; }
+    python3 - "${RUN_DIR}/qmp.sock" <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.recv(4096)
+s.sendall(b'{"execute":"qmp_capabilities"}\n'); s.recv(4096)
+cmd = {"execute": "eject", "arguments": {"id": "cdrom0", "force": True}}
+s.sendall((json.dumps(cmd) + "\n").encode())
+print(s.recv(4096).decode(errors="replace").strip())
+s.close()
+PY
+    ;;
+
+  set-ram)
+    RAM_VAL="${1:-}"
+    [[ "${RAM_VAL}" =~ ^[0-9]+$ ]] && (( RAM_VAL >= 512 && RAM_VAL <= 3072 )) || {
+      echo "Usage: win98-ctl set-ram <512..3072>" >&2
+      exit 1
+    }
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo "$0" set-ram "${RAM_VAL}"; fi
+    if grep -q '^WIN98_RAM_MB=' "${CONF}"; then
+      sed -i "s/^WIN98_RAM_MB=.*/WIN98_RAM_MB=\"${RAM_VAL}\"/" "${CONF}"
+    else
+      echo "WIN98_RAM_MB=\"${RAM_VAL}\"" >> "${CONF}"
+    fi
+    echo "Updated WIN98_RAM_MB=${RAM_VAL} in ${CONF}."
+    ;;
+
+  finish-install)
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo "$0" finish-install "$@"; fi
+    NO_START=0
+    NEW_RAM=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --no-start) NO_START=1; shift ;;
+        --ram)      NEW_RAM="${2:-}"; shift 2 ;;
+        --ram=*)    NEW_RAM="${1#--ram=}"; shift ;;
+        *)          shift ;;
+      esac
+    done
+    DATA_DIR="${WIN98_DATA_DIR:-/var/lib/win98}"
+    DISK="${WIN98_DISK_IMAGE:-${DATA_DIR}/win98.qcow2}"
+    GOLDEN="${WIN98_GOLDEN_IMAGE:-${DATA_DIR}/win98-golden.qcow2.bak}"
+    if [[ "${NO_START}" == "0" ]]; then
+      systemctl stop win98-appliance.service 2>/dev/null || true
+    fi
+    rm -f "${DATA_DIR}/.install-win98-pending" \
+          "${DATA_DIR}/.pending-appliance-action" \
+          "${WIN98_SHARED_DIR:-${DATA_DIR}/shared}/win98-appliance-action.txt"
+    if [[ -n "${NEW_RAM}" && "${NEW_RAM}" =~ ^[0-9]+$ ]] && (( NEW_RAM >= 512 && NEW_RAM <= 3072 )); then
+      if grep -q '^WIN98_RAM_MB=' "${CONF}"; then
+        sed -i "s/^WIN98_RAM_MB=.*/WIN98_RAM_MB=\"${NEW_RAM}\"/" "${CONF}"
+      else
+        echo "WIN98_RAM_MB=\"${NEW_RAM}\"" >> "${CONF}"
+      fi
+      echo "Updated WIN98_RAM_MB=${NEW_RAM} (patcher9x verified)."
+    fi
+    if [[ -f "${DISK}" && ! -f "${GOLDEN}" ]]; then
+      echo "Sealing clean golden backup -> ${GOLDEN} (enables 'win98-ctl reset-golden')..."
+      mv "${DISK}" "${GOLDEN}"
+      chmod 444 "${GOLDEN}"
+      (cd "${DATA_DIR}" && qemu-img create -f qcow2 -b "$(basename "${GOLDEN}")" -F qcow2 "$(basename "${DISK}")" >/dev/null)
+      chmod 644 "${DISK}"
+      chown win98:win98 "${GOLDEN}" "${DISK}"
+    fi
+    if [[ "${NO_START}" == "0" ]]; then
+      echo "Switched to Pure-VirtIO + Stage-3 GPU mode. Starting win98-appliance.service..."
+      systemctl start win98-appliance.service
+    else
+      echo "Switched to Pure-VirtIO + Stage-3 GPU mode (in-place transition)."
+    fi
+    ;;
+
+  fetch-patcher9x)
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo "$0" fetch-patcher9x "$@"; fi
+    P9X_VER="0.9.91"
+    P9X_URL="https://github.com/JHRobotics/patcher9x/releases/download/v${P9X_VER}"
+    P9X_BOOT_SHA="ca4fddeb6ad44f63f42f50c668b5e9e1587f9686b21d5a68c3beac1f5781ed03"
+    P9X_W32_SHA="6218b2da6a655103e0d06a6f65abce0072a78600080fabe6d5c0a1bd8e850c0e"
+    mkdir -p /usr/share/win98-appliance/patcher9x "${WIN98_SHARED_DIR:-/var/lib/win98/shared}/patcher9x"
+    TMP_P9X="$(mktemp -d)"
+    trap 'rm -rf "${TMP_P9X}"' EXIT
+    echo "Downloading JHRobotics/patcher9x v${P9X_VER} (MIT)..."
+    wget -qO /usr/share/win98-appliance/patcher9x/patcher9x-boot.ima "${P9X_URL}/patcher9x-${P9X_VER}-boot.ima"
+    echo "${P9X_BOOT_SHA}  /usr/share/win98-appliance/patcher9x/patcher9x-boot.ima" | sha256sum -c -
+    wget -qO "${TMP_P9X}/win32.zip" "${P9X_URL}/patcher9x-${P9X_VER}-win32.zip"
+    echo "${P9X_W32_SHA}  ${TMP_P9X}/win32.zip" | sha256sum -c -
+    python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+      "${TMP_P9X}/win32.zip" "${WIN98_SHARED_DIR:-/var/lib/win98/shared}/patcher9x"
+    cp /usr/share/win98-appliance/patcher9x/patcher9x-boot.ima "${WIN98_SHARED_DIR:-/var/lib/win98/shared}/patcher9x/"
+    chown -R win98:win98 "${WIN98_SHARED_DIR:-/var/lib/win98/shared}/patcher9x"
+    echo "Installed MIT JHRobotics/patcher9x v${P9X_VER} (floppy auto-mounted in Setup Mode, win32 in L:\\shared\\patcher9x\\)."
+    ;;
+
+  install-to-disk)
+    echo "Permanent bare-metal installs now use the official Debian 13 Installer ISO (win98-debian-installer.iso)" >&2
+    echo "or install directly onto an existing Debian 13 host with: sudo apt install ./win98-virtio-appliance_*.deb" >&2
+    exit 1
+    ;;
+
+  reset-golden)
+    GOLDEN="${WIN98_GOLDEN_IMAGE:-/var/lib/win98/win98-golden.qcow2.bak}"
+    DISK="${WIN98_DISK_IMAGE:-/var/lib/win98/win98.qcow2}"
+    [[ -f "${GOLDEN}" ]] || { echo "Golden backup not found: ${GOLDEN}" >&2; exit 1; }
+    sudo systemctl stop win98-appliance.service 2>/dev/null || true
+    sudo rm -f "${DISK}"
+    sudo -u win98 qemu-img create -f qcow2 -b "${GOLDEN}" -F qcow2 "${DISK}" >/dev/null
+    sudo chmod 644 "${DISK}"
+    echo "Reset COW disk ${DISK} cleanly from ${GOLDEN}."
+    ;;
+
+  usb-list)
+    lsusb 2>/dev/null || echo "Install usbutils to list USB devices."
+    ;;
+
+  usb-attach)
+    vp="${1:-}"
+    [[ "${vp}" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]] || { echo "Usage: win98-ctl usb-attach <vid:pid>" >&2; exit 1; }
+    vid="0x${vp%:*}"
+    pid="0x${vp#*:}"
+    [[ -S "${RUN_DIR}/qmp.sock" ]] || { echo "VM QMP socket not active." >&2; exit 1; }
+    python3 - "${RUN_DIR}/qmp.sock" "${vid}" "${pid}" <<'PY'
+import socket, json, sys
+sock_path, vid, pid = sys.argv[1], int(sys.argv[2], 16), int(sys.argv[3], 16)
+s = socket.socket(socket.AF_UNIX)
+s.connect(sock_path)
+s.recv(4096)
+s.sendall(b'{"execute":"qmp_capabilities"}\n'); s.recv(4096)
+cmd = {"execute": "device_add", "arguments": {
+    "driver": "usb-host", "bus": "ehci.0",
+    "vendorid": vid, "productid": pid,
+    "id": f"usb_{vid:04x}_{pid:04x}"
+}}
+s.sendall((json.dumps(cmd) + "\n").encode())
+print(s.recv(4096).decode(errors="replace").strip())
+s.close()
+PY
+    ;;
+
+  sync-apps)
+    if [[ "$(id -un)" == "win98" ]]; then
+      /usr/local/bin/portal-appsync
+    else
+      sudo -u win98 /usr/local/bin/portal-appsync
+    fi
+    ;;
+
+  logs)
+    tail -n 40 -f "${LOG_DIR}/session.log" "${LOG_DIR}/debugcon.log" 2>/dev/null
+    ;;
+
+  -h|--help|help)
+    usage
+    ;;
+
+  *)
+    echo "Unknown command: ${cmd}" >&2
+    usage
+    exit 1
+    ;;
+esac

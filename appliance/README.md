@@ -1,0 +1,87 @@
+# Windows 98 SE Pure-VirtIO Debian 13 Micro-Host Appliance
+
+A minimal, hardware-agnostic **Debian 13 (`trixie`) Stable** micro-host that boots directly into **Windows 98 SE** in the foreground with **100% Pure VirtIO** guest drivers and a custom **Stage-3 Direct-Flip GLES3/Wayland GPU Compositor** (zero Linux WM/DE).
+
+## Architecture
+
+| Subsystem | Guest Driver / Agent (Win98SE) | Host Layer (Debian 13 Stable) |
+|---|---|---|
+| **Storage (155+ GiB)** | `vioscsi9.mpd` (VirtIO-SCSI) | QEMU `virtio-scsi-pci` → any NVMe / SATA / USB SSD |
+| **Network** | `vionet9.sys` (NDIS 4.0) | QEMU `virtio-net-pci` → any Linux NIC / Wi-Fi |
+| **2D + DX1–DX8.1 3D** | `viogpu9.vxd` + `viogpu9.drv` + `viogpudd.dll` | QEMU `virtio-vga-gl` + VirGL 3D → AMD / Intel / NVIDIA |
+| **Audio + Mixer** | `viosnd9.vxd` + `viosnd9.drv` (VirtIO-Sound) | PipeWire / WirePlumber + `win98-audio-sync` IVSHMEM |
+| **Native 9P + FUSE3** | `viofs9.vxd` (`L:\`) + `win98bridge.exe` | QEMU `virtio-9p-pci` + `win98-fuse` (`/mnt/win98/C`) |
+| **Mouse** | `vmmous9.vxd` + `vmmous9d.exe` | XInput2 `XI_RawMotion` + IVSHMEM 360° FPS mouselook |
+| **Modern Linux Apps** | `portal98.exe` + `tray98.exe` + `portal_open.exe` | `win98-compositor` + `portal-hostd` + `portal-trayd` + `portal-appsync` |
+| **Display Host** | Fullscreen Win98SE on `tty1` | Bare Xorg Direct-Flip `win98-compositor` (or headless VNC/noVNC) |
+
+## Option 1 (Primary): Official Debian 13 Installer ISO (`d-i`)
+
+Uses the genuine **Debian 13 (`trixie`) Installer** (Graphical & Text, full partitioning, LUKS/LVM, UEFI/BIOS, Wi-Fi, and locale/user setup) with a native `debconf` Win98 Appliance section for **guest disk size**, **Win98SE media** (auto-scanning attached USB/drives and physical CD/DVD drives — **retail or bootable Windows 98 SE CDs & ISOs are supported**), **guest RAM**, **auto-detected NVIDIA driver**, **kiosk/headless mode**, and **MIT `patcher9x`**.
+
+```bash
+# 1. Build the Debian 13 ABI-matched .deb package (includes Stage-3 stack + deploy.iso + MIT patcher9x):
+sudo ./appliance/build-deb.sh --deploy-iso ./images/deploy.iso --with-patcher9x
+
+# 2. Repack the official Debian 13 netinst ISO (~760 MB, hybrid BIOS + UEFI, Ventoy/Rufus/dd ready):
+./appliance/build-installer-iso.sh
+
+# Optional: add --offline to bundle Debian runtime .deb dependencies for air-gapped installs:
+sudo ./appliance/build-installer-iso.sh --offline
+```
+
+On first boot after Debian finishes installing:
+- If you provided a `win98se.iso`, the host boots straight into **Win98 SE Setup Mode** fullscreen (`512 MB` safe RAM, `deploy.iso` on `E:\`, `patcher9x-boot.ima` on `A:\`). Once Win98SE + Pure-VirtIO drivers are installed, run `sudo win98-ctl finish-install`.
+- If you imported an existing VirtIO-ready `.qcow2`, it boots directly into Stage-3 Win98SE.
+
+## Option 2: Zero-Touch Portable / Hardware-Test Live USB ISO
+
+Boots Debian 13 + Win98SE entirely in RAM without touching internal SSDs — ideal for testing bare-metal GPUs (AMD/Intel/NVIDIA) on your main PC or carrying a personal `--disk` USB:
+
+```bash
+# Public BYO-Win98 Live USB (reuses the prebuilt .deb with zero recompilation):
+sudo ./appliance/build-live-iso.sh --ssh-pubkey ~/.ssh/id_ed25519.pub
+
+# Personal Golden Live USB (embeds your own Win98SE qcow2):
+sudo ./appliance/build-live-iso.sh \
+  --disk /path/to/win98-golden.qcow2 \
+  --ssh-pubkey ~/.ssh/id_ed25519.pub
+```
+
+## Option 3: Install onto Any Existing Debian 13 Stable PC
+
+```bash
+# Fastest (from prebuilt .deb):
+sudo apt install ./appliance/out/win98-virtio-appliance_*_amd64.deb
+
+# Or compile from source on Debian 13:
+sudo ./appliance/install-on-debian.sh --deploy-iso ./images/deploy.iso
+
+# Then stage your Windows 98 SE ISO (uses WIN98_DISK_SIZE=32G by default):
+sudo win98-ctl install-win98 /path/to/win98se.iso
+```
+
+## Option 4: Build a Direct-Flashable Hybrid Disk Image (`qcow2` / raw)
+
+```bash
+sudo ./appliance/build-appliance-image.sh \
+  --disk /path/to/win98-golden.qcow2 \
+  --deploy-iso ./images/deploy.iso \
+  --ssh-pubkey ~/.ssh/id_ed25519.pub \
+  --out ./appliance/out/win98-debian-appliance.qcow2
+```
+
+## Host Management (`Ctrl+Alt+F2` on `tty2` or SSH)
+
+- `win98-ctl status` — show GPU driver/render node, Stage-3 status, audio stack, bridges, and LAN IP.
+- `win98-ctl diag` — dump kernel, KVM, PCI GPU/NIC/audio, and recent `debugcon.log` / `session.log`.
+- `win98-ctl mode <kiosk|headless|auto|persist|snapshot|gl-auto|gl-sw|gl-off|stage3-on|stage3-off>` — toggle modes.
+- `win98-ctl install-win98 <win98se.iso|/dev/sr0|cdrom> [size]` — stage your Win98SE ISO or physical CD-ROM, pre-stage `C:\WIN98\` + `C:\DRIVERS\` + `C:\SETUP98.BAT` (zero `OAKCDROM.SYS` PIO), and boot Setup Mode with full VirtIO PCI topology.
+- `win98-ctl finish-install` — leave Setup Mode, seal `win98-golden.qcow2.bak`, and start Pure-VirtIO Stage-3.
+- `win98-ctl cd-insert <disc.iso|/dev/sr0|cdrom>` / `win98-ctl cd-eject` — live-swap ISOs or physical CDs into Win98SE's VirtIO-SCSI optical drive.
+- `win98-ctl fetch-patcher9x` — download & SHA-256 verify MIT `JHRobotics/patcher9x` (CPU speed/TLB & >512 MB RAM fix).
+- `win98-ctl enable-nvidia` — install Debian 13 proprietary NVIDIA driver + `nvidia-vaapi-driver` + low-latency Direct-Flip Xorg config.
+- `win98-ctl usb-list` / `win98-ctl usb-attach <vid:pid>` — hot-plug host USB hardware into Win98SE.
+- `win98-ctl sync-apps` — refresh Linux `.desktop` apps into the Windows 98 Start Menu.
+- `win98-ctl reset-golden` — restore `win98.qcow2` cleanly from `win98-golden.qcow2.bak`.
+- `win98-ctl logs` — tail live Ring-0 Port `0xE9` driver logs and session output.

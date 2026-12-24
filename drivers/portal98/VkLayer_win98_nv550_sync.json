@@ -1,0 +1,19 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_WIN98_nv550_sync",
+    "type": "GLOBAL",
+    "library_path": "libVkLayer_win98_nv550_sync.so",
+    "api_version": "1.4.309",
+    "implementation_version": "1",
+    "description": "Win98 Stage-3 Portal NVIDIA <555 Xwayland Present Sync Layer",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
+      "vkGetInstanceProcAddr": "win98_GetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "win98_GetDeviceProcAddr"
+    },
+    "disable_environment": {
+      "DISABLE_WIN98_NV550_VK_SYNC": "1"
+    }
+  }
+}

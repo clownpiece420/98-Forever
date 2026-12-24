@@ -1,0 +1,12 @@
+# viosnd9.lnk - Open Watcom wlink script for Windows 98 SE LE VxD
+format windows vxd dynamic
+option quiet
+option map=viosnd9.map
+option nodefaultlibs
+option description 'Windows 98 SE Native VirtIO-Sound 1.0 VxD'
+name viosnd9.vxd
+file vxdentry.obj
+file viosnd9.obj
+segment CLASS 'CODE' PRELOAD NONDISCARDABLE
+segment CLASS 'DATA' PRELOAD NONDISCARDABLE
+export VIOSND9_DDB.1

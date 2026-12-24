@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stage-3 Portal wrapper for Discord (forces X11/Xwayland GPU acceleration cleanly)
+if [ -z "$XDG_RUNTIME_DIR" ] && [ -d "/run/user/$(id -u)" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+fi
+export ELECTRON_OZONE_PLATFORM_HINT=x11
+exec /usr/bin/discord \
+    --no-sandbox \
+    --enable-gpu \
+    --ignore-gpu-blocklist \
+    --ozone-platform=x11 \
+    --disable-dev-shm-usage \
+    "$@"

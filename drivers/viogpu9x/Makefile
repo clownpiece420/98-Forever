@@ -1,0 +1,81 @@
+# Makefile for viogpu9x (Windows 98 SE VirtIO-GPU 2D & VirGL 3D Driver Suite)
+WATCOM   ?= $(abspath $(CURDIR)/../../toolchain/watcom)
+WBIN     := $(WATCOM)/binl64
+WCC      := $(WBIN)/wcc
+WCC386   := $(WBIN)/wcc386
+WASM     := $(WBIN)/wasm
+WLINK    := $(WBIN)/wlink
+WRC      := $(WBIN)/wrc
+WDUMP    := $(WBIN)/wdump
+MINGW    := i686-w64-mingw32-gcc
+
+export WATCOM
+
+WCC386_FLAGS := -3s -ecc -s -zl -zld -os -wx -zq -bt=nt -mf -zp1
+WCC16_FLAGS  := -3 -bd -ms -zu -s -zl -zld -os -wx -zq -bt=windows -zp1
+
+.PHONY: all clean inspect
+
+all: viogpu9.vxd viogpu9.drv viogpudd.dll hostgpu.exe ddtest.exe shakedwn.exe shaked3d.exe shakedb.exe shakec.exe shaked8.exe viogputest.exe virgltest.exe
+
+vxdentry.obj: vxdentry.asm
+	$(WASM) -3r -mf -zq -fo=$@ $<
+
+viogpu9.obj: viogpu9.c virtio_modern.h virtio_gpu.h viogpu_ioctl.h vmm9x.h
+	$(WCC386) $(WCC386_FLAGS) -fo=$@ viogpu9.c
+
+viogpu9.vxd: vxdentry.obj viogpu9.obj viogpu9.lnk fix_vxd.py
+	$(WLINK) @viogpu9.lnk
+	python3 fix_vxd.py $@
+
+drv_thunks.obj: drv_thunks.asm
+	$(WASM) -ms -zq -fo=$@ $<
+
+viogpu9_drv.obj: viogpu9_drv.c viogpu_ioctl.h viogpu_ddhal.h virtio_modern.h
+	$(WCC) $(WCC16_FLAGS) -fo=$@ viogpu9_drv.c
+
+viogpu9_drv.res: viogpu9_drv.rc
+	$(WRC) -q -r -bt=windows -fo=$@ $<
+
+viogpu9.drv: drv_thunks.obj viogpu9_drv.obj viogpu9_drv.res viogpu9_drv.lnk fix_drv.py
+	$(WLINK) @viogpu9_drv.lnk
+	$(WRC) -q -bt=windows viogpu9_drv.res $@
+	python3 fix_drv.py $@
+
+viogpudd.dll: viogpudd.c viogpud3d.c viogpu_vs8.c viogpu_ps8.c viogpu_vs8.h viogpu_ps8.h viogpudd.def viogpu_ioctl.h viogpu_ddhal.h viogpu_d3d.h viogpu_d3d8_ddi.h virtio_modern.h virgl_gl.h
+	$(MINGW) -O2 -Wall -Wextra -Wstack-usage=2000 -fno-builtin -shared -nostdlib -e _DllMain@12 -Wl,--kill-at,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows,--image-base,0xB0100000 -o $@ viogpudd.c viogpud3d.c viogpu_vs8.c viogpu_ps8.c viogpudd.def -lkernel32 -lgcc
+	python3 -c 'import struct; d=bytearray(open("$@","rb").read()); pe=struct.unpack_from("<I",d,0x3C)[0]; nsec=struct.unpack_from("<H",d,pe+6)[0]; optsz=struct.unpack_from("<H",d,pe+20)[0]; ib=struct.unpack_from("<I",d,pe+52)[0]; assert ib>=0x80000000; sec=pe+24+optsz; [struct.pack_into("<I",d,sec+i*40+36, struct.unpack_from("<I",d,sec+i*40+36)[0]|0x10000000) for i in range(nsec)]; open("$@","wb").write(d); print(f"viogpudd.dll: ImageBase=0x{ib:08X} patched {nsec} sections IMAGE_SCN_MEM_SHARED")'
+
+hostgpu.exe: hostgpu.c
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ hostgpu.c -lkernel32 -ladvapi32
+
+ddtest.exe: ddtest.c
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ ddtest.c -lkernel32 -luser32
+
+shakedwn.exe: shakedown.c
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ shakedown.c -lkernel32 -luser32 -lgdi32 -ladvapi32 -lgcc
+
+shaked3d.exe: shaked3d.c
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ shaked3d.c -lkernel32 -luser32 -lgdi32 -ladvapi32 -lgcc
+
+shakedb.exe: shakedb.c
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -Wstack-usage=2000 -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ shakedb.c -lkernel32 -luser32 -lgdi32 -lgcc
+
+shakec.exe: shakec.c
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -Wstack-usage=2000 -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ shakec.c -lkernel32 -luser32 -lgdi32 -lgcc
+
+shaked8.exe: shaked8.c
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -Wstack-usage=2000 -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ shaked8.c -lkernel32 -luser32 -lgdi32 -lgcc
+
+viogputest.exe: viogputest.c viogpu_ioctl.h virtio_modern.h
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ viogputest.c -lkernel32 -luser32 -lgdi32 -ladvapi32
+
+virgltest.exe: virgltest.c virtio_gpu.h viogpu_ioctl.h virtio_modern.h
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ virgltest.c -lkernel32 -luser32 -lgdi32
+
+inspect: viogpu9.vxd viogpu9.drv
+	$(WDUMP) -q -e viogpu9.vxd
+	$(WDUMP) -q -e viogpu9.drv
+
+clean:
+	rm -f *.obj *.vxd *.drv *.dll *.res *.map *.err *.exe

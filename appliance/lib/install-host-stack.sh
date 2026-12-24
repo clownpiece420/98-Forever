@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# appliance/lib/install-host-stack.sh
+# Single source of truth for Debian 13 (Trixie) runtime/build packages,
+# native compilation of all 5 Stage-3 host daemons/layers, and PipeWire/Xorg/Polkit tuning.
+# Sourced by install-on-debian.sh, build-deb.sh, build-installer-iso.sh,
+# build-live-iso.sh, and build-appliance-image.sh.
+
+WIN98_APPLIANCE_VERSION="${WIN98_APPLIANCE_VERSION:-1.0.0}"
+
+WIN98_RUNTIME_PKGS=(
+  qemu-system-x86 qemu-system-gui qemu-system-modules-opengl qemu-utils
+  libvirglrenderer1 libgl1-mesa-dri libegl-mesa0 mesa-vulkan-drivers mesa-utils
+  mesa-va-drivers intel-media-va-driver vainfo
+  xserver-xorg-core xserver-xorg-legacy xserver-xorg-input-libinput
+  xserver-xorg-video-nouveau xserver-xorg-video-fbdev xserver-xorg-video-vesa
+  xinit x11-xserver-utils xwayland cage seatd xvfb
+  libwayland-server0 libegl1 libgles2 libglib2.0-0t64
+  libx11-6 libxext6 libxtst6 libxfixes3 libxrender1 libxrandr2 libxi6 libxcursor1
+  libxcb1 libxcb-present0 libdrm2 libpng16-16t64 zlib1g libfuse3-4
+  pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils
+  xterm falkon qt6-svg-plugins adwaita-icon-theme
+  fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
+  samba socat novnc websockify python3 fuse3 xdg-utils librsvg2-2 libcairo2 usbutils
+  dosfstools mtools xorriso cabextract
+)
+
+WIN98_BUILD_PKGS=(
+  gcc make pkg-config libc6-dev
+  libwayland-bin wayland-protocols libwayland-dev
+  libegl-dev libgles-dev libglib2.0-dev libfuse3-dev
+  libx11-dev libxext-dev libxtst-dev libxfixes-dev
+  libxrender-dev libxrandr-dev libxi-dev libxcursor-dev
+  libdrm-dev libpng-dev zlib1g-dev libvulkan-dev
+)
+
+win98_stage_host_sources() {
+  local lab_root="$1"
+  local dst_dir="$2"
+  mkdir -p "${dst_dir}"
+  cp \
+    "${lab_root}/drivers/portal98/Makefile" \
+    "${lab_root}/drivers/portal98/portal_proto.h" \
+    "${lab_root}/drivers/portal98/stage3_ipc.h" \
+    "${lab_root}/drivers/portal98/bridge_proto.h" \
+    "${lab_root}/drivers/portal98/portal_hostd.c" \
+    "${lab_root}/drivers/portal98/xwm_clipboard.h" \
+    "${lab_root}/drivers/portal98/xwm_clipboard.c" \
+    "${lab_root}/drivers/portal98/win98_compositor.c" \
+    "${lab_root}/drivers/portal98/wl_syncobj_merger.h" \
+    "${lab_root}/drivers/portal98/wl_syncobj_merger.c" \
+    "${lab_root}/drivers/portal98/wl_seat_cursor_cache.h" \
+    "${lab_root}/drivers/portal98/wl_seat_cursor_cache.c" \
+    "${lab_root}/drivers/portal98/nv550_sync_shim.c" \
+    "${lab_root}/drivers/portal98/vk_nv550_sync_layer.c" \
+    "${lab_root}/drivers/portal98/VkLayer_win98_nv550_sync.json" \
+    "${lab_root}/drivers/portal98/win98_fuse.c" \
+    "${dst_dir}/"
+}
+
+win98_install_host_scripts() {
+  local lab_root="$1"
+  local rootfs="$2"
+  local keep_existing_conf="${3:-0}"
+
+  mkdir -p "${rootfs}/usr/local/bin" "${rootfs}/etc/fonts" "${rootfs}/etc/win98-appliance" \
+           "${rootfs}/etc/systemd/system" "${rootfs}/usr/share/doc/win98-appliance"
+
+  install -m 0755 "${lab_root}/scripts/portal-open.py"               "${rootfs}/usr/local/bin/portal-open"
+  install -m 0755 "${lab_root}/scripts/portal-xdg-openuri.py"        "${rootfs}/usr/local/bin/portal-xdg-openuri"
+  install -m 0755 "${lab_root}/scripts/portal-appsync.py"            "${rootfs}/usr/local/bin/portal-appsync"
+  install -m 0755 "${lab_root}/scripts/portal-trayd.py"              "${rootfs}/usr/local/bin/portal-trayd"
+  install -m 0755 "${lab_root}/scripts/smb-bridge.sh"                "${rootfs}/usr/local/bin/win98-smb-bridge"
+  install -m 0755 "${lab_root}/scripts/audio-bridge.py"              "${rootfs}/usr/local/bin/win98-audio-bridge"
+  install -m 0755 "${lab_root}/scripts/win98-audio-sync.py"          "${rootfs}/usr/local/bin/win98-audio-sync"
+  install -m 0755 "${lab_root}/scripts/win98-kiosk-fullscreen.py"    "${rootfs}/usr/local/bin/win98-kiosk-fullscreen"
+  install -m 0755 "${lab_root}/scripts/win98-portal-test.py"         "${rootfs}/usr/local/bin/win98-portal-test"
+  install -m 0755 "${lab_root}/scripts/win98-setup-ctl.py"           "${rootfs}/usr/local/bin/win98-setup-ctl"
+  install -m 0755 "${lab_root}/appliance/bin/win98-session"          "${rootfs}/usr/local/bin/win98-session"
+  install -m 0755 "${lab_root}/appliance/bin/win98-ctl"              "${rootfs}/usr/local/bin/win98-ctl"
+  install -m 0755 "${lab_root}/appliance/bin/win98-prepare-disk"     "${rootfs}/usr/local/bin/win98-prepare-disk"
+  install -m 0755 "${lab_root}/appliance/bin/discord-portal"         "${rootfs}/usr/local/bin/discord-portal"
+  install -m 0644 "${lab_root}/appliance/config/fonts-local.conf"    "${rootfs}/etc/fonts/local.conf"
+  install -m 0644 "${lab_root}/appliance/systemd/win98-appliance.service" "${rootfs}/etc/systemd/system/win98-appliance.service"
+  install -m 0644 "${lab_root}/appliance/README.md"                  "${rootfs}/usr/share/doc/win98-appliance/README.md" 2>/dev/null || true
+
+  if [[ "${keep_existing_conf}" != "1" || ! -f "${rootfs}/etc/win98-appliance.conf" ]]; then
+    install -m 0644 "${lab_root}/appliance/config/win98-appliance.conf" "${rootfs}/etc/win98-appliance.conf"
+  fi
+}
+
+win98_install_host_tuning() {
+  local rootfs="$1"
+
+  mkdir -p "${rootfs}/etc/security/limits.d" \
+           "${rootfs}/etc/pipewire/pipewire.conf.d" \
+           "${rootfs}/etc/pipewire/pipewire-pulse.conf.d" \
+           "${rootfs}/etc/systemd/user/pipewire.service.d" \
+           "${rootfs}/etc/systemd/user/pipewire-pulse.service.d" \
+           "${rootfs}/etc/X11/xorg.conf.d" \
+           "${rootfs}/etc/polkit-1/rules.d"
+
+  cat > "${rootfs}/etc/security/limits.d/99-win98-audio.conf" <<'EOF'
+win98   -   rtprio   95
+win98   -   nice    -19
+win98   -   memlock  unlimited
+EOF
+
+  for svc in pipewire pipewire-pulse; do
+    cat > "${rootfs}/etc/systemd/user/${svc}.service.d/10-win98-rt.conf" <<'EOF'
+[Service]
+LimitRTPRIO=95
+LimitNICE=-19
+LimitMEMLOCK=infinity
+EOF
+  done
+
+  cat > "${rootfs}/etc/pipewire/pipewire.conf.d/10-win98-smooth.conf" <<'EOF'
+context.properties = {
+    default.clock.rate        = 48000
+    default.clock.quantum     = 1024
+    default.clock.min-quantum = 256
+    default.clock.max-quantum = 2048
+}
+EOF
+
+  cat > "${rootfs}/etc/pipewire/pipewire-pulse.conf.d/10-win98-smooth.conf" <<'EOF'
+pulse.properties = {
+    pulse.min.req     = 1024/48000
+    pulse.default.req = 1024/48000
+    pulse.min.quantum = 1024/48000
+}
+EOF
+
+  # Strictly matched to nvidia-drm so AMD (amdgpu) and Intel (i915/xe) ignore it cleanly
+  cat > "${rootfs}/etc/X11/xorg.conf.d/20-win98-nvidia-lowlat.conf" <<'EOF'
+Section "OutputClass"
+    Identifier "win98-nvidia-lowlat"
+    MatchDriver "nvidia-drm"
+    Driver "nvidia"
+    Option "TripleBuffer" "off"
+    Option "NoFlip" "false"
+EndSection
+EOF
+
+  cat > "${rootfs}/etc/polkit-1/rules.d/49-win98-poweroff.rules" <<'EOF'
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.power-off" ||
+         action.id == "org.freedesktop.login1.power-off-multiple-sessions") &&
+        subject.user == "win98") {
+        return polkit.Result.YES;
+    }
+});
+EOF
+
+  mkdir -p "${rootfs}/etc/sysctl.d" "${rootfs}/etc/X11" "${rootfs}/etc/modprobe.d"
+  cat > "${rootfs}/etc/sysctl.d/99-win98-userns.conf" <<'EOF'
+# Allow unprivileged user namespaces for Steam/Proton/Chromium/Electron sandboxes
+kernel.unprivileged_userns_clone = 1
+EOF
+
+  cat > "${rootfs}/etc/X11/Xwrapper.config" <<'EOF'
+allowed_users=anybody
+needs_root_rights=auto
+EOF
+
+  cat > "${rootfs}/etc/modprobe.d/nvidia-modeset.conf" <<'EOF'
+options nvidia-drm modeset=1 fbdev=1
+EOF
+}
+
+win98_deb_depends_csv() {
+  local IFS=,
+  echo "${WIN98_RUNTIME_PKGS[*]}" | sed 's/,/, /g'
+}
+
+win98_build_and_install_daemons() {
+  local src_dir="$1"
+  local do_strip="${2:-0}"
+
+  make -C "${src_dir}" host
+
+  mkdir -p /usr/local/bin /usr/local/lib /usr/lib/x86_64-linux-gnu /usr/share/vulkan/implicit_layer.d
+  install -m 0755 "${src_dir}/win98-compositor"               /usr/local/bin/win98-compositor
+  install -m 0755 "${src_dir}/portal-hostd"                   /usr/local/bin/portal-hostd
+  install -m 0755 "${src_dir}/win98-fuse"                     /usr/local/bin/win98-fuse
+  install -m 0755 "${src_dir}/libwin98_nv550_sync.so"         /usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so
+  ln -sf /usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so     /usr/local/lib/libwin98_nv550_sync.so
+  install -m 0755 "${src_dir}/libVkLayer_win98_nv550_sync.so" /usr/lib/x86_64-linux-gnu/libVkLayer_win98_nv550_sync.so
+  install -m 0644 "${src_dir}/VkLayer_win98_nv550_sync.json"  /usr/share/vulkan/implicit_layer.d/VkLayer_win98_nv550_sync.json
+
+  if [[ "${do_strip}" == "1" ]]; then
+    strip \
+      /usr/local/bin/win98-compositor \
+      /usr/local/bin/portal-hostd \
+      /usr/local/bin/win98-fuse \
+      /usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so \
+      /usr/lib/x86_64-linux-gnu/libVkLayer_win98_nv550_sync.so
+  fi
+  ldconfig || true
+}

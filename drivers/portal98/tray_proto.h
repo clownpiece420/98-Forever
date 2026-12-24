@@ -1,0 +1,246 @@
+/*
+ * tray_proto.h - Wire Protocol between Host portal-trayd and Win98 tray98.exe
+ *
+ * Covers:
+ *   #27 - System Tray Integration (Host Network/Wi-Fi, Audio Switcher, USB,
+ *         Linux StatusNotifierItem / XEmbed icons + dbusmenu popup menus)
+ *   #29 - Desktop Notifications Bridge (org.freedesktop.Notifications -> Toasts)
+ *   #32 - Win98 Host System Monitor & Process Manager Utility
+ *
+ * Transport: TCP localhost 127.0.0.1:9900 (Win98 QEMU SLiRP: 10.0.2.2:9900)
+ * Byte order: Little-endian, 1-byte packed.
+ */
+#ifndef TRAY_PROTO_H
+#define TRAY_PROTO_H
+
+#include <stdint.h>
+
+#define TRAY_MAGIC          0x59415254u  /* 'TRAY' */
+#define TRAY_DEFAULT_PORT   9900u
+#define TRAY_MAX_PAYLOAD    65536u
+
+/* Well-known host icon IDs (Linux SNI / XEmbed icons start at 100+) */
+#define TRAY_ID_HOST_NET    1u
+#define TRAY_ID_HOST_AUDIO  2u
+#define TRAY_ID_HOST_USB    3u
+#define TRAY_ID_HOST_SYSMON 4u
+#define TRAY_ID_LINUX_BASE  100u
+
+/* Icon kinds */
+#define TKIND_HOST_NET      0u
+#define TKIND_HOST_AUDIO    1u
+#define TKIND_HOST_USB      2u
+#define TKIND_HOST_SYSMON   3u
+#define TKIND_LINUX_SNI     4u
+#define TKIND_LINUX_XEMBED  5u
+
+/* Message types: Host -> Win98 */
+#define TMSG_ICON_SET       1u
+#define TMSG_ICON_DEL       2u
+#define TMSG_MENU_SHOW      3u
+#define TMSG_NOTIFY         4u
+#define TMSG_WIFI_STATE     5u
+#define TMSG_SYSMON_DATA    6u
+#define TMSG_ACTION_RESULT  7u
+#define TMSG_OPEN_DIALOG    8u   /* Host asks tray98 to open Wi-Fi or SysMon dialog */
+
+/* Message types: Win98 -> Host */
+#define TMSG_HELLO          100u
+#define TMSG_ICON_CLICK     101u
+#define TMSG_MENU_SELECT    102u
+#define TMSG_NOTIFY_CLICK   103u
+#define TMSG_WIFI_REQ       104u
+#define TMSG_SYSMON_REQ     105u
+
+/* Click button codes */
+#define TCLICK_LEFT         0u
+#define TCLICK_RIGHT        1u
+#define TCLICK_DBLCLICK     2u
+
+/* Popup menu entry flags */
+#define TMENU_SEP           0x01u
+#define TMENU_DISABLED      0x02u
+#define TMENU_CHECKED       0x04u
+#define TMENU_SUBMENU       0x08u
+
+/* Dialog open IDs */
+#define TDLG_WIFI           1u
+#define TDLG_SYSMON         2u
+
+/* Wi-Fi request opcodes */
+#define TWIFI_REFRESH       0u
+#define TWIFI_SCAN          1u
+#define TWIFI_CONNECT       2u
+#define TWIFI_DISCONNECT    3u
+#define TWIFI_FORGET        4u
+#define TWIFI_TOGGLE_POWER  5u
+
+/* System Monitor request opcodes */
+#define TSYSMON_POLL        0u
+#define TSYSMON_KILL_TERM   1u
+#define TSYSMON_KILL_KILL   2u
+#define TSYSMON_FOCUS_SLOT  3u
+#define TSYSMON_OPEN_TERM   4u
+
+/* Action result target */
+#define TRES_GENERAL        0u
+#define TRES_WIFI           1u
+#define TRES_SYSMON         2u
+
+#pragma pack(push, 1)
+
+typedef struct tray_hdr {
+    uint32_t magic;
+    uint16_t type;
+    uint16_t flags;
+    uint32_t len;
+} tray_hdr_t;
+
+typedef struct tray_icon_set {
+    uint32_t id;
+    uint8_t  kind;
+    uint8_t  has_pixels;      /* 1 = 16x16x4 BGRA pixels follow immediately (1024 bytes) */
+    uint16_t pad;
+    char     tooltip[64];     /* Win98 Shell_NotifyIcon szTip is 64 chars incl. NUL */
+    /* Optional: uint8_t bgra16[1024] */
+} tray_icon_set_t;
+
+typedef struct tray_icon_del {
+    uint32_t id;
+} tray_icon_del_t;
+
+typedef struct tray_menu_item {
+    uint32_t item_id;         /* Unique ID passed back in TMSG_MENU_SELECT */
+    uint32_t parent_id;       /* 0 = root menu, else item_id of parent submenu */
+    uint8_t  flags;           /* TMENU_* bitmask */
+    uint8_t  pad[3];
+    char     label[64];       /* CP1252 menu item label */
+} tray_menu_item_t;
+
+typedef struct tray_menu_show {
+    uint32_t icon_id;
+    int16_t  x;
+    int16_t  y;
+    uint16_t count;
+    uint16_t pad;
+    /* Followed by count * tray_menu_item_t */
+} tray_menu_show_t;
+
+typedef struct tray_notify {
+    uint32_t nid;
+    uint32_t timeout_ms;      /* e.g. 5000 */
+    uint16_t has_icon;        /* 1 = 32x32x4 BGRA pixels follow immediately (4096 bytes) */
+    uint16_t pad;
+    char     app[48];
+    char     title[96];
+    char     body[256];
+    /* Optional: uint8_t bgra32[4096] */
+} tray_notify_t;
+
+typedef struct tray_wifi_net {
+    char     ssid[64];
+    char     security[16];    /* "WPA2", "Open", "802.1X", etc. */
+    uint8_t  signal;          /* 0..100 */
+    uint8_t  connected;       /* 1 if currently connected */
+    uint8_t  known;           /* 1 if saved profile exists */
+    uint8_t  pad;
+} tray_wifi_net_t;
+
+typedef struct tray_wifi_state {
+    uint8_t  eth_up;
+    uint8_t  wifi_present;
+    uint8_t  wifi_powered;
+    uint8_t  wifi_connected;
+    uint8_t  scanning;
+    uint8_t  net_count;
+    uint16_t pad;
+    char     eth_iface[24];
+    char     eth_ip[32];
+    char     wifi_iface[24];
+    char     wifi_ssid[64];
+    char     wifi_ip[32];
+    char     status_text[96];
+    /* Followed by net_count * tray_wifi_net_t */
+} tray_wifi_state_t;
+
+typedef struct tray_proc_info {
+    uint32_t pid;
+    uint16_t cpu_x10;         /* e.g. 125 = 12.5% */
+    uint16_t mem_mb;
+    int16_t  slot_id;         /* >=0 if Stage-3 portal session, -1 otherwise */
+    uint8_t  is_portal;
+    uint8_t  pad;
+    char     name[40];
+    char     desc[72];
+} tray_proc_info_t;
+
+typedef struct tray_sysmon_data {
+    uint16_t cpu_pct_x10;     /* 0..1000 */
+    uint16_t gpu_pct;         /* 0..100 */
+    uint16_t gpu_temp_c;      /* Celsius */
+    uint16_t gpu_power_w;     /* Watts */
+    uint32_t ram_used_mb;
+    uint32_t ram_total_mb;
+    uint32_t vram_used_mb;
+    uint32_t vram_total_mb;
+    uint32_t uptime_sec;
+    uint16_t portal_count;
+    uint16_t proc_count;
+    char     cpu_model[64];
+    char     gpu_model[64];
+    char     lan_ip[32];
+    /* Followed by proc_count * tray_proc_info_t */
+} tray_sysmon_data_t;
+
+typedef struct tray_action_result {
+    uint8_t  ok;
+    uint8_t  target;          /* TRES_* */
+    uint16_t pad;
+    char     msg[160];
+} tray_action_result_t;
+
+typedef struct tray_open_dialog {
+    uint8_t  dialog_id;       /* TDLG_* */
+    uint8_t  pad[3];
+} tray_open_dialog_t;
+
+typedef struct tray_hello {
+    uint32_t version;
+    uint32_t flags;
+} tray_hello_t;
+
+typedef struct tray_icon_click {
+    uint32_t id;
+    uint8_t  button;          /* TCLICK_* */
+    uint8_t  pad[3];
+    int16_t  x;
+    int16_t  y;
+} tray_icon_click_t;
+
+typedef struct tray_menu_select {
+    uint32_t icon_id;
+    uint32_t item_id;
+} tray_menu_select_t;
+
+typedef struct tray_notify_click {
+    uint32_t nid;
+    uint8_t  action;          /* 0 = click body, 1 = close/dismiss */
+    uint8_t  pad[3];
+} tray_notify_click_t;
+
+typedef struct tray_wifi_req {
+    uint8_t  op;              /* TWIFI_* */
+    uint8_t  pad[3];
+    char     ssid[64];
+    char     passphrase[128];
+} tray_wifi_req_t;
+
+typedef struct tray_sysmon_req {
+    uint8_t  op;              /* TSYSMON_* */
+    uint8_t  pad[3];
+    uint32_t target_pid;      /* or slot_id for TSYSMON_FOCUS_SLOT */
+} tray_sysmon_req_t;
+
+#pragma pack(pop)
+
+#endif /* TRAY_PROTO_H */

@@ -1,0 +1,1397 @@
+#!/usr/bin/env bash
+# /usr/local/bin/win98-session - Debian 13 Stable Micro-Host Appliance Runtime Orchestrator
+#
+# Boots Windows 98 SE (100% Pure VirtIO: Storage + Net + 2D/VirGL 3D GPU + Sound + 9P + USB 2.0
+# + Stage-3 GPU-to-GPU Zero-Copy DMA-BUF Portal Compositor) directly into the foreground on
+# bare-metal Linux (Direct-Flip Xorg kiosk with zero Linux WM/DE, plus self-healing fallback)
+# or headless LAN mode, with unified host PipeWire audio, localhost Linux App Portal,
+# native VirtIO-9P/FUSE3 filesystem bridge, and localhost SMB1 file bridge.
+
+set -euo pipefail
+
+CONF_FILE="${WIN98_CONF:-/etc/win98-appliance.conf}"
+[[ -f "${CONF_FILE}" ]] && source "${CONF_FILE}"
+
+WIN98_MODE="${WIN98_MODE:-auto}"
+WIN98_GL_MODE="${WIN98_GL_MODE:-auto}"
+WIN98_STAGE3="${WIN98_STAGE3:-auto}"
+WIN98_BLOB="${WIN98_BLOB:-1}"
+WIN98_SYNC_HOST_MODE="${WIN98_SYNC_HOST_MODE:-1}"
+WIN98_MAX_HOST_HZ="${WIN98_MAX_HOST_HZ:-0}"
+WIN98_KIOSK_BACKEND="${WIN98_KIOSK_BACKEND:-auto}"
+WIN98_DISK_MODE="${WIN98_DISK_MODE:-persist}"
+WIN98_DISK_SIZE="${WIN98_DISK_SIZE:-32G}"
+WIN98_RAM_MB="${WIN98_RAM_MB:-3072}"
+WIN98_AUTO_POWEROFF="${WIN98_AUTO_POWEROFF:-1}"
+WIN98_AUDIO_BACKEND="${WIN98_AUDIO_BACKEND:-auto}"
+WIN98_LAN_BIND="${WIN98_LAN_BIND:-auto}"
+WIN98_VNC_PORT="${WIN98_VNC_PORT:-5900}"
+WIN98_NOVNC_PORT="${WIN98_NOVNC_PORT:-6080}"
+WIN98_AUDIO_PORT="${WIN98_AUDIO_PORT:-6081}"
+WIN98_DATA_DIR="${WIN98_DATA_DIR:-/var/lib/win98}"
+WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE:-${WIN98_DATA_DIR}/win98.qcow2}"
+WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE:-${WIN98_DATA_DIR}/win98-golden.qcow2.bak}"
+WIN98_SHARED_DIR="${WIN98_SHARED_DIR:-${WIN98_DATA_DIR}/shared}"
+WIN98_LOG_DIR="${WIN98_LOG_DIR:-/var/log/win98-appliance}"
+WIN98_PORTAL_PORT="${WIN98_PORTAL_PORT:-9898}"
+WIN98_BRIDGE_PORT="${WIN98_BRIDGE_PORT:-9899}"
+WIN98_TRAY_PORT="${WIN98_TRAY_PORT:-9900}"
+WIN98_C_MOUNT="${WIN98_C_MOUNT:-/mnt/win98/C}"
+WIN98_PROTECT_SYSTEM="${WIN98_PROTECT_SYSTEM:-0}"
+WIN98_SMB_PORT="${WIN98_SMB_PORT:-4139}"
+WIN98_HOST_CDROM="${WIN98_HOST_CDROM:-auto}"
+WIN98_DEBUG="${WIN98_DEBUG:-0}"
+WIN98_EXTRA_QEMU_ARGS="${WIN98_EXTRA_QEMU_ARGS:-}"
+
+RUN_DIR="/run/win98-appliance"
+AUDIO_FIFO="${RUN_DIR}/audio.fifo"
+PORTAL_SHM="/dev/shm/win98-portal-${WIN98_PORTAL_PORT}.shm"
+QEMU_DBUS_SOCK="${RUN_DIR}/qemu-dbus.sock"
+PORTAL_DBUS_SOCK="${RUN_DIR}/portal-dbus.sock"
+BRIDGE_CTRL_SOCK="${RUN_DIR}/win98-bridge.sock"
+COMPOSITOR_CTRL_SOCK="${RUN_DIR}/compositor-ctrl.sock"
+mkdir -p "${WIN98_SHARED_DIR}/Downloads" \
+         "${WIN98_DATA_DIR}/Downloads" "${WIN98_DATA_DIR}/Documents" \
+         "${WIN98_DATA_DIR}/Pictures" "${WIN98_DATA_DIR}/Desktop" \
+         "${WIN98_LOG_DIR}" "${RUN_DIR}" 2>/dev/null || true
+
+# Configure unified Linux portal-open handler + Windows 98 (C:) file-dialog pins (#25/#39)
+mkdir -p "${WIN98_DATA_DIR}/.local/share/applications" \
+         "${WIN98_DATA_DIR}/.config/gtk-3.0" 2>/dev/null || true
+cat > "${WIN98_DATA_DIR}/.local/share/applications/portal-open.desktop" <<'DESKEOF'
+[Desktop Entry]
+Type=Application
+Name=Win98 Portal Open
+Exec=/usr/local/bin/portal-open %u
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/http;x-scheme-handler/https;application/pdf;video/mp4;video/x-matroska;video/webm;image/webp;image/svg+xml;audio/flac;audio/ogg;
+DESKEOF
+cat > "${WIN98_DATA_DIR}/.config/mimeapps.list" <<'MIMEEOF'
+[Default Applications]
+x-scheme-handler/http=portal-open.desktop
+x-scheme-handler/https=portal-open.desktop
+text/html=portal-open.desktop
+application/pdf=portal-open.desktop
+video/mp4=portal-open.desktop
+video/x-matroska=portal-open.desktop
+video/webm=portal-open.desktop
+image/webp=portal-open.desktop
+image/svg+xml=portal-open.desktop
+audio/flac=portal-open.desktop
+audio/ogg=portal-open.desktop
+MIMEEOF
+if ! grep -q "file://${WIN98_C_MOUNT}" "${WIN98_DATA_DIR}/.config/gtk-3.0/bookmarks" 2>/dev/null; then
+  printf 'file://%s Windows 98 (C:)\nfile://%s Shared Folder\n' \
+    "${WIN98_C_MOUNT}" "${WIN98_SHARED_DIR}" >> "${WIN98_DATA_DIR}/.config/gtk-3.0/bookmarks"
+fi
+if [[ ! -f "${WIN98_DATA_DIR}/.config/QtProject.conf" ]] || ! grep -q "${WIN98_C_MOUNT}" "${WIN98_DATA_DIR}/.config/QtProject.conf" 2>/dev/null; then
+  cat > "${WIN98_DATA_DIR}/.config/QtProject.conf" <<QTEOF
+[FileDialog]
+sidebarUrls=file:///, file://${WIN98_DATA_DIR}, file://${WIN98_C_MOUNT}, file://${WIN98_SHARED_DIR}
+QTEOF
+fi
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+mkdir -p "${XDG_RUNTIME_DIR}" 2>/dev/null || true
+chmod 700 "${XDG_RUNTIME_DIR}" 2>/dev/null || true
+
+log() { echo "[win98-session] $(date '+%H:%M:%S') $*" | tee -a "${WIN98_LOG_DIR}/session.log"; }
+
+# Hold readable crash diagnostics on TTY1 instead of letting systemd TTYReset flash-loop blindly
+hold_on_crash() {
+  local reason="$1"
+  local logf="${2:-${WIN98_LOG_DIR}/session.log}"
+  local lan_hint
+  lan_hint="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')"
+  cat <<CRASHEOF
+
+======================================================================
+ [WIN98 APPLIANCE DIAGNOSTIC HOLD] ${reason}
+======================================================================
+ Host LAN IP: ${lan_hint:-none}   Shell: Ctrl+Alt+F2 (tty2)
+ Logs dir:    ${WIN98_LOG_DIR}
+----------------------------------------------------------------------
+CRASHEOF
+  if [[ -f "${logf}" ]]; then
+    echo "--- Tail of ${logf} ---"
+    tail -n 20 "${logf}" 2>/dev/null || true
+  fi
+  if [[ "${logf}" != "${WIN98_LOG_DIR}/session.log" && -f "${WIN98_LOG_DIR}/session.log" ]]; then
+    echo "--- Tail of ${WIN98_LOG_DIR}/session.log ---"
+    tail -n 10 "${WIN98_LOG_DIR}/session.log" 2>/dev/null || true
+  fi
+  echo "======================================================================"
+  echo "Press [Enter] to retry now, switch to Ctrl+Alt+F2 for a shell, or wait 60s..."
+  read -r -t 60 _ </dev/tty 2>/dev/null || sleep 60
+}
+
+on_unexpected_err() {
+  local rc=$?
+  local line="${1:-?}"
+  set +x 2>/dev/null || true
+  log "ERROR: win98-session aborted unexpectedly at line ${line} (rc=${rc})"
+  hold_on_crash "win98-session error at line ${line} (rc=${rc})" "${WIN98_LOG_DIR}/session.log"
+  exit "${rc}"
+}
+trap 'on_unexpected_err ${LINENO}' ERR
+
+# Parse kernel command-line overrides (from GRUB boot entries!)
+CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
+if grep -qw "win98.debug=1" <<< "${CMDLINE}"; then WIN98_DEBUG="1"; fi
+if [[ "${WIN98_DEBUG}" == "1" ]]; then
+  exec 9>>"${WIN98_LOG_DIR}/session-debug.log"
+  export BASH_XTRACEFD=9
+  set -x
+  log "Verbose debug mode ENABLED (trace -> ${WIN98_LOG_DIR}/session-debug.log)"
+fi
+LIVE_BOOT=0
+if [[ -d /run/live/medium ]] || grep -qw "boot=live" <<< "${CMDLINE}"; then
+  LIVE_BOOT=1
+  WIN98_AUTO_POWEROFF="0"
+fi
+if grep -qw "win98.mode=headless" <<< "${CMDLINE}"; then WIN98_MODE="headless"; fi
+if grep -qw "win98.mode=kiosk"    <<< "${CMDLINE}"; then WIN98_MODE="kiosk"; fi
+if grep -qw "win98.gl=sw"         <<< "${CMDLINE}"; then WIN98_GL_MODE="sw"; fi
+if grep -qw "win98.gl=hw"         <<< "${CMDLINE}"; then WIN98_GL_MODE="hw"; fi
+if grep -qw "win98.gl=off"        <<< "${CMDLINE}"; then WIN98_GL_MODE="off"; fi
+if grep -qw "win98.stage3=0"      <<< "${CMDLINE}"; then WIN98_STAGE3="0"; fi
+if grep -qw "win98.stage3=1"      <<< "${CMDLINE}"; then WIN98_STAGE3="1"; fi
+if grep -qw "nomodeset"           <<< "${CMDLINE}"; then
+  WIN98_GL_MODE="off"
+  WIN98_KIOSK_BACKEND="xorg"
+fi
+
+# First-boot Windows 98 SE Setup Mode (triggered by Debian Installer ISO or 'win98-ctl install-win98')
+INSTALL_MARKER="${WIN98_DATA_DIR}/.install-win98-pending"
+if [[ -f "${INSTALL_MARKER}" ]]; then
+  WIN98_SETUP_ISO=""
+  # shellcheck disable=SC1090
+  source "${INSTALL_MARKER}" 2>/dev/null || true
+  if [[ -n "${WIN98_SETUP_ISO}" && -f "${WIN98_SETUP_ISO}" ]]; then
+    if [[ ! -f "${WIN98_DISK_IMAGE}" ]]; then
+      if [[ -x /usr/local/bin/win98-prepare-disk ]]; then
+        /usr/local/bin/win98-prepare-disk "${WIN98_DISK_IMAGE}" "${WIN98_DISK_SIZE:-32G}" "${WIN98_SETUP_ISO}" || \
+          qemu-img create -f qcow2 "${WIN98_DISK_IMAGE}" "${WIN98_DISK_SIZE:-32G}" >/dev/null
+      else
+        qemu-img create -f qcow2 "${WIN98_DISK_IMAGE}" "${WIN98_DISK_SIZE:-32G}" >/dev/null
+      fi
+      chmod 644 "${WIN98_DISK_IMAGE}"
+    fi
+    QEMU_SETUP_BIN="$(command -v qemu-system-i386 || command -v qemu-system-x86_64)"
+    truncate -s 16M "${PORTAL_SHM}" 2>/dev/null || true
+    chmod 666 "${PORTAL_SHM}" 2>/dev/null || true
+
+    # Helper: inspect C:\ partition VBR via qemu-io (read-only, zero root/nbd) to detect
+    # whether Win98SE Setup Phase 1 has already written Microsoft's MSWIN4.1 VBR onto C:\.
+    #   Returns 0 if Phase 1 is complete (ready for Phase 2 IDE ESDI_506.PDR),
+    #   Returns 1 if Phase 1 is still pending (pre-staged INT 18h VBR or blank disk).
+    win98_is_setup_phase1_done() {
+      python3 - "$1" <<'PYPHASE'
+import re, struct, subprocess, sys
+
+def read_sec(path, off):
+    out = subprocess.check_output(
+        ["qemu-io", "-r", "-c", f"read -v {off} 512", path],
+        stderr=subprocess.DEVNULL, text=True
+    )
+    buf = bytearray()
+    for line in out.splitlines():
+        m = re.match(r"^[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+){1,16})", line)
+        if m:
+            buf.extend(bytes.fromhex(m.group(1)))
+    return bytes(buf[:512])
+
+try:
+    mbr = read_sec(sys.argv[1], 0)
+    if len(mbr) != 512 or mbr[510:512] != b"\x55\xAA":
+        sys.exit(1)
+    lba0 = struct.unpack("<I", mbr[446 + 8 : 446 + 12])[0]
+    if lba0 == 0:
+        sys.exit(1)
+    vbr = read_sec(sys.argv[1], lba0 * 512)
+    if len(vbr) != 512 or vbr[510:512] != b"\x55\xAA":
+        sys.exit(1)
+    # Pre-staged win98-prepare-disk VBR has INT 18h stub (CD 18 EB FC) at 0x5A
+    if vbr[0x5A:0x5E] == b"\xCD\x18\xEB\xFC":
+        sys.exit(1)
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+PYPHASE
+    }
+
+    # Helper: build an ephemeral MS-DOS 7.10 Phase-1 Setup floppy from the user's OWN
+    # Windows 98 SE ISO (WIN98/BASE4.CAB -> winboot.sys, command.com, himem.sys, smartdrv.exe)
+    # with an original 100%-MIT 261-byte x86-16 FAT12 IO.SYS boot sector. Zero Microsoft
+    # bytes are stored or redistributed in this appliance; eliminates FreeDOS SUWIN GPFs
+    # and enables native MS-DOS 7.10 SMARTDRV write-behind caching on FAT32!
+    win98_build_msdos71_floppy() {
+      python3 - "$1" "$2" <<'PYDOSFLP'
+import os, subprocess, sys, tempfile
+
+iso_path, out_ima = sys.argv[1], sys.argv[2]
+
+# 261-byte original MIT x86-16 FAT12 IO.SYS boot sector (placed at 0x3E..0x142;
+# preserves mkfs.fat's BPB at 0x03..0x3D; loads first 4 sectors of IO.SYS to 0070:0000,
+# sets BP=0x7C00, [BP-4]=DataStartLBA, stack INT 1Eh, DI=first_cluster, ljmp 0070:0200).
+VBR_CODE = bytes.fromhex(
+    "fa31c08ed88ec08ed0bd007cbcf07bfb88562431c08a4610f7661603460e89c6"
+    "8b5e11c1eb0489f001d88946fcc746fe000089f089d95150bb0005e87e00721e"
+    "bf0005b910005157be2d7db90b00f3a65f59742183c720e2ed584059e2d8be38"
+    "7dac84c07409b40ebb0700cd10ebf231c0cd16cd1958598b7d1a5789f883e802"
+    "31c98a4e0df7e10346fcbb0007b90400515053e8260072c65b81c30002584059"
+    "e2ee5f31f68d66fcff367a00ff3678006a006a008a5624ea00027000535631d2"
+    "f776184288d131d2f7761a88c588d68a5624be030050b80102cd1358730d5031"
+    "c0cd13584e75ee5e5bf9c35e5bf8c3494f2020202020205359534e6f20494f2e"
+    "5359530d0a"
+)
+VBR_TAIL = bytes.fromhex("f07d000000000000000000000000000055aa")
+
+try:
+    with tempfile.TemporaryDirectory() as td:
+        ls_root = subprocess.check_output(
+            ["xorriso", "-indev", iso_path, "-ls", "/"],
+            stderr=subprocess.DEVNULL, text=True
+        )
+        win98_dir = None
+        for line in ls_root.splitlines():
+            name = line.strip().strip("'")
+            if name.lower() == "win98":
+                win98_dir = "/" + name
+                break
+        if not win98_dir:
+            sys.exit(1)
+
+        ls_w98 = subprocess.check_output(
+            ["xorriso", "-indev", iso_path, "-ls", win98_dir],
+            stderr=subprocess.DEVNULL, text=True
+        )
+        want = {"base4.cab", "base5.cab", "base6.cab", "precopy1.cab", "precopy2.cab", "smartdrv.exe"}
+        cmd = ["xorriso", "-osirrox", "on", "-indev", iso_path]
+        found = {}
+        for line in ls_w98.splitlines():
+            name = line.strip().strip("'")
+            low = name.lower()
+            if low in want:
+                # Preserve exact original ISO case so spanned CABs (BASE4->BASE5) resolve cleanly
+                dst = os.path.join(td, name)
+                cmd += ["-extract", f"{win98_dir}/{name}", dst]
+                found[low] = dst
+        if "base4.cab" not in found and "precopy1.cab" not in found:
+            sys.exit(1)
+        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        out = os.path.join(td, "dos")
+        os.makedirs(out)
+        for cab_key in ("base4.cab", "precopy1.cab"):
+            if cab_key in found:
+                subprocess.run(
+                    ["cabextract", "-q", "-L", "-d", out,
+                     "-F", "winboot.sys", "-F", "command.com", "-F", "himem.sys",
+                     found[cab_key]],
+                    stderr=subprocess.DEVNULL
+                )
+        io_src = os.path.join(out, "winboot.sys")
+        cmd_src = os.path.join(out, "command.com")
+        himem_src = os.path.join(out, "himem.sys")
+        if not (os.path.isfile(io_src) and os.path.isfile(cmd_src) and os.path.isfile(himem_src)):
+            sys.exit(1)
+        hdr = open(io_src, "rb").read(2048)
+        if len(hdr) < 2048 or hdr[0x200:0x202] != b"BJ" or hdr[0x7FE:0x800] != b"MS":
+            sys.exit(1)
+
+        tmp_ima = out_ima + ".tmp"
+        if os.path.exists(tmp_ima):
+            os.remove(tmp_ima)
+        subprocess.check_call(["truncate", "-s", "1474560", tmp_ima])
+        subprocess.check_call(["mkfs.fat", "-F", "12", "-n", "MSDOS71", tmp_ima],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        with open(tmp_ima, "r+b") as f:
+            orig_vbr = bytearray(f.read(512))
+            merged = bytearray(512)
+            merged[0:3] = b"\xEB\x3C\x90"
+            merged[0x03:0x3E] = orig_vbr[0x03:0x3E]
+            merged[0x3E:0x3E + len(VBR_CODE)] = VBR_CODE
+            merged[0x1EE:0x200] = VBR_TAIL
+            f.seek(0)
+            f.write(merged)
+
+        msdos_sys = os.path.join(td, "MSDOS.SYS")
+        cfg_sys = os.path.join(td, "CONFIG.SYS")
+        auto_bat = os.path.join(td, "AUTOEXEC.BAT")
+        open(msdos_sys, "wb").write(
+            b"[Options]\r\nBootGUI=0\r\nLogo=0\r\nDisableLog=1\r\nBootDelay=0\r\n"
+        )
+        open(cfg_sys, "wb").write(
+            b"DEVICE=A:\\HIMEM.SYS /TESTMEM:OFF\r\n"
+            b"DOS=HIGH\r\n"
+            b"FILES=60\r\n"
+            b"BUFFERS=30\r\n"
+            b"STACKS=9,256\r\n"
+            b"LASTDRIVE=Z\r\n"
+        )
+        open(auto_bat, "wb").write(
+            b"@ECHO OFF\r\n"
+            b"SET MSDOS71=1\r\n"
+            b"SET PATH=A:\\;C:\\WIN98\r\n"
+            b"IF EXIST C:\\SETUP98.BAT CALL C:\\SETUP98.BAT\r\n"
+            b"ECHO.\r\n"
+            b"ECHO  Returned to MS-DOS 7.10 prompt. Type C:\\SETUP98 to retry.\r\n"
+        )
+
+        env = os.environ.copy()
+        env["MTOOLS_SKIP_CHECK"] = "1"
+        # Copy IO.SYS first so its initial 4 sectors occupy contiguous clusters 2..5
+        subprocess.check_call(["mcopy", "-i", tmp_ima, io_src, "::/IO.SYS"], env=env)
+        subprocess.check_call(["mattrib", "-i", tmp_ima, "+r", "+h", "+s", "::/IO.SYS"], env=env)
+        subprocess.check_call(["mcopy", "-i", tmp_ima, msdos_sys, "::/MSDOS.SYS"], env=env)
+        subprocess.check_call(["mattrib", "-i", tmp_ima, "+r", "+h", "+s", "::/MSDOS.SYS"], env=env)
+        subprocess.check_call(["mcopy", "-i", tmp_ima, cmd_src, "::/COMMAND.COM"], env=env)
+        subprocess.check_call(["mcopy", "-i", tmp_ima, himem_src, "::/HIMEM.SYS"], env=env)
+        if "smartdrv.exe" in found:
+            subprocess.check_call(["mcopy", "-i", tmp_ima, found["smartdrv.exe"], "::/SMARTDRV.EXE"], env=env)
+        subprocess.check_call(["mcopy", "-i", tmp_ima, cfg_sys, "::/CONFIG.SYS"], env=env)
+        subprocess.check_call(["mcopy", "-i", tmp_ima, auto_bat, "::/AUTOEXEC.BAT"], env=env)
+        os.replace(tmp_ima, out_ima)
+        sys.exit(0)
+except Exception:
+    sys.exit(1)
+PYDOSFLP
+    }
+
+    SETUP_ISO_BOOTABLE=0
+    if dd if="${WIN98_SETUP_ISO}" bs=2048 skip=17 count=1 2>/dev/null | grep -qa "EL TORITO"; then
+      SETUP_ISO_BOOTABLE=1
+    fi
+    SETUP_LAN_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')"
+    SETUP_LAN_IP="${SETUP_LAN_IP:-127.0.0.1}"
+    SETUP_HAS_MON=0
+    for st in /sys/class/drm/card*-*/status; do
+      [[ -r "${st}" ]] && grep -qx "connected" "${st}" 2>/dev/null && SETUP_HAS_MON=1 && break
+    done
+    if [[ "${SETUP_HAS_MON}" == "0" && -e /dev/fb0 ]]; then
+      SETUP_HAS_MON=1
+    fi
+
+    SETUP_CTL_PID=""
+    if [[ -x /usr/local/bin/win98-setup-ctl ]]; then
+      WIN98_CTL_MODE="setup" WIN98_ACTIVE_RAM_MB="512" WIN98_DATA_DIR="${WIN98_DATA_DIR}" WIN98_CONF="${CONF_FILE}" \
+        /usr/local/bin/win98-setup-ctl >"${WIN98_LOG_DIR}/setup-ctl.log" 2>&1 &
+      SETUP_CTL_PID=$!
+    fi
+    rm -f "${WIN98_DATA_DIR}/.pending-appliance-action" "${WIN98_SHARED_DIR}/win98-appliance-action.txt"
+
+    SETUP_RC=0
+    SETUP_T0="$(date +%s)"
+
+    # Two-phase Setup loop:
+    #   Phase 1 (DOS / SUWIN file copy):
+    #     - Boots user's own authentic MS-DOS 7.10 (IO.SYS + HIMEM.SYS + SMARTDRV) extracted
+    #       from WIN98/BASE4.CAB (zero FreeDOS SUWIN GPFs, native FAT32 write-behind cache!).
+    #     - Attaches C:\ on virtio-scsi-pci (pure PCI DMA, zero 0x1F0 IDE PIO VMEXIT traps ->
+    #       ~1-2 min file copy even inside nested KVM!) with -no-reboot.
+    #     - The instant SETUP.EXE finishes 100% file copy & writes MSWIN4.1 VBR onto C:\,
+    #       QEMU exits cleanly and this loop automatically switches to Phase 2!
+    #   Phase 2 (Win98SE PnP Hardware Detection, Driver Install & VIRTIO98.EXE Wizard):
+    #     - Attaches C:\ on IDE (ESDI_506.PDR 32-bit protected mode) while keeping
+    #       virtio-scsi-pci at addr=0x4 ready for PnP to install vioscsi9.mpd.
+    #     - Keeps MIT patcher9x-boot.ima in A:\ (press ESC -> Floppy if needed).
+    while true; do
+      SETUP_PHASE=1
+      if win98_is_setup_phase1_done "${WIN98_DISK_IMAGE}"; then
+        SETUP_PHASE=2
+      fi
+
+      SETUP_FLOPPY=""
+      SETUP_FLOPPY_DESC="none"
+      if [[ "${SETUP_PHASE}" == "1" ]]; then
+        if win98_build_msdos71_floppy "${WIN98_SETUP_ISO}" "${RUN_DIR}/msdos71-setup.ima"; then
+          SETUP_FLOPPY="${RUN_DIR}/msdos71-setup.ima"
+          SETUP_FLOPPY_DESC="Authentic MS-DOS 7.10 (extracted locally from user Win98SE ISO)"
+        elif [[ -f /usr/share/win98-appliance/patcher9x/patcher9x-boot.ima ]]; then
+          SETUP_FLOPPY="/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima"
+          if command -v mcopy >/dev/null 2>&1 && cp "${SETUP_FLOPPY}" "${RUN_DIR}/setup-boot.ima" 2>/dev/null; then
+            printf '%s\r\n' \
+              '!SET DOSDIR=A:\' \
+              '!LASTDRIVE=Z' \
+              '!BUFFERS=30' \
+              '!FILES=60' \
+              '!STACKS=9,256' \
+              '!MENUCOLOR=7,0' \
+              'MENUDEFAULT=1,5' \
+              'MENU 1 - Install Windows 98 SE (C:\SETUP98, FreeDOS fallback)' \
+              'MENU 2 - FreeDOS + patcher9x (EMS/XMS + UDVD2 CD-ROM)' \
+              '1?DEVICE=C:\WIN98\HIMEM.SYS /TESTMEM:OFF' \
+              '2?DEVICE=HIMEMX.EXE' \
+              '2?DEVICE=JEMM386.EXE X=TEST I=TEST I=B000-B7FF NOVME NOINVLPG' \
+              '2?DEVICEHIGH=udvd2.sys /d:shsu-cdx' \
+              '2?INSTALLHIGH=shsucdx.com /d:shsu-cdx' \
+              '12?SHELL=COMMAND.COM /E:1024 /P=AUTOEXEC.BAT' \
+              > "${RUN_DIR}/FDCONFIG.SYS"
+            printf '%s\r\n' \
+              '@ECHO OFF' \
+              'SET PATH=A:\' \
+              'IF "%CONFIG%"=="1" IF EXIST C:\SETUP98.BAT CALL C:\SETUP98.BAT' \
+              > "${RUN_DIR}/AUTOEXEC.BAT"
+            MTOOLS_SKIP_CHECK=1 mcopy -i "${RUN_DIR}/setup-boot.ima" -o "${RUN_DIR}/FDCONFIG.SYS" ::/FDCONFIG.SYS >/dev/null 2>&1 && \
+            MTOOLS_SKIP_CHECK=1 mcopy -i "${RUN_DIR}/setup-boot.ima" -o "${RUN_DIR}/AUTOEXEC.BAT" ::/AUTOEXEC.BAT >/dev/null 2>&1 && \
+              SETUP_FLOPPY="${RUN_DIR}/setup-boot.ima"
+            rm -f "${RUN_DIR}/FDCONFIG.SYS" "${RUN_DIR}/AUTOEXEC.BAT"
+          fi
+          SETUP_FLOPPY_DESC="FreeDOS fallback setup floppy"
+        fi
+      else
+        if [[ -f /usr/share/win98-appliance/patcher9x/patcher9x-boot.ima ]]; then
+          SETUP_FLOPPY="/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima"
+          SETUP_FLOPPY_DESC="MIT patcher9x rescue floppy (ESC -> Floppy if needed)"
+        fi
+      fi
+
+      if [[ -n "${SETUP_FLOPPY}" ]]; then
+        SETUP_BOOT_ORDER="ca"
+      elif [[ "${SETUP_ISO_BOOTABLE}" == "1" ]]; then
+        SETUP_BOOT_ORDER="dca"
+      else
+        SETUP_BOOT_ORDER="cad"
+      fi
+
+      # Keep the EXACT permanent Pure-VirtIO PCI bus topology (addr=0x2..0xa) in BOTH phases!
+      SETUP_ARGS=(
+        "${QEMU_SETUP_BIN}"
+        -name "Windows 98 SE Setup Phase ${SETUP_PHASE} (Pure-VirtIO Appliance)"
+        -machine pc,acpi=on,vmport=on
+        -m 512
+        -cpu pentium3
+        -rtc base=localtime
+        -boot "order=${SETUP_BOOT_ORDER},menu=on"
+        -chardev "file,id=dbg,path=${WIN98_LOG_DIR}/debugcon.log"
+        -device isa-debugcon,iobase=0xe9,chardev=dbg
+        -qmp "unix:${RUN_DIR}/qmp.sock,server=on,wait=off"
+        -vga none
+        -device virtio-vga,id=vga0,addr=0x2
+      )
+      if [[ "${SETUP_PHASE}" == "1" ]]; then
+        SETUP_ARGS+=(
+          -no-reboot
+          -device virtio-scsi-pci,id=vscsi0,addr=0x4,disable-legacy=off,disable-modern=off,virtqueue_size=256
+          -drive "file=${WIN98_DISK_IMAGE},format=qcow2,if=none,id=hd0,cache=unsafe"
+          -device scsi-hd,drive=hd0,bus=vscsi0.0
+          -drive "file=${WIN98_SETUP_ISO},media=cdrom,readonly=on,if=ide,index=2"
+        )
+        SETUP_DISK_BUS="VirtIO-SCSI DMA (Phase 1 fast copy, auto-switches to IDE on reboot!)"
+      else
+        SETUP_ARGS+=(
+          -drive "file=${WIN98_DISK_IMAGE},format=qcow2,if=ide,index=0,cache=unsafe"
+          -drive "file=${WIN98_SETUP_ISO},media=cdrom,readonly=on,if=ide,index=2"
+          -device virtio-scsi-pci,id=vscsi0,addr=0x4,disable-legacy=off,disable-modern=off,virtqueue_size=256
+        )
+        SETUP_DISK_BUS="IDE ESDI_506.PDR (Phase 2 PnP & driver install; vscsi0 at 0:4 ready for vioscsi9)"
+      fi
+      SETUP_ARGS+=(
+        -netdev user,id=vnet0
+        -device virtio-net-pci,netdev=vnet0,addr=0x5,mac=52:54:00:98:12:34,disable-legacy=off,disable-modern=on
+        -device usb-ehci,id=ehci,bus=pci.0,addr=0x6
+        -device piix3-usb-uhci,id=uhci,bus=pci.0,addr=0x7
+        -audiodev none,id=snd0
+        -device virtio-sound-pci,audiodev=snd0,addr=0x8
+        -object "memory-backend-file,id=portalmem,share=on,mem-path=${PORTAL_SHM},size=16M"
+        -device ivshmem-plain,memdev=portalmem,addr=0x9
+        -fsdev "local,id=fsdev0,path=${WIN98_DATA_DIR},security_model=none"
+        -device virtio-9p-pci,fsdev=fsdev0,mount_tag=linuxhost,addr=0xa,disable-legacy=on,disable-modern=off
+      )
+      SETUP_KVM="OFF (TCG software emulation — enable nested VT-x/AMD-V in outer VM for full speed!)"
+      if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+        SETUP_ARGS+=(-enable-kvm)
+        SETUP_KVM="ON (hardware KVM)"
+      fi
+      if [[ -f /usr/share/win98-appliance/deploy.iso ]]; then
+        SETUP_ARGS+=(-drive "file=/usr/share/win98-appliance/deploy.iso,media=cdrom,readonly=on,if=ide,index=3")
+      fi
+      if [[ -n "${SETUP_FLOPPY}" ]]; then
+        SETUP_ARGS+=(-drive "file=${SETUP_FLOPPY},format=raw,if=floppy,readonly=on")
+      fi
+
+      log "=== Windows 98 SE Setup Phase ${SETUP_PHASE} (512 MB safe RAM, KVM=${SETUP_KVM}, VirtIO PCI 0:2..0:a) ==="
+      log "  Disk:        ${WIN98_DISK_IMAGE} [${SETUP_DISK_BUS}]"
+      log "  Boot Floppy: ${SETUP_FLOPPY_DESC} (boot order=${SETUP_BOOT_ORDER})"
+      log "  Drivers CD:  /usr/share/win98-appliance/deploy.iso (also on C:\\DRIVERS\\)"
+      if [[ "${SETUP_PHASE}" == "2" ]]; then
+        log "  When Win98SE reaches desktop, run C:\\DRIVERS\\VIRTIO98.EXE (or TTY2/SSH: sudo win98-ctl finish-install)"
+      fi
+
+      if [[ "${WIN98_MODE}" != "headless" && "${SETUP_HAS_MON}" == "1" ]]; then
+        SETUP_ARGS+=(-display gtk,gl=off,full-screen=on,zoom-to-fit=on)
+        cat > "${RUN_DIR}/xinitrc" <<'XSETUPEOF'
+#!/bin/sh
+xset s off -dpms s noblank 2>/dev/null || true
+xsetroot -solid black 2>/dev/null || true
+FSPID=""
+if [ -x /usr/local/bin/win98-kiosk-fullscreen ]; then
+  /usr/local/bin/win98-kiosk-fullscreen >/dev/null 2>&1 &
+  FSPID=$!
+  sleep 0.15
+fi
+"$@"
+RC=$?
+[ -n "${FSPID}" ] && kill "${FSPID}" 2>/dev/null || true
+exit "${RC}"
+XSETUPEOF
+        chmod +x "${RUN_DIR}/xinitrc"
+        set +e
+        if [[ "${WIN98_DEBUG}" == "1" ]]; then
+          xinit "${RUN_DIR}/xinitrc" "${SETUP_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp 2>&1 | tee -a "${WIN98_LOG_DIR}/xorg-setup.log"
+          SETUP_RC=${PIPESTATUS[0]}
+        else
+          xinit "${RUN_DIR}/xinitrc" "${SETUP_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >>"${WIN98_LOG_DIR}/xorg-setup.log" 2>&1
+          SETUP_RC=$?
+        fi
+        set -e
+      else
+        SETUP_VNC_DISP="$(( WIN98_VNC_PORT - 5900 ))"
+        SETUP_ARGS+=(-display none -vnc "${SETUP_LAN_IP}:${SETUP_VNC_DISP}")
+        NOVNC_PID=""
+        if command -v websockify >/dev/null 2>&1 && [[ -d /usr/share/novnc ]]; then
+          websockify --web=/usr/share/novnc "${SETUP_LAN_IP}:${WIN98_NOVNC_PORT}" "${SETUP_LAN_IP}:${WIN98_VNC_PORT}" \
+            >"${WIN98_LOG_DIR}/novnc.log" 2>&1 &
+          NOVNC_PID=$!
+          log "Headless Win98 Setup Phase ${SETUP_PHASE} viewer: http://${SETUP_LAN_IP}:${WIN98_NOVNC_PORT}/vnc.html"
+        fi
+        set +e
+        "${SETUP_ARGS[@]}" 2>&1 | tee -a "${WIN98_LOG_DIR}/xorg-setup.log"
+        SETUP_RC=${PIPESTATUS[0]}
+        set -e
+        [[ -n "${NOVNC_PID}" ]] && kill "${NOVNC_PID}" 2>/dev/null || true
+      fi
+
+      rm -f "${RUN_DIR}/msdos71-setup.ima" "${RUN_DIR}/setup-boot.ima"
+
+      # If Phase 1 just exited via -no-reboot AFTER SETUP.EXE wrote MSWIN4.1 VBR,
+      # immediately transition seamlessly to Phase 2 (IDE ESDI_506.PDR)!
+      if [[ "${SETUP_PHASE}" == "1" ]]; then
+        if win98_is_setup_phase1_done "${WIN98_DISK_IMAGE}"; then
+          log "Setup Phase 1 complete (MSWIN4.1 VBR written on VirtIO-SCSI DMA) -> switching to Setup Phase 2 (IDE)!"
+          continue
+        fi
+        log "Setup Phase 1 exited before MSWIN4.1 VBR was written (rc=${SETUP_RC}); stopping."
+        break
+      fi
+      break
+    done
+
+    SETUP_T1="$(date +%s)"
+    [[ -n "${SETUP_CTL_PID}" ]] && kill "${SETUP_CTL_PID}" 2>/dev/null || true
+
+    # Check if VIRTIO98.EXE inside Win98 requested automatic transition to Pure-VirtIO (+ Max RAM)!
+    ACT_FILE=""
+    if [[ -f "${WIN98_DATA_DIR}/.pending-appliance-action" ]]; then
+      ACT_FILE="${WIN98_DATA_DIR}/.pending-appliance-action"
+    elif [[ -f "${WIN98_SHARED_DIR}/win98-appliance-action.txt" ]]; then
+      ACT_FILE="${WIN98_SHARED_DIR}/win98-appliance-action.txt"
+    fi
+    if [[ -n "${ACT_FILE}" ]]; then
+      ACTION=""
+      TARGET_RAM=""
+      # shellcheck disable=SC1090
+      source <(tr -d '\r' < "${ACT_FILE}") 2>/dev/null || true
+      rm -f "${WIN98_DATA_DIR}/.pending-appliance-action" "${WIN98_SHARED_DIR}/win98-appliance-action.txt"
+      if [[ "${ACTION}" == "finish-install" ]]; then
+        log "Guest VIRTIO98 wizard requested finish-install (target RAM=${TARGET_RAM:-keep}) -> switching to Pure-VirtIO Stage-3!"
+        RAM_ARG=()
+        [[ -n "${TARGET_RAM}" && "${TARGET_RAM}" =~ ^[0-9]+$ ]] && RAM_ARG=(--ram "${TARGET_RAM}")
+        sudo /usr/local/bin/win98-ctl finish-install --no-start "${RAM_ARG[@]}" || true
+        exec /usr/local/bin/win98-session
+      fi
+    fi
+
+    log "Win98 Setup VM exited (rc=${SETUP_RC}, elapsed=$((SETUP_T1 - SETUP_T0))s). Run 'sudo win98-ctl finish-install' once drivers are installed."
+    if [[ "${SETUP_RC}" -ne 0 && $((SETUP_T1 - SETUP_T0)) -lt 6 ]]; then
+      hold_on_crash "Win98 Setup Mode exited early (rc=${SETUP_RC})" "${WIN98_LOG_DIR}/xorg-setup.log"
+    fi
+    exit "${SETUP_RC}"
+  fi
+fi
+
+# Ensure working disk exists (instant lightweight COW overlay backed by immutable golden image,
+# or clean Bring-Your-Own-Win98 first-boot guidance when running the public Appliance ISO!)
+if [[ ! -f "${WIN98_DISK_IMAGE}" ]]; then
+  if [[ -f "${WIN98_GOLDEN_IMAGE}" ]]; then
+    log "Creating COW working disk ${WIN98_DISK_IMAGE} backed by ${WIN98_GOLDEN_IMAGE}"
+    qemu-img create -f qcow2 -b "${WIN98_GOLDEN_IMAGE}" -F qcow2 "${WIN98_DISK_IMAGE}" >/dev/null
+    chmod 644 "${WIN98_DISK_IMAGE}"
+  else
+    LAN_HINT="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')"
+    log "No Windows 98 SE disk image found at ${WIN98_DISK_IMAGE} (BYO-Win98 mode)."
+    cat <<EOF
+
+======================================================================
+ Windows 98 SE Pure-VirtIO Micro-Host Appliance — First-Time Setup
+======================================================================
+ No Windows 98 SE disk image was found at:
+   ${WIN98_DISK_IMAGE}
+
+ Because Microsoft Windows 98 SE is proprietary software, public
+ appliance builds ship without a pre-installed Windows disk image.
+
+ Switch to TTY2 (Ctrl+Alt+F2) or connect via SSH (${LAN_HINT:-win98host.local}) and run:
+
+   Option A — Install from your own Windows 98 SE ISO or physical CD-ROM (retail or bootable CDs supported):
+     win98-ctl install-win98 /path/to/win98se.iso
+     win98-ctl install-win98 cdrom   (or /dev/sr0)
+
+   Option B — Use an existing VirtIO-ready Win98 qcow2 disk:
+     sudo cp /path/to/win98.qcow2 ${WIN98_DISK_IMAGE}
+     sudo chown win98:win98 ${WIN98_DISK_IMAGE}
+     win98-ctl restart
+
+ Pre-staged open-source Pure-VirtIO guest drivers ISO (if included):
+   /usr/share/win98-appliance/deploy.iso
+======================================================================
+ Waiting for ${WIN98_DISK_IMAGE} to appear...
+EOF
+    while [[ ! -f "${WIN98_DISK_IMAGE}" && ! -f "${WIN98_GOLDEN_IMAGE}" ]]; do
+      sleep 2
+    done
+    if [[ ! -f "${WIN98_DISK_IMAGE}" && -f "${WIN98_GOLDEN_IMAGE}" ]]; then
+      qemu-img create -f qcow2 -b "${WIN98_GOLDEN_IMAGE}" -F qcow2 "${WIN98_DISK_IMAGE}" >/dev/null
+      chmod 644 "${WIN98_DISK_IMAGE}"
+    fi
+  fi
+fi
+
+# Detect first non-Tailscale LAN IPv4 (fallback to 127.0.0.1 if offline)
+detect_lan_ip() {
+  if [[ "${WIN98_LAN_BIND}" != "auto" && -n "${WIN98_LAN_BIND}" ]]; then
+    echo "${WIN98_LAN_BIND}"
+    return
+  fi
+  local ip
+  ip="$(ip -4 -o addr show scope global 2>/dev/null | awk '
+    $2 !~ /^(tailscale|wg|tun|docker|br-|virbr)/ {
+      split($4, a, "/");
+      if (a[1] !~ /^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\./) { print a[1]; exit }
+    }')"
+  echo "${ip:-127.0.0.1}"
+}
+
+# Detect physical connected monitor (or fb0 under nomodeset!) for kiosk vs headless mode
+has_connected_monitor() {
+  for st in /sys/class/drm/card*-*/status; do
+    [[ -r "${st}" ]] || continue
+    if grep -qx "connected" "${st}" 2>/dev/null; then
+      return 0
+    fi
+  done
+  if grep -qw "nomodeset" <<< "${CMDLINE}" && [[ -e /dev/fb0 ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# Detect human-readable host GPU model name & silicon codename for Win98 Display/DxDiag (#7)
+detect_gpu_name() {
+  local line clean
+  line="$(lspci 2>/dev/null | grep -iE 'VGA compatible controller|3D controller' | head -n1 || true)"
+  if [[ -n "${line}" ]]; then
+    clean="$(sed -E 's/^[0-9a-fA-F:.]+[[:space:]]+[^:]+:[[:space:]]+//; s/ \(rev [^)]+\)$//' <<< "${line}")"
+    # Shorten verbose PCI names like "NVIDIA Corporation GP102 [GeForce GTX 1080 Ti]" -> "NVIDIA GeForce GTX 1080 Ti"
+    if [[ "${clean}" =~ \[([^\]]+)\] ]]; then
+      local vendor="${clean%% *}"
+      clean="${vendor} ${BASH_REMATCH[1]}"
+    fi
+    echo "${clean} (VirtIO-GPU)"
+    return
+  fi
+  echo "VirtIO-GPU 1.0 Display Adapter (2D + VirGL 3D)"
+}
+
+detect_gpu_chip() {
+  local line clean pre
+  line="$(lspci 2>/dev/null | grep -iE 'VGA compatible controller|3D controller' | head -n1 || true)"
+  if [[ -n "${line}" ]]; then
+    clean="$(sed -E 's/^[0-9a-fA-F:.]+[[:space:]]+[^:]+:[[:space:]]+//; s/ \(rev [^)]+\)$//' <<< "${line}")"
+    # Extract silicon codename before final [...] e.g. "NVIDIA Corporation GP102 [GeForce GTX 1080 Ti]" -> "GP102"
+    pre="$(sed -E 's/[[:space:]]*\[[^]]+\][[:space:]]*$//' <<< "${clean}")"
+    pre="$(sed -E 's/^(NVIDIA Corporation|Advanced Micro Devices, Inc\.( \[AMD\/ATI\])?|Intel Corporation)[[:space:]]*//' <<< "${pre}")"
+    if [[ -n "${pre}" && "${#pre}" -le 32 ]]; then
+      echo "${pre}"
+      return
+    fi
+  fi
+  echo "VirtIO-GPU VirGL"
+}
+
+# Detect primary DRM kernel driver (nvidia, nouveau, amdgpu, i915, xe, virtio_gpu, simpledrm, etc.)
+detect_gpu_driver() {
+  local card drv
+  for card in /sys/class/drm/card[0-9]; do
+    [[ -e "${card}/device/driver" ]] || continue
+    drv="$(basename "$(readlink -f "${card}/device/driver")")"
+    [[ "${drv}" == "vgem" ]] && continue
+    echo "${drv}"
+    return
+  done
+  if [[ -e /dev/fb0 ]]; then
+    echo "fbdev"
+    return
+  fi
+  echo "none"
+}
+
+# Detect hardware GPU render node (prefer real GPU over vgem)
+detect_render_node() {
+  local rn
+  for rn in /dev/dri/renderD*; do
+    [[ -e "${rn}" ]] || continue
+    if ! readlink -f "/sys/class/drm/$(basename "${rn}")/device" 2>/dev/null | grep -q vgem; then
+      echo "${rn}:hw"
+      return
+    fi
+  done
+  if [[ -e /dev/dri/renderD128 ]]; then
+    echo "/dev/dri/renderD128:sw"
+    return
+  fi
+  echo ""
+}
+
+# Clean teardown of all sidecar bridges
+PORTAL_PID=""
+AUDIO_SYNC_PID=""
+SMB_PID=""
+FUSE_PID=""
+APPSYNC_PID=""
+OPENURI_PID=""
+TRAYD_PID=""
+PORTAL_DBUS_PID=""
+NOVNC_PID=""
+AUDIO_BRIDGE_PID=""
+DBUS_DISPLAY_PID=""
+SETUP_CTL_PID=""
+PW_PIDS=()
+
+cleanup() {
+  local p
+  for p in "${PORTAL_PID}" "${AUDIO_SYNC_PID}" "${APPSYNC_PID}" "${TRAYD_PID}" "${OPENURI_PID}" \
+           "${PORTAL_DBUS_PID}" "${FUSE_PID}" "${NOVNC_PID}" "${AUDIO_BRIDGE_PID}" "${DBUS_DISPLAY_PID}" "${SETUP_CTL_PID}"; do
+    [[ -n "${p}" ]] && kill "${p}" 2>/dev/null || true
+  done
+  if [[ -n "${SMB_PID}" ]]; then
+    kill -TERM -- -"${SMB_PID}" 2>/dev/null || kill "${SMB_PID}" 2>/dev/null || true
+  fi
+  for p in "${PW_PIDS[@]:-}"; do
+    [[ -n "${p}" ]] && kill "${p}" 2>/dev/null || true
+  done
+  fusermount3 -uz "${WIN98_C_MOUNT}" 2>/dev/null || true
+  rm -f "${AUDIO_FIFO}" "${PORTAL_SHM}" "${QEMU_DBUS_SOCK}" "${PORTAL_DBUS_SOCK}" \
+        "${BRIDGE_CTRL_SOCK}" "${COMPOSITOR_CTRL_SOCK}" "${RUN_DIR}/portal-tray.sock" \
+        "${RUN_DIR}"/portal-slot-*.sock "${RUN_DIR}"/portal-slot-*.info \
+        "${RUN_DIR}/qmp.sock" "${RUN_DIR}/monitor.sock" "${RUN_DIR}/state.env" "${RUN_DIR}/xinitrc"
+}
+trap cleanup EXIT INT TERM
+
+GPU_DRIVER="$(detect_gpu_driver)"
+RN_INFO="$(detect_render_node)"
+RENDER_NODE="${RN_INFO%%:*}"
+RENDER_KIND="${RN_INFO##*:}"
+[[ -z "${RENDER_NODE}" ]] && RENDER_KIND="none"
+
+# Determine effective display mode
+EFFECTIVE_MODE="${WIN98_MODE}"
+if [[ "${EFFECTIVE_MODE}" == "auto" ]]; then
+  if has_connected_monitor && (command -v cage >/dev/null 2>&1 || command -v xinit >/dev/null 2>&1); then
+    EFFECTIVE_MODE="kiosk"
+  else
+    EFFECTIVE_MODE="headless"
+  fi
+fi
+
+# Choose kiosk backend (Xorg+Openbox is rock-solid on NVIDIA/nouveau/fbdev; Cage Wayland shines on Intel/AMD/VirtIO)
+KIOSK_BACKEND="${WIN98_KIOSK_BACKEND}"
+if [[ "${KIOSK_BACKEND}" == "auto" ]]; then
+  case "${GPU_DRIVER}" in
+    nvidia|nouveau|simpledrm|fbdev|efifb|vesafb)
+      if command -v xinit >/dev/null 2>&1; then
+        KIOSK_BACKEND="xorg"
+      else
+        KIOSK_BACKEND="cage"
+      fi
+      ;;
+    *)
+      if command -v cage >/dev/null 2>&1; then
+        KIOSK_BACKEND="cage"
+      else
+        KIOSK_BACKEND="xorg"
+      fi
+      ;;
+  esac
+fi
+
+# Determine effective VirGL GL mode
+USE_VIRGL_GL=1
+if [[ "${WIN98_GL_MODE}" == "off" ]]; then
+  USE_VIRGL_GL=0
+elif [[ "${WIN98_GL_MODE}" == "sw" ]]; then
+  USE_VIRGL_GL=1
+  export LIBGL_ALWAYS_SOFTWARE=1
+  RENDER_KIND="sw"
+elif [[ "${GPU_DRIVER}" == "simpledrm" || "${GPU_DRIVER}" == "fbdev" || "${GPU_DRIVER}" == "none" ]]; then
+  if [[ -n "${RENDER_NODE}" ]]; then
+    export LIBGL_ALWAYS_SOFTWARE=1
+    RENDER_KIND="sw"
+  else
+    USE_VIRGL_GL=0
+  fi
+elif [[ "${RENDER_KIND}" == "sw" ]]; then
+  export LIBGL_ALWAYS_SOFTWARE=1
+fi
+
+if [[ "${GPU_DRIVER}" == "nvidia" ]]; then
+  export WLR_NO_HARDWARE_CURSORS=1
+  export __GLX_VENDOR_LIBRARY_NAME=nvidia
+fi
+
+# Determine whether Stage-3 GPU-to-GPU Zero-Copy DMA-BUF Chroma-Key Compositor should run
+USE_STAGE3=0
+if [[ "${EFFECTIVE_MODE}" == "kiosk" && "${USE_VIRGL_GL}" == "1" && "${WIN98_STAGE3}" != "0" ]]; then
+  if [[ -x /usr/local/bin/win98-compositor ]] && command -v dbus-daemon >/dev/null 2>&1 && command -v xinit >/dev/null 2>&1; then
+    USE_STAGE3=1
+    KIOSK_BACKEND="xorg"
+  fi
+fi
+
+# Start private D-Bus session daemon for QEMU `-display dbus,gl=on` when Stage-3 is active
+if [[ "${USE_STAGE3}" == "1" ]]; then
+  pkill -f "address=unix:path=${QEMU_DBUS_SOCK}" 2>/dev/null || true
+  rm -f "${QEMU_DBUS_SOCK}" "${COMPOSITOR_CTRL_SOCK}"
+  dbus-daemon --session --address="unix:path=${QEMU_DBUS_SOCK}" --nofork >"${WIN98_LOG_DIR}/qemu-dbus.log" 2>&1 &
+  DBUS_DISPLAY_PID=$!
+  for _ in $(seq 1 20); do [[ -S "${QEMU_DBUS_SOCK}" ]] && break; sleep 0.05; done
+  if [[ -S "${QEMU_DBUS_SOCK}" ]]; then
+    log "Started Stage-3 QEMU D-Bus broker at ${QEMU_DBUS_SOCK} (pid=${DBUS_DISPLAY_PID})"
+  else
+    log "WARN: Failed to start Stage-3 D-Bus broker -> falling back to Stage-2 GTK"
+    USE_STAGE3=0
+  fi
+fi
+
+# Start local PipeWire if bare-metal sound hardware exists and no PipeWire socket is live yet
+if [[ -e /dev/snd/pcmC0D0p && ! -S "${XDG_RUNTIME_DIR}/pipewire-0" ]]; then
+  if command -v pipewire >/dev/null 2>&1; then
+    log "Starting user PipeWire + WirePlumber audio graph..."
+    pipewire >"${WIN98_LOG_DIR}/pipewire.log" 2>&1 &
+    PW_PIDS+=($!)
+    sleep 0.3
+    if command -v pipewire-pulse >/dev/null 2>&1; then
+      pipewire-pulse >"${WIN98_LOG_DIR}/pipewire-pulse.log" 2>&1 &
+      PW_PIDS+=($!)
+    fi
+    if command -v wireplumber >/dev/null 2>&1; then
+      wireplumber >"${WIN98_LOG_DIR}/wireplumber.log" 2>&1 &
+      PW_PIDS+=($!)
+    fi
+    sleep 0.4
+  fi
+fi
+
+# Start private portal D-Bus broker + org.freedesktop.portal.OpenURI daemon (#39)
+if command -v dbus-daemon >/dev/null 2>&1 && [[ -x /usr/local/bin/portal-xdg-openuri ]]; then
+  pkill -f "address=unix:path=${PORTAL_DBUS_SOCK}" 2>/dev/null || true
+  rm -f "${PORTAL_DBUS_SOCK}"
+  dbus-daemon --session --address="unix:path=${PORTAL_DBUS_SOCK}" --nofork >"${WIN98_LOG_DIR}/portal-dbus.log" 2>&1 &
+  PORTAL_DBUS_PID=$!
+  for _ in $(seq 1 20); do [[ -S "${PORTAL_DBUS_SOCK}" ]] && break; sleep 0.05; done
+  if [[ -S "${PORTAL_DBUS_SOCK}" ]]; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" \
+      /usr/local/bin/portal-xdg-openuri >"${WIN98_LOG_DIR}/portal-openuri.log" 2>&1 &
+    OPENURI_PID=$!
+    log "Started Portal OpenURI D-Bus daemon on ${PORTAL_DBUS_SOCK} (pid=${OPENURI_PID})"
+
+    # Start System Tray, Wi-Fi Picker, Notifications & Host SysMon daemon (#27, #29, #32)
+    if [[ -x /usr/local/bin/portal-trayd ]]; then
+      DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" WIN98_TRAY_PORT="${WIN98_TRAY_PORT}" \
+        /usr/local/bin/portal-trayd >"${WIN98_LOG_DIR}/portal-trayd.log" 2>&1 &
+      TRAYD_PID=$!
+      log "Started portal-trayd on 127.0.0.1:${WIN98_TRAY_PORT} (pid=${TRAYD_PID})"
+    fi
+  fi
+fi
+
+# Start live Win98 C:\ FUSE3 bridge daemon (127.0.0.1:9899 -> /mnt/win98/C) (#25)
+if [[ -x /usr/local/bin/win98-fuse && -d "${WIN98_C_MOUNT}" ]]; then
+  fusermount3 -uz "${WIN98_C_MOUNT}" 2>/dev/null || true
+  rm -f "${BRIDGE_CTRL_SOCK}"
+  FUSE_EXTRA=()
+  [[ "${WIN98_PROTECT_SYSTEM}" == "1" ]] && FUSE_EXTRA+=(--protect-system)
+  /usr/local/bin/win98-fuse --port "${WIN98_BRIDGE_PORT}" --ctrl-sock "${BRIDGE_CTRL_SOCK}" \
+    "${FUSE_EXTRA[@]}" "${WIN98_C_MOUNT}" >"${WIN98_LOG_DIR}/win98-fuse.log" 2>&1 &
+  FUSE_PID=$!
+  sleep 0.2
+  log "Started win98-fuse on ${WIN98_C_MOUNT} (port=${WIN98_BRIDGE_PORT}, ctrl=${BRIDGE_CTRL_SOCK}, pid=${FUSE_PID})"
+fi
+
+# Start live Linux App Auto-Discovery & Win98 Icon Sync watcher (#8)
+if [[ -x /usr/local/bin/portal-appsync ]]; then
+  WIN98_C_MOUNT="${WIN98_C_MOUNT}" WIN98_DATA_DIR="${WIN98_DATA_DIR}" \
+    /usr/local/bin/portal-appsync --watch >"${WIN98_LOG_DIR}/portal-appsync.log" 2>&1 &
+  APPSYNC_PID=$!
+  log "Started portal-appsync watcher (pid=${APPSYNC_PID})"
+fi
+
+# Start localhost-only Linux App Portal daemon (127.0.0.1:9898 -> Stage-3 DMA-BUF or Stage-2 IVSHMEM)
+if [[ -x /usr/local/bin/portal-hostd ]]; then
+  truncate -s 16M "${PORTAL_SHM}"
+  chmod 666 "${PORTAL_SHM}" 2>/dev/null || true
+  COMP_ENV="none"
+  [[ "${USE_STAGE3}" == "1" ]] && COMP_ENV="${COMPOSITOR_CTRL_SOCK}"
+  NICE_CMD=""
+  nice -n -5 true 2>/dev/null && NICE_CMD="nice -n -5"
+  WIN98_RENDER_NODE="${RENDER_NODE:-/dev/dri/renderD128}" \
+  PORTAL_COMPOSITOR_SOCK="${COMP_ENV}" PORTAL_SHM_PATH="${PORTAL_SHM}" PORTAL_SHARED_DIR="${WIN98_SHARED_DIR}" \
+    ${NICE_CMD} /usr/local/bin/portal-hostd "${WIN98_PORTAL_PORT}" >"${WIN98_LOG_DIR}/portal-hostd.log" 2>&1 &
+  PORTAL_PID=$!
+  sleep 0.15
+  log "Started portal-hostd on 127.0.0.1:${WIN98_PORTAL_PORT} (pid=${PORTAL_PID}, stage3=${USE_STAGE3}, shm=${PORTAL_SHM})"
+
+  # Start bidirectional PipeWire <-> Win98 viosnd9 IVSHMEM Audio Control Bridge (offset 0x00F01000)
+  if [[ -x /usr/local/bin/win98-audio-sync && -f "${PORTAL_SHM}" ]]; then
+    # Populate live host audio device table synchronously BEFORE QEMU boots Win98!
+    /usr/local/bin/win98-audio-sync --shm "${PORTAL_SHM}" --once >>"${WIN98_LOG_DIR}/audio-sync.log" 2>&1 || true
+    /usr/local/bin/win98-audio-sync --shm "${PORTAL_SHM}" >>"${WIN98_LOG_DIR}/audio-sync.log" 2>&1 &
+    AUDIO_SYNC_PID=$!
+    log "Started win98-audio-sync (pid=${AUDIO_SYNC_PID}, shm=${PORTAL_SHM})"
+  fi
+fi
+
+# Start localhost-only SMB1 shared folder bridge (127.0.0.1:4139 -> Win98 \\LINUXHOST\SHARED)
+if [[ -x /usr/local/bin/win98-smb-bridge && -x /usr/sbin/smbd ]]; then
+  setsid /usr/local/bin/win98-smb-bridge "${WIN98_SHARED_DIR}" "${WIN98_SMB_PORT}" >"${WIN98_LOG_DIR}/smb-bridge.log" 2>&1 &
+  SMB_PID=$!
+  sleep 0.3
+  log "Started SMB1 bridge on 127.0.0.1:${WIN98_SMB_PORT} -> ${WIN98_SHARED_DIR} (pid=${SMB_PID})"
+fi
+
+# Resolve Audio Backend
+LAN_IP="$(detect_lan_ip)"
+AUDIO_DRV="${WIN98_AUDIO_BACKEND}"
+AUDIO_OPTS=""
+if [[ "${AUDIO_DRV}" == "auto" ]]; then
+  if [[ -S "${XDG_RUNTIME_DIR}/pipewire-0" ]]; then
+    AUDIO_DRV="pipewire"
+  elif [[ -S "${XDG_RUNTIME_DIR}/pulse/native" ]]; then
+    AUDIO_DRV="pa"
+  elif [[ -e /dev/snd/pcmC0D0p ]]; then
+    AUDIO_DRV="alsa"
+  elif [[ "${EFFECTIVE_MODE}" == "headless" && -x /usr/local/bin/win98-audio-bridge ]]; then
+    AUDIO_DRV="webaudio"
+  else
+    AUDIO_DRV="none"
+  fi
+fi
+
+if [[ "${AUDIO_DRV}" == "webaudio" ]]; then
+  AUDIO_DRV="wav"
+  AUDIO_OPTS=",path=${AUDIO_FIFO},out.frequency=44100,out.channels=2,out.format=s16"
+  python3 /usr/local/bin/win98-audio-bridge "${LAN_IP}" "${WIN98_AUDIO_PORT}" "${WIN98_NOVNC_PORT}" "${AUDIO_FIFO}" \
+    >"${WIN98_LOG_DIR}/audio-bridge.log" 2>&1 &
+  AUDIO_BRIDGE_PID=$!
+  for _ in $(seq 1 20); do [[ -p "${AUDIO_FIFO}" ]] && break; sleep 0.05; done
+  log "Started LAN WebAudio bridge on http://${LAN_IP}:${WIN98_AUDIO_PORT}/ (pid=${AUDIO_BRIDGE_PID})"
+fi
+
+# Cap guest RAM safely if host has <= 4 GB RAM (preserves full 3072 MB on 8+ GB bare-metal hosts)
+HOST_RAM_MB="$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 8192)"
+MAX_SAFE_MB=$((HOST_RAM_MB - 1280))
+if (( MAX_SAFE_MB < 512 )); then MAX_SAFE_MB=512; fi
+if (( WIN98_RAM_MB > MAX_SAFE_MB )); then
+  log "Host has ${HOST_RAM_MB} MB RAM -> capping guest RAM from ${WIN98_RAM_MB} MB to ${MAX_SAFE_MB} MB"
+  WIN98_RAM_MB="${MAX_SAFE_MB}"
+fi
+
+# Resolve KVM vs TCG
+KVM_ARGS=()
+CPU_MODEL="pentium3"
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+  KVM_ARGS=(-enable-kvm)
+  CPU_MODEL="host"
+fi
+
+QEMU_BIN="$(command -v qemu-system-i386 || command -v qemu-system-x86_64)"
+VNC_DISP=$((WIN98_VNC_PORT - 5900))
+
+USERNET_OPTS="user,id=vnet0"
+if [[ -n "${SMB_PID}" ]] && command -v socat >/dev/null 2>&1; then
+  USERNET_OPTS+=",guestfwd=tcp:10.0.2.4:139-cmd:socat STDIO TCP:127.0.0.1:${WIN98_SMB_PORT},guestfwd=tcp:10.0.2.4:445-cmd:socat STDIO TCP:127.0.0.1:${WIN98_SMB_PORT}"
+fi
+
+build_qemu_args() {
+  local want_gl="$1"
+  local want_stage3="${2:-0}"
+  local use_blob=0
+  local blob_opt=""
+  if [[ "${want_gl}" == "1" && "${WIN98_BLOB}" != "0" && -r /dev/udmabuf && -w /dev/udmabuf ]]; then
+    use_blob=1
+    blob_opt=",blob=true"
+  fi
+
+  if [[ "${use_blob}" == "1" ]]; then
+    QEMU_ARGS=(
+      "${QEMU_BIN}"
+      -machine "pc,acpi=on,vmport=on,memory-backend=ram0"
+      -m "${WIN98_RAM_MB}"
+      -object "memory-backend-memfd,id=ram0,size=${WIN98_RAM_MB}M,share=on"
+    )
+  else
+    QEMU_ARGS=(
+      "${QEMU_BIN}"
+      -machine pc,acpi=on,vmport=on
+      -m "${WIN98_RAM_MB}"
+    )
+  fi
+
+  QEMU_ARGS+=(
+    -cpu "${CPU_MODEL}"
+    "${KVM_ARGS[@]}"
+    -rtc base=localtime
+    -boot order=c
+    -no-reboot
+    -chardev "file,id=dbg,path=${WIN98_LOG_DIR}/debugcon.log"
+    -device isa-debugcon,iobase=0xe9,chardev=dbg
+    -monitor "unix:${RUN_DIR}/monitor.sock,server,nowait"
+    -qmp "unix:${RUN_DIR}/qmp.sock,server,nowait"
+    -vga none
+  )
+
+  if [[ "${WIN98_DISK_MODE}" == "snapshot" ]]; then
+    QEMU_ARGS+=(-snapshot)
+  fi
+
+  if [[ "${EFFECTIVE_MODE}" == "kiosk" ]]; then
+    if [[ "${want_stage3}" == "1" && "${want_gl}" == "1" ]]; then
+      local dbus_opt="dbus,addr=unix:path=${QEMU_DBUS_SOCK},gl=on"
+      [[ -n "${RENDER_NODE}" ]] && dbus_opt+=",rendernode=${RENDER_NODE}"
+      QEMU_ARGS+=(-display "${dbus_opt}" -device "virtio-vga-gl,id=vga0,addr=0x2${blob_opt}")
+    elif [[ "${want_gl}" == "1" ]]; then
+      QEMU_ARGS+=(-display "gtk,gl=on,full-screen=on,zoom-to-fit=on" -device "virtio-vga-gl,id=vga0,addr=0x2${blob_opt}")
+    else
+      QEMU_ARGS+=(-display "gtk,gl=off,full-screen=on,zoom-to-fit=on" -device virtio-vga,id=vga0,addr=0x2)
+    fi
+  else
+    if [[ "${want_gl}" == "1" && -n "${RENDER_NODE}" ]]; then
+      QEMU_ARGS+=(-display "egl-headless,rendernode=${RENDER_NODE}" -device "virtio-vga-gl,id=vga0,addr=0x2${blob_opt}")
+    else
+      QEMU_ARGS+=(-display none -device virtio-vga,id=vga0,addr=0x2)
+    fi
+    QEMU_ARGS+=(-vnc "${LAN_IP}:${VNC_DISP}")
+  fi
+
+  QEMU_ARGS+=(
+    -device virtio-scsi-pci,id=vscsi0,addr=0x4,disable-legacy=off,disable-modern=off,virtqueue_size=256
+    -drive "file=${WIN98_DISK_IMAGE},if=none,id=osdisk0,format=qcow2"
+    -device scsi-hd,bus=vscsi0.0,scsi-id=0,drive=osdisk0,bootindex=1
+  )
+  # VirtIO-SCSI CD-ROM drive (scsi-id=1): passes through real host /dev/sr0 if readable,
+  # otherwise attaches an empty virtual tray for live 'win98-ctl cd-insert <iso|/dev/sr0>'!
+  local host_cd=""
+  if [[ "${WIN98_HOST_CDROM}" == "auto" ]]; then
+    for cand in /dev/sr[0-9]*; do
+      if [[ -b "${cand}" && -r "${cand}" ]]; then
+        host_cd="${cand}"
+        break
+      fi
+    done
+  elif [[ "${WIN98_HOST_CDROM}" != "none" && -b "${WIN98_HOST_CDROM}" && -r "${WIN98_HOST_CDROM}" ]]; then
+    host_cd="${WIN98_HOST_CDROM}"
+  fi
+  if [[ -n "${host_cd}" ]]; then
+    QEMU_ARGS+=(
+      -drive "file=${host_cd},format=raw,if=none,id=hostcd0,media=cdrom,readonly=on"
+      -device scsi-cd,bus=vscsi0.0,scsi-id=1,id=cdrom0,drive=hostcd0
+    )
+  else
+    QEMU_ARGS+=(
+      -drive "if=none,id=hostcd0,media=cdrom,readonly=on"
+      -device scsi-cd,bus=vscsi0.0,scsi-id=1,id=cdrom0,drive=hostcd0
+    )
+  fi
+  QEMU_ARGS+=(
+    -netdev "${USERNET_OPTS}"
+    -device virtio-net-pci,netdev=vnet0,addr=0x5,mac=52:54:00:98:12:34,disable-legacy=off,disable-modern=on
+    -device usb-ehci,id=ehci,bus=pci.0,addr=0x6
+    -device piix3-usb-uhci,id=uhci,bus=pci.0,addr=0x7
+    -audiodev "${AUDIO_DRV},id=snd0${AUDIO_OPTS}"
+    -device virtio-sound-pci,audiodev=snd0,addr=0x8
+  )
+  if [[ -n "${PORTAL_PID}" && -f "${PORTAL_SHM}" ]]; then
+    QEMU_ARGS+=(
+      -object "memory-backend-file,id=portalmem,share=on,mem-path=${PORTAL_SHM},size=16M"
+      -device "ivshmem-plain,memdev=portalmem,addr=0x9"
+    )
+  fi
+  # Native Ring-0 VirtIO-9P Linux Home Drive (L:\ -> /var/lib/win98) (#25)
+  QEMU_ARGS+=(
+    -fsdev "local,id=fsdev0,path=${WIN98_DATA_DIR},security_model=none"
+    -device "virtio-9p-pci,fsdev=fsdev0,mount_tag=linuxhost,addr=0xa,disable-legacy=on,disable-modern=off"
+  )
+  if [[ -n "${WIN98_EXTRA_QEMU_ARGS}" ]]; then
+    # shellcheck disable=SC2206
+    QEMU_ARGS+=(${WIN98_EXTRA_QEMU_ARGS})
+  fi
+}
+
+run_kiosk_xorg() {
+  local rc=0
+  cat > "${RUN_DIR}/xinitrc" <<'XEOF'
+#!/bin/sh
+xset s off -dpms s noblank 2>/dev/null || true
+xsetroot -solid black 2>/dev/null || true
+FSPID=""
+if [ -x /usr/local/bin/win98-kiosk-fullscreen ]; then
+  /usr/local/bin/win98-kiosk-fullscreen >/dev/null 2>&1 &
+  FSPID=$!
+  sleep 0.15
+elif command -v openbox >/dev/null 2>&1; then
+  openbox >/dev/null 2>&1 &
+  FSPID=$!
+  sleep 0.2
+fi
+"$@"
+RC=$?
+[ -n "${FSPID}" ] && kill "${FSPID}" 2>/dev/null || true
+exit "${RC}"
+XEOF
+  chmod +x "${RUN_DIR}/xinitrc"
+  xinit "${RUN_DIR}/xinitrc" "${QEMU_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >"${WIN98_LOG_DIR}/xorg-kiosk.log" 2>&1
+  rc=$?
+  return "${rc}"
+}
+
+run_kiosk_stage3_xorg() {
+  local rc=0
+  cat > "${RUN_DIR}/xinitrc" <<XEOF
+#!/usr/bin/env bash
+set -u
+xset s off -dpms s noblank 2>/dev/null || true
+# Sole X11 client (no WM/Openbox) so win98-compositor's override_redirect window gets NVIDIA Direct Page Flipping
+xsetroot -solid black 2>/dev/null || true
+
+# Probe physical monitor EDID model name via XRandR for Win98 DxDiag/Display Properties
+python3 - "${WIN98_SHARED_DIR}/.host-gpu.ini" <<'PYEDID' 2>/dev/null || true
+import re, subprocess, sys
+out_ini = sys.argv[1]
+txt = subprocess.check_output(["xrandr", "--prop"], text=True, stderr=subprocess.DEVNULL)
+m = re.search(r"EDID:\s*\n((?:\s+[0-9a-fA-F]+\n)+)", txt)
+if m:
+    raw = bytes.fromhex(re.sub(r"\s+", "", m.group(1)))
+    if len(raw) >= 128:
+        pnp = (raw[8] << 8) | raw[9]
+        mfg = chr(((pnp >> 10) & 31) + 64) + chr(((pnp >> 5) & 31) + 64) + chr((pnp & 31) + 64)
+        VENDORS = {"ENC": "EIZO", "DMS": "EIZO", "DEL": "Dell", "SAM": "Samsung", "GSM": "LG", "BNQ": "BenQ",
+                   "ACI": "ASUS", "AUS": "ASUS", "ACR": "Acer", "VSC": "ViewSonic", "HWP": "HP",
+                   "LEN": "Lenovo", "NEC": "NEC", "SNY": "Sony", "PHL": "Philips", "MSI": "MSI"}
+        brand = VENDORS.get(mfg, "")
+        name = ""
+        for off in (54, 72, 90, 108):
+            blk = raw[off:off+18]
+            if len(blk) == 18 and blk[0] == 0 and blk[1] == 0 and blk[3] == 0xFC:
+                cand = blk[5:].decode("ascii", "ignore").strip()
+                if cand:
+                    name = cand
+                    break
+        # Preferred resolution from EDID Detailed Timing Descriptor #0 (bytes 54..71)
+        maxres = ""
+        if len(raw) >= 72 and (raw[54] or raw[55]):
+            hw = raw[56] | ((raw[58] & 0xF0) << 4)
+            hh = raw[59] | ((raw[61] & 0xF0) << 4)
+            if 640 <= hw <= 7680 and 480 <= hh <= 4320:
+                maxres = f"{hw},{hh}"
+        if name or maxres:
+            full = (brand + " " + name).strip() if (brand and name and not name.upper().startswith(brand.upper())) else name
+            lines = open(out_ini).read().splitlines() if __import__("os").path.exists(out_ini) else []
+            if full:
+                lines = [l for l in lines if not l.startswith("MONITOR=")] + ["MONITOR=" + full]
+            if maxres:
+                lines = [l for l in lines if not l.startswith("MAXRES=")] + ["MAXRES=" + maxres]
+            open(out_ini, "w").write("\n".join(lines) + "\n")
+PYEDID
+
+# Launch QEMU with -display dbus,gl=on in background
+"\$@" >"${WIN98_LOG_DIR}/qemu-stage3.log" 2>&1 &
+QPID=\$!
+
+# Launch Stage-3 GPU DMA-BUF Chroma-Key Compositor fullscreen on :0 (zero swap queue + elevated priority!)
+__GL_MaxFramesAllowed=1 \
+__GL_YIELD=USLEEP \
+WIN98_RENDER_NODE="${RENDER_NODE:-/dev/dri/renderD128}" \
+WIN98_SYNC_HOST_MODE="${WIN98_SYNC_HOST_MODE}" \
+WIN98_MAX_HOST_HZ="${WIN98_MAX_HOST_HZ}" \
+PORTAL_SHM_PATH="${PORTAL_SHM}" \
+  ${NICE_CMD:-} /usr/local/bin/win98-compositor \
+    --dbus-addr "unix:path=${QEMU_DBUS_SOCK}" \
+    --ctrl-sock "${COMPOSITOR_CTRL_SOCK}" \
+    --shm-path "${PORTAL_SHM}" \
+    >"${WIN98_LOG_DIR}/compositor.log" 2>&1 &
+CPID=\$!
+
+trap 'kill "\${CPID}" "\${QPID}" 2>/dev/null || true' INT TERM EXIT
+
+# Monitor both QEMU and compositor; if either exits, tear down cleanly
+while kill -0 "\${QPID}" 2>/dev/null && kill -0 "\${CPID}" 2>/dev/null; do
+  sleep 0.2
+done
+
+if ! kill -0 "\${QPID}" 2>/dev/null; then
+  wait "\${QPID}"
+  QRC=\$?
+  kill "\${CPID}" 2>/dev/null || true
+  wait "\${CPID}" 2>/dev/null || true
+  exit "\${QRC}"
+else
+  wait "\${CPID}"
+  CRC=\$?
+  kill "\${QPID}" 2>/dev/null || true
+  wait "\${QPID}" 2>/dev/null || true
+  exit "\${CRC:-1}"
+fi
+XEOF
+  chmod +x "${RUN_DIR}/xinitrc"
+  xinit "${RUN_DIR}/xinitrc" "${QEMU_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >"${WIN98_LOG_DIR}/xorg-kiosk.log" 2>&1
+  rc=$?
+  return "${rc}"
+}
+
+if [[ "${EFFECTIVE_MODE}" == "headless" ]]; then
+  if command -v websockify >/dev/null 2>&1 && [[ -d /usr/share/novnc ]]; then
+    websockify --web=/usr/share/novnc "${LAN_IP}:${WIN98_NOVNC_PORT}" "${LAN_IP}:${WIN98_VNC_PORT}" \
+      >"${WIN98_LOG_DIR}/novnc.log" 2>&1 &
+    NOVNC_PID=$!
+    log "Started LAN noVNC on http://${LAN_IP}:${WIN98_NOVNC_PORT}/vnc.html"
+  fi
+fi
+
+GPU_NAME="$(detect_gpu_name)"
+GPU_CHIP="$(detect_gpu_chip)"
+printf '%s\n' "${GPU_NAME}" > "${RUN_DIR}/host-gpu.txt" 2>/dev/null || true
+printf '%s\n' "${GPU_NAME}" > "${WIN98_SHARED_DIR}/.host-gpu.txt" 2>/dev/null || true
+cat > "${WIN98_SHARED_DIR}/.host-gpu.ini" 2>/dev/null <<EOF || true
+NAME=${GPU_NAME}
+CHIP=${GPU_CHIP}
+DAC=Integrated RAMDAC
+EOF
+cp -f "${WIN98_SHARED_DIR}/.host-gpu.ini" "${RUN_DIR}/host-gpu.ini" 2>/dev/null || true
+
+# Record live runtime metadata for win98-ctl
+cat > "${RUN_DIR}/state.env" <<EOF
+EFFECTIVE_MODE=${EFFECTIVE_MODE}
+KIOSK_BACKEND=${KIOSK_BACKEND}
+GPU_DRIVER=${GPU_DRIVER}
+GPU_NAME="${GPU_NAME}"
+LIVE_BOOT=${LIVE_BOOT}
+DISK_MODE=${WIN98_DISK_MODE}
+RAM_MB=${WIN98_RAM_MB}
+GPU_NODE=${RENDER_NODE:-none}
+GPU_KIND=${RENDER_KIND:-2d}
+USE_VIRGL_GL=${USE_VIRGL_GL}
+USE_STAGE3=${USE_STAGE3}
+AUDIO_DRV=${AUDIO_DRV}
+LAN_IP=${LAN_IP}
+VNC_PORT=${WIN98_VNC_PORT}
+NOVNC_PORT=${WIN98_NOVNC_PORT}
+AUDIO_PORT=${WIN98_AUDIO_PORT}
+PORTAL_PID=${PORTAL_PID}
+FUSE_PID=${FUSE_PID}
+APPSYNC_PID=${APPSYNC_PID}
+OPENURI_PID=${OPENURI_PID}
+TRAYD_PID=${TRAYD_PID}
+WIN98_C_MOUNT="${WIN98_C_MOUNT}"
+SMB_PID=${SMB_PID}
+EOF
+
+# Start localhost-only appliance health & safe-RAM control bridge for VIRTIO98.EXE (10.0.2.2:9897)
+rm -f "${WIN98_DATA_DIR}/.pending-appliance-action" "${WIN98_SHARED_DIR}/win98-appliance-action.txt"
+if [[ -x /usr/local/bin/win98-setup-ctl ]]; then
+  WIN98_CTL_MODE="runtime" WIN98_ACTIVE_RAM_MB="${WIN98_RAM_MB}" WIN98_DATA_DIR="${WIN98_DATA_DIR}" WIN98_CONF="${CONF_FILE}" \
+    /usr/local/bin/win98-setup-ctl >"${WIN98_LOG_DIR}/setup-ctl.log" 2>&1 &
+  SETUP_CTL_PID=$!
+fi
+
+log "Launching Win98SE Pure-VirtIO VM (live=${LIVE_BOOT}, mode=${EFFECTIVE_MODE}/${KIOSK_BACKEND}, gpu_drv=${GPU_DRIVER}, gl=${USE_VIRGL_GL}[${RENDER_KIND}], stage3=${USE_STAGE3}, ram=${WIN98_RAM_MB}MB, audio=${AUDIO_DRV})"
+
+build_qemu_args "${USE_VIRGL_GL}" "${USE_STAGE3}"
+
+set +e
+T_START="$(date +%s)"
+if [[ "${EFFECTIVE_MODE}" == "kiosk" ]]; then
+  if [[ "${USE_STAGE3}" == "1" ]]; then
+    run_kiosk_stage3_xorg
+    QEMU_RC=$?
+    T_END="$(date +%s)"
+    # Self-healing Stage-3 fallback -> try GTK+GL (Stage-2 IVSHMEM) first!
+    if [[ "${QEMU_RC}" -ne 0 && $((T_END - T_START)) -lt 8 ]]; then
+      log "WARN: Stage-3 compositor exited rc=${QEMU_RC} in $((T_END - T_START))s -> falling back to Stage-2 GTK+GL!"
+      USE_STAGE3=0
+      sed -i 's/^USE_STAGE3=.*/USE_STAGE3=0/' "${RUN_DIR}/state.env"
+      rm -f "${COMPOSITOR_CTRL_SOCK}"
+      T_START="$(date +%s)"
+      build_qemu_args "${USE_VIRGL_GL}" 0
+      run_kiosk_xorg
+      QEMU_RC=$?
+    fi
+  elif [[ "${KIOSK_BACKEND}" == "xorg" ]]; then
+    run_kiosk_xorg
+    QEMU_RC=$?
+  else
+    cage -s -- "${QEMU_ARGS[@]}" >"${WIN98_LOG_DIR}/cage-kiosk.log" 2>&1
+    QEMU_RC=$?
+  fi
+  T_END="$(date +%s)"
+  # Self-healing fallback: if GL/Wayland kiosk crashed immediately (<6s), retry cleanly in Safe Xorg 2D mode!
+  if [[ "${QEMU_RC}" -ne 0 && $((T_END - T_START)) -lt 6 ]]; then
+    log "WARN: Kiosk (${KIOSK_BACKEND}, gl=${USE_VIRGL_GL}) exited rc=${QEMU_RC} in $((T_END - T_START))s -> falling back to Safe Xorg 2D!"
+    KIOSK_BACKEND="xorg"
+    USE_VIRGL_GL=0
+    USE_STAGE3=0
+    sed -i 's/^KIOSK_BACKEND=.*/KIOSK_BACKEND=xorg/; s/^USE_VIRGL_GL=.*/USE_VIRGL_GL=0/; s/^USE_STAGE3=.*/USE_STAGE3=0/' "${RUN_DIR}/state.env"
+    build_qemu_args 0 0
+    run_kiosk_xorg
+    QEMU_RC=$?
+    if [[ "${QEMU_RC}" -ne 0 && $(( $(date +%s) - T_END )) -lt 6 ]]; then
+      hold_on_crash "Safe Xorg 2D fallback also exited early (rc=${QEMU_RC})" "${WIN98_LOG_DIR}/xorg-kiosk.log"
+    fi
+  fi
+else
+  "${QEMU_ARGS[@]}"
+  QEMU_RC=$?
+fi
+set -e
+
+log "Windows 98 SE exited (rc=${QEMU_RC})"
+
+# Check if guest VIRTIO98.EXE requested a safe RAM upgrade & reboot (skip host poweroff!)
+ACT_FILE=""
+if [[ -f "${WIN98_DATA_DIR}/.pending-appliance-action" ]]; then
+  ACT_FILE="${WIN98_DATA_DIR}/.pending-appliance-action"
+elif [[ -f "${WIN98_SHARED_DIR}/win98-appliance-action.txt" ]]; then
+  ACT_FILE="${WIN98_SHARED_DIR}/win98-appliance-action.txt"
+fi
+if [[ -n "${ACT_FILE}" ]]; then
+  ACTION=""
+  TARGET_RAM=""
+  # shellcheck disable=SC1090
+  source <(tr -d '\r' < "${ACT_FILE}") 2>/dev/null || true
+  rm -f "${WIN98_DATA_DIR}/.pending-appliance-action" "${WIN98_SHARED_DIR}/win98-appliance-action.txt"
+  if [[ "${ACTION}" == "raise-ram" && -n "${TARGET_RAM}" && "${TARGET_RAM}" =~ ^[0-9]+$ ]]; then
+    log "Guest VIRTIO98 wizard requested safe RAM upgrade -> ${TARGET_RAM} MB; restarting Win98SE..."
+    sudo /usr/local/bin/win98-ctl set-ram "${TARGET_RAM}" || true
+    cleanup
+    trap - EXIT INT TERM
+    exec /usr/local/bin/win98-session
+  fi
+fi
+
+if [[ "${QEMU_RC}" -eq 0 && "${WIN98_AUTO_POWEROFF}" == "1" ]]; then
+  log "Windows 98 SE shut down -> powering off Debian micro-host..."
+  systemctl poweroff 2>/dev/null || poweroff 2>/dev/null || true
+fi
+exit "${QEMU_RC}"

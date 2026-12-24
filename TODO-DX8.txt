@@ -1,0 +1,380 @@
+================================================================================
+WIN98SE PURE-VIRTIO DIRECTX 8 / 8.1 NATIVE HAL ROADMAP (viogpu9x -> VirGL)
+================================================================================
+Target: Full native DirectX 8.1 Hardware HAL inside viogpu9.drv + viogpudd.dll
+so Microsoft's real Windows 98 SE d3d8.dll (DX9.0c runtime) runs directly over
+VirGL 3D on host GPU hardware — retiring the standalone d3d8virgl/d3d8.dll hack.
+
+Architecture:
+  App -> Microsoft d3d8.dll -> viogpudd.dll (GetDriverInfo2 + DX8 DP2 45..67)
+                                  -> \\.\VIOGPU9 (viogpu9.vxd) -> VirGL -> Host GPU
+
+Baseline (2026-12-19):
+  - DX1-DX7 native HAL 100% complete ([1.1]-[2.9] verified on bare metal):
+      * shakedb.exe 8/8 PASS, shakec.exe 8/8 PASS
+      * 3DMark2000 Pro Default (1024x768x16 HW T&L): 34,111 3D marks (22/22)
+      * 0 VirGL errors, 0 reaps, ScanoutDMABUF = 54
+  - Legacy prototype drivers/d3d8virgl/d3d8.dll (~15-20% DX8, Touhou 7 only)
+    to be retired in Phase 1 once Touhou 7 runs natively on Microsoft d3d8.dll!
+
+
+--------------------------------------------------------------------------------
+PHASE 1: NATIVE DX8 DDI BRING-UP & TOUHOU 7 CUTOVER (DITCH CUSTOM d3d8.dll)
+--------------------------------------------------------------------------------
+[x] 1.1 16-bit Display Driver DX8 Handshake (viogpu9_drv.c)
+        - Added DDHALINFO_GETDRIVERINFO2 (0x00000008UL) to g_ddHalInfo.dwFlags
+          so Microsoft's real d3d8.dll queries our native DX8 DDI via
+          GetDriverInfo2 while keeping all DX1-DX7 paths 100% intact.
+
+[x] 1.2 DirectDraw DX8 Surface & Index Buffer Creation (viogpudd.c)
+        - Extended CanCreateExecuteBuffer32 / CreateExecuteBuffer32 / Lock /
+          Unlock / Destroy to accept DX8 Index Buffers (DDSCAPS2_INDEXBUFFER =
+          0x04000000UL, up to 32 MB, 16/32-bit) alongside DDSCAPS2_VERTEXBUFFER,
+          backed by shared-arena O(1) g_exebuf_ht (pid, fp) tracking safe for
+          throwaway LCLs and DDHELP.EXE foreign-PID reaping.
+        - Added DDPF_D3DFORMAT handling in CanCreateSurface32 / CreateSurface32
+          (blocksize alloc), surf_bpp, get_surf_pf, Lock32, plus A8R8G8B8 <->
+          X8R8G8B8 Present() Blt compatibility in surf_pf_blt_compat.
+        - Hardened shared-arena per-PID VxD handle caching (g_vxd_tbl) &
+          DestroyDDLocal32 / ContextDestroyAll32 against Win98 SE PID recycling.
+
+[x] 1.3 GetDriverInfo2 (D3DCAPS8, Format Table, DXVersion) (viogpud3d.c)
+        - Implemented GUID_GetDriverInfo2 (GUID_DDStereoMode + D3DGDI2_MAGIC)
+          with self-contained ABI-verified viogpu_d3d8_ddi.h:
+          * D3DGDI2_TYPE_GETD3DCAPS8: Full DX8 fixed-function + HW T&L caps
+            (MaxStreams=1 in Ph1, MaxTextureBlendStages=4,
+             MaxSimultaneousTextures=4, MaxUserClipPlanes=6, MaxActiveLights=8,
+             MaxVertexBlendMatrices=4, D3DDEVCAPS_HWVERTEXBUFFER | HWINDEXBUFFER
+             | HWTRANSFORMANDLIGHT, D3DPMISCCAPS_COLORWRITEENABLE | BLENDOP,
+             vs_0_0 = 0xFFFE0000 / ps_0_0 = 0xFFFF0000 in Ph1).
+          * D3DGDI2_TYPE_GETFORMATCOUNT & D3DGDI2_TYPE_GETFORMAT: 22-entry
+            D3DFORMAT_OP_* table (X8R8G8B8, A8R8G8B8, R5G6B5, X1R5G5B5, A1R5G5B5,
+            A4R4G4B4, X4R4G4B4, R8G8B8, P8, L8, A8L8, A8, DXT1/3/5, V8U8,
+            L6V5U5, X8L8V8U8, D16, D24X8, D24S8, D32).
+          * D3DGDI2_TYPE_DXVERSION: Per-PID runtime DX version tracking.
+
+[x] 1.4 Core DX8 DP2 Stream, Draw & Render-State Opcodes (viogpud3d.c)
+        - Render states wired to VirGL VGL_BLEND_S2 + StateBlocks + full-RT Clear:
+          * D3DRS_COLORWRITEENABLE (168)
+          * D3DRS_BLENDOP (171: ADD/SUBTRACT/REVSUBTRACT/MIN/MAX)
+        - Implemented all 23 DX8 DP2 opcodes (45..67):
+          * SETVERTEXSHADER (47), SETSTREAMSOURCE (49), SETSTREAMSOURCEUM (50),
+            SETINDICES (51, 16-bit & 32-bit HW IBs), DRAWPRIMITIVE (52),
+            DRAWINDEXEDPRIMITIVE (53), CLIPPEDTRIANGLEFAN (58),
+            DRAWPRIMITIVE2 (59), DRAWINDEXEDPRIMITIVE2 (60), BUFFERBLT (64),
+            MULTIPLYTRANSFORM (65), ADDDIRTYRECT (66), plus safe skips for
+            45/46/48/54-57/61-63/67.
+        - Full Win98 d3d8.dll throwaway LCL/GBL snapshot safety (is_dx8_snap,
+          snap_mips[12], cube_face_surfs[6], g_vb_fp_ht, svb_ht on vb_fp).
+
+[x] 1.5 Phase 1 Bare-Metal Verification & Touhou 7 Cutover (VERIFIED 2026-12-19)
+        - Retired custom d3d8virgl/d3d8.dll (both SYSTEM\d3d8.dll and
+          GAMES\TH07\d3d8.dll renamed to *.virgl_bak); installed authentic
+          Microsoft Windows 98 SE DX9.0c D3D8.DLL (1,234,944 B, MD5 62780a4a...).
+        - Touhou 7 Fullscreen (640x480x32): 59.98 FPS locked Stage 1 danmaku,
+          ScanoutDMABUF zero-readback, crisp HUD/scores, 0 VirGL errors, 0 anomalies.
+        - Touhou 7 Windowed (640x480 on 1600x1200x32): 59.98-60.00 FPS locked
+          Stage 1 gameplay, crisp HUD/scores, 0 VirGL errors.
+        - Zero DX7 regressions (verified across recycled PIDs & mode switches):
+          * shakedb.exe 8/8 PASS, shakec.exe 8/8 PASS, shaked3d.exe 10/10 PASS
+          * 3DMark2000 Pro Default (1024x768x16 HW T&L): 33,626 3D marks (22/22)
+          * 0 VirGL errors, 0 anomalies, 0 reaps.
+        - Deployed & mirrored to deploy/viogpu9/ (viogpu9.vxd e0aec5d9...,
+          viogpu9.drv 07e4f934..., viogpudd.dll b8fe13b5...).
+
+
+--------------------------------------------------------------------------------
+PHASE 2: COMPLETE DX8 FIXED-FUNCTION PIPELINE
+--------------------------------------------------------------------------------
+[x] 2.1 Multi-Stream Vertex Declarations (D3DVSD_*)
+        - Implemented D3DDP2OP_CREATEVERTEXSHADER (45, decl-only fixed-function) &
+          D3DDP2OP_DELETEVERTEXSHADER (46) in viogpu_vs8.c + viogpud3d.c, up to 4
+          simultaneous hardware vertex streams in VIRGL_CCMD_SET_VERTEX_BUFFERS,
+          supporting FLOAT1..4, D3DCOLOR, UBYTE4, SHORT2, SHORT4, SKIP, and
+          D3DVSD_CONST inline constant loading on bind/StateBlock execute.
+
+[x] 2.2 Hardware Point Sprites
+        - Implemented D3DRS_POINTSIZE, POINTSIZE_MIN, POINTSIZE_MAX,
+          POINTSPRITEENABLE, POINTSCALEENABLE, POINTSCALE_A/B/C, and D3DFVF_PSIZE
+          using TGSI OUT PSIZE + VirGL sprite_coord_enable / point_size_per_vertex,
+          and exposed D3DFVFCAPS_PSIZE + MaxPointSize = 64.0.
+
+[x] 2.3 DX8 Fixed-Function Combiner, Skinning, Filter & Touhou 7 RHW Z-Clamp Extras
+        - Implemented D3DTOP_MULTIPLYADD, D3DTOP_LERP, D3DTA_TEMP,
+          D3DRS_INDEXEDVERTEXBLENDENABLE (16-matrix palette with both D3DVSD
+          UBYTE4 decl and MS d3d8.dll stripped-0x1000 FVF fallback + collision-free
+          VE cache key), D3DRS_TWEENFACTOR, and strict D3DRS_NORMALIZENORMALS.
+        - Implemented 16x Anisotropic Filtering (wires D3DTSS_MAXANISOTROPY to
+          VIRGL_OBJECT_SAMPLER_STATE plus in-shader EWA DDX/DDY/TXD sampler to
+          work around Debian 13 libvirglrenderer 1.1.0 omitting
+          GL_TEXTURE_MAX_ANISOTROPY_EXT on GL_ARB_sampler_objects — benefits both
+          DX7 and DX8!).
+        - Implemented 3D Volume Textures (VIRGL_PIPE_TEXTURE_3D, D3DDP2OP_VOLUMEBLT,
+          D3DDP2OP_ADDDIRTYBOX, mip chain & bounds validation in viogpudd.c +
+          viogpud3d.c).
+        - Fixed Touhou 7 Demo Mode missing sprites natively in viogpudd.dll
+          (without any DX8->DX9 wrapper DLL!): saturate pre-transformed D3DFVF_XYZRHW
+          Z via MOV_SAT into [0.0, 1.0] before 2*z - 1 GL NDC mapping so negative/
+          out-of-range Z sprites (e.g. Stage 4 z=-0.08 fairies, barrier vortex,
+          stage title card) clamp cleanly instead of hardware near/far clipping.
+
+[x] 2.4 Phase 2 Verification Suite (shaked8.exe)
+        - Built standalone 12-tile DX8.1 visual + automated verifier (shaked8.exe,
+          58,285 B, MD5 f5496076f4769f09c35a484cb6ff0d0f) covering DX8.1 DDI caps,
+          COLORWRITEENABLE, BLENDOP, 32-bit IBs, XYZRHW negative/far Z clamping,
+          3-stream D3DVSD (with SHORT2), point sprites, MULTIPLYADD/LERP/TEMP,
+          indexed matrix palette skinning, 16x anisotropic filtering, 3D volume
+          textures, vs_1_1, ps_1_1, and ps_1_4.
+
+
+--------------------------------------------------------------------------------
+PHASE 3: PROGRAMMABLE VERTEX SHADERS (vs_1_1 -> TGSI)
+--------------------------------------------------------------------------------
+[x] 3.1 DX8 vs_1_1 Bytecode -> TGSI VERT Compiler (viogpu_vs8.c)
+        - Parses D3DDP2OP_CREATEVERTEXSHADER (45) binary token stream + stores
+          96 vec4 constants in D3DDP2OP_SETVERTEXSHADERCONST (48) + StateBlocks.
+        - Translates all vs_1_1 opcodes: mov, add, sub, mad, mul, dp3, dp4, rcp,
+          rsq, min, max, slt, sge, lit, dst, exp, expp, log, logp, frc,
+          m4x4/m4x3/m3x4/m3x3/m3x2, bounds-clamped a0.x relative addressing,
+          swizzles/negate/writemasks, D3D->GL oPos.z = 2*z - w remap, oD0/oD1,
+          oFog, oPts, oT0..5 (6 texcoord outputs).
+        - Exposes VertexShaderVersion = D3DVS_VERSION(1, 1) & MaxVertexShaderConst = 96.
+        - Verified 145/145 host unit tests + bare-metal shaked8.exe T10 PASS.
+
+[x] 3.2 Phase 3 Verification
+        - shaked8.exe T10 (vs_1_1 Shader with a0.x relative addressing & constants):
+          PASS on bare metal (c10=CC1414, c11=14CC14, c12=14B8CC exact).
+
+
+--------------------------------------------------------------------------------
+PHASE 4: PROGRAMMABLE PIXEL SHADERS (ps_1_1 .. ps_1_4 -> TGSI)
+--------------------------------------------------------------------------------
+[x] 4.1 DX8 ps_1_1 / ps_1_2 / ps_1_3 / ps_1_4 Bytecode -> TGSI FRAG Compiler (viogpu_ps8.c)
+        - Parses D3DDP2OP_CREATEPIXELSHADER (54) binary token stream + stores
+          8 vec4 constants in D3DDP2OP_SETPIXELSHADERCONST (57) + DELETE/SET
+          (55/56) + StateBlocks.
+        - Translates all arithmetic ops (mov, add, sub, mul, mad, dp3, dp4, lrp,
+          cnd, cmp, bem), co-issued RGB+Alpha pairing, source/dest modifiers
+          (_bias, _bx2, 1-x, -x, _x2/_x4/_x8, _d2/_d4/_d8, _sat).
+        - Translates ps_1_1..1_3 texture-address ops (tex, texcoord, texkill,
+          texbem, texbeml, texreg2ar/gb/rgb, texm3x2pad/tex, texm3x3pad/tex/
+          spec/vspec, texdp3, texdp3tex, texdepth, projected TXP, signed V8U8/
+          L6V5U5/X8L8V8U8 bump decode) AND ps_1_4 (texld, texcrd, phase, 6
+          textures + 6 temps), plus programmable-VS table W-fog.
+        - Exposes PixelShaderVersion = D3DPS_VERSION(1, 4).
+
+[x] 4.2 Phase 4 Bare-Metal Verification (VERIFIED 2026-12-19)
+        - Final viogpudd.dll: 300,380 B, MD5 eb0667a6066666e40cae61fa4a9a8a9a,
+          ImageBase=0xB0100000, 8 SHARED sections, KERNEL32.dll-only, 0 chkstk,
+          mirrored to deploy/viogpu9/.
+        - shaked8.exe on bare metal (bare-metal test rig, GTX 1080 Ti, authentic MS
+          d3d8.dll): 12/12 PASS (Caps 14/14, CWE/BlendOp/IB32, XYZRHW Neg/Far Z,
+          3-Stream D3DVSD, Point Sprites, MADD+LERP+TEMP, Matrix Palette exact
+          28E6FF@(130,70), 16x Anisotropic farLuma=58..214, 3D Volume Tex,
+          vs_1_1, ps_1_1, ps_1_4), 0 VirGL errors!
+        - Touhou 7 Demo Mode (Fullscreen 640x480, authentic MS d3d8.dll, NO
+          wrapper): Stage 4 fairies, golden score popups, swirling purple vortex,
+          stage title card, bullets & petals all rendered cleanly at 59.98-59.99
+          FPS, 0 VirGL errors!
+        - Zero DX7 regressions on final viogpudd.dll:
+          * shakec.exe 8/8 PASS, shakedb.exe 8/8 PASS, SHAKED3D.EXE 14/14 PASS
+            (4042 KTris/s @ 7894 FPS, ZR 1600x1200 Flip: 1875 FPS), 0 VirGL errors.
+        - [x] 3DMark2001 SE Pro (Build 330) Full 21/21 Benchmark (VERIFIED 2026-12-20):
+          * Final viogpudd.dll: 303,624 B, MD5 ae9777d80fb44eda5938b5b5a8f8efc1,
+            ImageBase=0xB0100000, 8 SHARED sections, KERNEL32.dll-only, 0 chkstk,
+            mirrored to deploy/viogpu9/.
+          * 6 real-world DX8 compatibility fixes landed from 3DMark2001 SE bring-up:
+            1. DDPF_FOURCC DXT1-DXT5 VRAM block allocation (DDHAL_PLEASEALLOC_BLOCKSIZE
+               + dwLinearSize) & DXT2/DXT4 pre-multiplied alpha decoder.
+            2. Signed bump/normal formats Q8W8V8U8, V16U16, W11V11U10 + 2-bit/stage
+               ps_1_x signed decode (.xy / .xyz / .xyzw) in viogpu_ps8.c.
+            3. DX8 numeric D3DFORMAT codes sent via DDPF_FOURCC (dwFourCC < 256,
+               as MS d3d8.dll passes Q8W8V8U8/V16U16/W11V11U10) across CanCreateSurface32,
+               CreateSurface32, Lock32, surf_bpp, get_surf_pf, and register_one_surface.
+            4. DX8 vs DX7 D3DTSS_MIPFILTER (0/1/2 vs 1/2/3) & MAGFILTER anisotropic
+               enum separation in sampler state generation.
+            5. ps_1_0 (0xFFFF0100) version support in viogpu_ps8.c.
+            6. Associative 256-slot light table supporting arbitrary 32-bit DWORD light
+               indices (fixing 3DMark2001 SE monotonic indices climbing past 64, e.g. 92+)
+               with matching sparse StateBlock light capture/restore.
+          * ALL 21 of 21 tests completed cleanly at 1024x768x32 Compressed (DXTC),
+            D3D Hardware T&L, authentic MS d3d8.dll (NO wrapper DLLs), 0 VirGL 3D
+            errors, 0 [viogpud3d] driver errors:
+            - Overall Score: 7970 3D marks (VSync-capped at 75 Hz!)
+            - Game 1 Car Chase Low / High: 73.8 / 63.9 fps
+            - Game 2 Dragothic Low / High: 75.1 / 74.6 fps
+            - Game 3 Lobby Low / High:     74.7 / 73.3 fps
+            - Game 4 Nature:               74.9 fps (rippling ps_1_0 reflective lake)
+            - Fill Rate Single / Multi:    3774.9 / 3774.9 MTexels/s
+            - High Poly Count 1L / 8L:     57.0 / 66.9 MTriangles/s
+            - EMBM / DOT3 Bump Mapping:    75.2 / 75.0 fps
+            - Vertex Shader (vs_1_1):      39.0 fps
+            - Pixel Shader (ps_1_0):       74.9 fps (sunset ocean waves)
+            - Advanced Pixel Shader (ps_1_4): 74.8 fps (bem water + underwater fish)
+            - Point Sprites:               37.4 MSprites/s
+            - Image Quality Tests 1-4:     All 4 passed cleanly
+          * Zero regressions verified on final binary: shaked8.exe 12/12 PASS,
+            shakec.exe 8/8 PASS, shakedb.exe 8/8 PASS.
+
+
+--------------------------------------------------------------------------------
+PHASE 5: COMPREHENSIVE DX8 DEEP AUDIT, HARDENING & PERFORMANCE OVERHAUL
+         (Built & statically verified locally 2026-12-21; pending bare-metal run)
+--------------------------------------------------------------------------------
+  Backup baseline saved: <local-backup-dx8-baseline>
+  Final clean binaries mirrored to deploy/viogpu9/ (0 warnings, 0 chkstk,
+  KERNEL32.dll-only, ImageBase=0xB0100000, 8 SHARED sections, max stack 1104 B):
+    * viogpu9.vxd  (45 KB,  MD5 bd021ca61e0c22d941c3c66a41b5f42a)
+    * viogpu9.drv  (17 KB,  MD5 f9cd1385437f8705eaa37e730c86e737)
+    * viogpudd.dll (372 KB, MD5 2bc2a99160c5848503eddba6197d93fb)
+
+[x] 5.1 Unified 8-Stage / 16-Stream Varying ABI & DX8.1 Caps/Formats/Gamma
+        - Unified VS<->FS varying ABI across FFP VS, VS8, FFP FS, and PS8:
+          COLOR[0] (v0), COLOR[1] (full RGBA v1 honoring flatshade),
+          GENERIC[0] (dedicated smooth oFog), GENERIC[1..8] (8 texcoords,
+          sprite_coord_enable=0x1FE), PSIZE, and CLIPVERTEX (vs_1_1 user clip
+          planes via VIRGL_CCMD_SET_CLIP_STATE).
+        - Raised MaxStreams=16, MaxStreamStride=4096, MaxTextureBlendStages=8,
+          MaxSimultaneousTextures=8, MaxPrimitiveCount=0xFFFFF, MaxVolumeExtent=512;
+          added D3DVTXPCAPS_VERTEXFOG, D3DDEVCAPS_SUBVOLUMELOCK, MIRRORONCE,
+          D3DCAPS2_FULLSCREENGAMMA (16-bit DDIGammaRamp + GPU LUT quad present),
+          D3DTSS_MAXMIPLEVEL, D3DRS_DITHERENABLE, and removed contradictory
+          D3DPMISCCAPS_CLIPTLVERTS.
+        - Added missing DX8 formats (A4L4, R3G3B2, A8R3G3B2, A8P8, A2B10G10R10,
+          G16R16, A2W10V10U10, D15S1, D24X4S4 with 1/4-bit stencil masking,
+          X1R5G5B5 RT, A8 cube, P8/A8P8 cube+volume palette support).
+
+[x] 5.2 DDI, Shader Compiler (vs_1_1 + ps_1_0..1_4), FFP & StateBlock Fixes
+        - DDI/Lifecycle: PID-recycling freshness guard + monotonic pid_vxd_t::gen
+          ABA fix, CLEAR cnt==0 32-byte stride + D3DCLEAR_COMPUTERECTS,
+          UPDATEPALETTE single-struct decode, DRAWPRIMITIVE2/DIP2/CLIPPEDTRIANGLEFAN
+          stream-0 priority & stride, synchronous CREATE*SHADER error return +
+          dwErrorOffset, TEXBLT/VOLUMEBLT SetLOD mip alignment & overlapping
+          d3d_memmove, smaller-RTT Z reuse, Reset() last_pres_valid cleanup &
+          pres_res_id readback, unified lcl_has_pf() guards, EXEBUF_HT=8192 leak fix.
+        - vs_1_1 / D3DVSD (viogpu_vs8.c): split EXP vs EXPP, scalar LOG/LOGP +
+          RCP/RSQ zero guards + .w quirk, safe NaN-free lowered LIT, floor() a0.x
+          with per-read OOB zeroing, D3D8 half-pixel center fix, POINTSIZE_MIN=0
+          zero-culling, 96 D3DVSD_CONST, D3DSIO_DCL/DEF (+ a0.x DEF overlay),
+          decl-only FF validation & D3DCOLOR BLENDINDICES.
+        - ps_1_0..1_4 (viogpu_ps8.c): [-1,1] DEF & c0..c7 clamping, unbound
+          black_sview (0,0,0,1), ps_1_0..1_3 scalar .a cnd (+ co-issue quirk),
+          unclamped texdp3 & 1-x, projected texbem/texbeml + RGBA luminance,
+          ps_1_4 _dz/_dw unswizzled divide & zero-denom=1.0, co-issue overlap &
+          BEM mask guard, [-8,8] intermediate clamp, 3D TXP, FTZ subnormal guard,
+          dynamic fog_const_base (8 vs 20), native unary '-' & single-op CMP.
+        - FFP & StateBlocks: ZBIAS constant bias (offset_scale=0, line/point/tri),
+          5 fog fixes (ortho Z-fog vs RCP(w) W-fog, FOGSTART==FOGEND vertex fog=0,
+          unwritten oFog=0), Power==0 specular + 3x3 inverse-transpose normals +
+          general view inverse + default zero material & default light, DOTPRODUCT3
+          alpha override + unbound COLOROP stage termination + ALPHAOP==DISABLE
+          .xyz preserve + BUMPENVMAPLUMINANCE RGBA, D3DTTFF_DISABLE|PROJECTED +
+          VS8+FFP 2D/3D PROJECTED, exact WDK D3DSBT_ALL/PIXELSTATE/VERTEXSTATE.
+
+[x] 5.3 Performance Architecture & Native VirGL Formats (viogpu9.c + viogpud3d.c)
+        - Ring-0 viogpu9.c: fast x86 rep movsd/stosd k_memcpy/k_memset + dropped
+          redundant *g_gpu.isr_cfg MMIO read on sync polls; fast-path VxD lookup
+          in viogpudd.c (zero per-call IOCTL_VIOGPU_GET_INFO probe).
+        - Buffer Sync & Draw Path: double-buffered ring VB/IB with inflight slot
+          barriers + RTT-aware gpu_sync_barrier(), GPU-ordered RESOURCE_COPY_REGION
+          for in-place static VB/IB updates, static IB promotion + zero-scan
+          glDrawElementsBaseVertex path, cached SET_VERTEX_BUFFERS + stride-aligned
+          ring VB (eliminating host vrend_select_program() stalls!), dynamic VB
+          multi-draw reuse cache, and rate-based static VB demotion.
+        - CPU & Constant Overhead: 32-bit ctx->dirty bitmask + rs_dirty_lut[256],
+          7 O(1) open-addressed power-of-2 hash caches with 1-entry MRU, monotonic
+          g_surf_gen pointer caching, split world0/vp matrix dirtying + persistent
+          non-sticky vs_cbuf + direct d3d_memcpy into cb[], active-stage PS8 mask.
+        - Native VirGL Texture Pipeline: 17 native VIRGL_FORMAT_* uploads (DXT1/3/5,
+          16-bit RGB, L8/A8/A8L8, native SNORM V8U8/Q8W8V8U8/V16U16/W11V11U10),
+          in-band <=32 KB RESOURCE_INLINE_WRITE, single-call uncompressed 3D volume
+          upload, dirty sub-rect/sub-box forwarding & partial uploads, RTT EndScene
+          flush skip, and MINFILTER-only EWA gating.
+
+[x] 5.4 D3D8 PresentationIntervals VSync Fix & Bare-Metal Verification (2026-12-21)
+        - Root Cause of 75 Hz Cap: Microsoft's Win98 SE D3D8.DLL ignores the
+          driver's D3DCAPS8.PresentationIntervals field and derives it from
+          driver D3DCAPS8.Caps2 & DDCAPS2_FLIPNOVSYNC (0x00400000), stripping
+          DDCAPS2_FLIPNOVSYNC out of the app-visible Caps2 mask (0x320A0002).
+        - Fix: Added MY_DDCAPS2_FLIPNOVSYNC (0x00400000) to fill_d3dcaps8()
+          c->Caps2 in viogpud3d.c & viogpu_d3d8_ddi.h.
+        - Bare-Metal Deployment & Verification (bare-metal test rig, GTX 1080 Ti,
+          Celeron G5905, authentic MS D3D8.DLL, 0 VirGL errors):
+          * vsynchk.exe: PresInt=0x80000001 (was 0x00000001); DISCARD_IMMEDIATE
+            2,272 FPS (was 75), FLIP_IMMEDIATE 2,173 FPS (was 74), DISCARD_ONE
+            75 FPS (VSync intact for Touhou 6).
+          * Regression Suites: shaked8 12/12 PASS, shakedb 8/8 PASS, shakec 8/8 PASS.
+          * 3DMark2001 SE Pro (Build 330, 1024x768x32 DXTC HW T&L, 21/21):
+            - Overall Score:   38,184 3D marks (was 7,970 capped -> 4.79x!)
+            - Car Chase Low:   352.6 fps | Car Chase High: 159.3 fps (was 63.9 -> 2.49x!)
+            - Dragothic Low:   633.6 fps | Dragothic High: 329.8 fps
+            - Lobby Low:       369.5 fps | Lobby High:     208.6 fps
+            - Nature:          533.7 fps (peak 562 fps!)
+            - Fill Rate (1T/MT): 39,787.2 / 50,850.1 MTexels/s
+            - High Poly (1L/8L): 1,057.8 / 652.2 MTriangles/s
+            - EMBM:            731.3 fps | DOT3: 484.9 fps
+            - Vertex Shader:   449.5 fps (was 39.0 -> 11.53x!)
+            - Pixel Shader:    497.1 fps | Adv Pixel Shader: 1,181.3 fps
+            - Point Sprites:   893.5 MSprites/s
+          * Saved showcase captures in shared/3dmark2001_uncapped_*.png.
+
+[x] 5.5 Real-World Regression & Visual Bug Fix Pass (2026-12-21)
+        - Halo CE Boot Failure (DX8_PS_POOL_FULL):
+          * Root Cause: Halo CE compiles >256 pixel shaders at boot; MAX_DX8_PS=256
+            caused synchronous CREATEPIXELSHADER DDERR_OUTOFMEMORY.
+          * Fix: Raised MAX_DX8_PS to 2048 (PS8_HT_SIZE=4096) and MAX_DX8_VS to
+            1024 (VS8_HT_SIZE=2048) with O(1) open-addressed power-of-2 hash tables
+            and backshift deletion in viogpud3d.c.
+          * Halo CE Darkness Forensic Finding: C:\My Documents\My Games\Halo CE\
+            savegames\New001\blam.sav byte 0xA76 (gamma_idx) was saved as 30 (0x1E,
+            vs neutral 128 / default 137) before DDIGammaRamp existed, causing Halo
+            to upload pow(x, 3.0875) via SetGammaRamp once FULLSCREENGAMMA became
+            active. Verified DDIGammaRamp GET returns exact 0x8080 identity and
+            Halo CE (-nogamma / normal gamma) renders brightly (Halo ring, planet
+            Threshold, starfield, wireframe HUD, crisp menus, 0 VirGL errors).
+        - 3DMark2001 SE Dragothic Black Dragon (vs_1_1 RCP -> NaN IEEE-754 Bug):
+          * Root Cause: viogpu_vs8.c guarded RCP using LRP(a, +3.4e38, -3.4e38),
+            which VirGL translates to GLSL mix(x, y, a) -> x + a*(y - x). On NVIDIA
+            Pascal, (+3.4e38) - (-3.4e38) = +6.8e38 overflows float32 to +INF, and
+            the outer LRP(0.0, +INF, 1/s) produced 0.0 * (+INF) = NaN for EVERY
+            positive RCP input, turning Dragothic's 2-light dragon vertex shader
+            (handle=5, 16 decl elems, 155 DWORDs) oD0 lighting to NaN -> (0,0,0)!
+          * Fix: Replaced LRP with boolean-select TGSI_OPCODE_CMP (GLSL bvec4 mix,
+            zero float subtraction overflow, zero NaN) in viogpu_vs8.c for RCP,
+            RSQ, LOG/LOGP, and PSIZE zero-culling.
+          * Verified on bare metal: Dragothic dragon scales, crest ridge, and horns
+            render properly textured & dynamically lit at 790 FPS (0 VirGL errors).
+        - Touhou 7 Demo Mode Hitches & Zero-Readback D3DSWAPEFFECT_COPY Present:
+          * Root Cause 1: 30 Hz gpu_sync_barrier() forced synchronous host
+            glReadPixels() pipeline stalls every 2nd Present. Removed barrier while
+            preserving double-buffered VB/IB slot alternation + cb_flush().
+          * Root Cause 2: Touhou 7 uses D3DSWAPEFFECT_COPY (fullscreen 640x480
+            Blt32(Primary, BackBuffer)), which previously hit CPU glReadPixels() +
+            memcpy + 2D host upload every frame (y0_top=1).
+          * Fix: Added Zero-Readback Fullscreen 3D Present fast path in Blt32 via
+            viogpu_d3d_try_present_3d_ex(..., keep_bb_dirty=1) in viogpudd.c /
+            viogpud3d.c.
+          * Verified on bare metal: Touhou 7 Demo Mode runs on pure y0_top=0 VirGL
+            3D DMABUF scanout with 5 consecutive 5s intervals locked at 60.0 FPS
+            (300/300 updates, in-game 60.00 fps, 0 hitches, 0 VirGL errors).
+        - Final clean binaries mirrored to deploy/viogpu9/:
+          * viogpu9.vxd  (45 KB,  MD5 bd021ca61e0c22d941c3c66a41b5f42a)
+          * viogpu9.drv  (17 KB,  MD5 f9cd1385437f8705eaa37e730c86e737)
+          * viogpudd.dll (373 KB, MD5 ba7b1fcc1ce6835282c08ff30df974fb)
+        - Showcase captures archived in shared/dragothic_dragon_fixed.png,
+          shared/touhou7_demo_60fps_fixed.png, shared/haloce_menu_fixed.png.
+
+
+--------------------------------------------------------------------------------
+CURATED DX8 / 8.1 REAL-WORLD COMPATIBILITY TEST SUITE
+--------------------------------------------------------------------------------
+  1. Touhou 7: Perfect Cherry Blossom (Phase 1 canary — fixed-function, sub-VP
+     clear, COLORWRITEENABLE, BLENDOP, 60 FPS windowed + fullscreen).
+  2. 3DMark2001 SE (Ultimate DX8.1 showcase: Car Chase, Dragothic, Lobby,
+     Nature ps_1_1/vs_1_1, Point Sprites, EMBM, Dot3, Vertex/Pixel Shaders).
+  3. Max Payne (2001, DX8 fixed-function, mirror reflections, bullet-time blur).
+  4. Grand Theft Auto III / Vice City (2001-2002, DX8, dynamic shadows, trails).
+  5. The Elder Scrolls III: Morrowind (2002, DX8.1 ps_1_1 reflective water!).
+  6. Halo: Combat Evolved / Silent Hill 2 / Tom Clancy's Splinter Cell (DX8.1
+     vs_1_1 + ps_1_1..1_4 heavy shader stress tests).
+================================================================================

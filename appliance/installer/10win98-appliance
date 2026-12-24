@@ -1,0 +1,676 @@
+#!/bin/sh
+# /usr/lib/finish-install.d/10win98-appliance
+# Native Debian 13 Installer (d-i) cdebconf wizard & apply hook for the
+# Windows 98 SE Pure-VirtIO Micro-Host Appliance.
+#
+# Runs during finish-install AFTER /target is installed and BEFORE
+# 15cdrom-detect unmounts /cdrom. Supports both GTK Graphical and Text d-i.
+set -e
+
+. /usr/share/debconf/confmodule
+
+ASSET_DIR="/cdrom/win98-appliance"
+TARGET_LOG="/target/var/log/win98-appliance/installer.log"
+PROBE_MNT="/tmp/win98-media-probe"
+MEDIA_MAP="/tmp/win98-media-map.tsv"
+
+log_msg() {
+  logger -t win98-appliance "$*"
+  mkdir -p "$(dirname "${TARGET_LOG}")" 2>/dev/null || true
+  printf '[win98-d-i] %s\n' "$*" >> "${TARGET_LOG}" 2>/dev/null || true
+}
+
+# Run a command cleanly without leaking stdout/stderr into the cdebconf pipe (fd 3)
+run_quiet() {
+  (
+    unset DEBIAN_HAS_FRONTEND DEBIAN_FRONTEND DEBCONF_FRONTEND DEBCONF_REDIR
+    export DEBIAN_FRONTEND=noninteractive
+    export LC_ALL=C
+    "$@" </dev/null >>"${TARGET_LOG}" 2>&1
+  )
+}
+
+run_in_target() {
+  (
+    unset DEBIAN_HAS_FRONTEND DEBIAN_FRONTEND DEBCONF_FRONTEND DEBCONF_REDIR
+    export DEBIAN_FRONTEND=noninteractive
+    export LC_ALL=C
+    in-target "$@" </dev/null >>"${TARGET_LOG}" 2>&1
+  )
+}
+
+# Load custom templates into live cdebconf
+if [ ! -f "${ASSET_DIR}/win98.templates" ]; then
+  log_msg "WARN: ${ASSET_DIR}/win98.templates not found; skipping Win98 appliance setup."
+  exit 0
+fi
+
+db_x_loadtemplatefile "${ASSET_DIR}/win98.templates" win98 || \
+  debconf-loadtemplate win98 "${ASSET_DIR}/win98.templates" || true
+db_capb backup
+db_settitle win98/title || true
+
+# =============================================================================
+# Hardware Detection (PCI GPU & Attached Media Scan)
+# =============================================================================
+HAS_NVIDIA=0
+GPU_DESC="Auto-detected GPU: generic / open-source Mesa"
+if command -v lspci >/dev/null 2>&1; then
+  GPU_LINE="$(lspci -nn 2>/dev/null | grep -iE 'VGA compatible controller|3D controller' | head -n 1 || true)"
+  if [ -n "${GPU_LINE}" ]; then
+    GPU_DESC="Detected GPU: ${GPU_LINE}"
+  fi
+  if lspci -n 2>/dev/null | grep -qiE '030[02]:[[:space:]]*10de:'; then
+    HAS_NVIDIA=1
+  fi
+fi
+
+# Scan /cdrom/win98-media and attached unmounted USB/disk partitions for *.iso / *.qcow2
+rm -f "${MEDIA_MAP}"
+touch "${MEDIA_MAP}"
+mkdir -p "${PROBE_MNT}"
+
+add_media_candidate() {
+  local label="$1" src_type="$2" dev="$3" rel="$4"
+  # Strip commas from debconf select label
+  label="$(printf '%s' "${label}" | tr ',' ';')"
+  printf '%s\t%s\t%s\t%s\n' "${label}" "${src_type}" "${dev}" "${rel}" >> "${MEDIA_MAP}"
+}
+
+if [ -d /cdrom/win98-media ]; then
+  for f in /cdrom/win98-media/*.iso /cdrom/win98-media/*.ISO /cdrom/win98-media/*.qcow2; do
+    [ -f "$f" ] || continue
+    bn="$(basename "$f")"
+    sz_mb="$(( $(wc -c < "$f" 2>/dev/null || echo 0) / 1048576 ))"
+    add_media_candidate "ISO media: ${bn} (${sz_mb} MB)" "local" "" "$f"
+  done
+fi
+
+# Scan physical optical drives (/dev/sr*) not holding the Debian Installer itself
+CDROM_DEV_MOUNTED="$(mount | awk '$3 == "/cdrom" {print $1; exit}')"
+for sr in /dev/sr[0-9]*; do
+  [ -b "${sr}" ] || continue
+  [ "${sr}" = "${CDROM_DEV_MOUNTED}" ] && continue
+  srshort="$(basename "${sr}")"
+  srlabel="$(blkid -o value -s LABEL "${sr}" 2>/dev/null | tr ',' ';' || true)"
+  if [ -n "${srlabel}" ]; then
+    add_media_candidate "Physical CD/DVD (${srshort}): ${srlabel}" "cdrom" "${sr}" ""
+  else
+    add_media_candidate "Physical CD/DVD (${srshort}): insert Windows 98 SE CD" "cdrom" "${sr}" ""
+  fi
+done
+
+if command -v blkid >/dev/null 2>&1; then
+  # Ensure common USB/filesystem/optical modules are loaded if user plugged in a drive late
+  for mod in sr_mod cdrom usb-storage vfat nls_cp437 nls_iso8859-1 exfat ntfs3 iso9660; do
+    modprobe "${mod}" >/dev/null 2>&1 || true
+  done
+  # Identify devices backing /target or /cdrom so we never touch them
+  BUSY_DEVS="$(mount | awk '$3 ~ /^\/(target|cdrom)/ {print $1}')"
+  for dev in $(blkid -o device 2>/dev/null || true); do
+    case " ${BUSY_DEVS} " in
+      *" ${dev} "*) continue ;;
+    esac
+    case "${dev}" in
+      /dev/loop*|/dev/ram*|/dev/zram*) continue ;;
+    esac
+    fstype="$(blkid -o value -s TYPE "${dev}" 2>/dev/null || true)"
+    case "${fstype}" in
+      vfat|exfat|ntfs|ext4|ext3|ext2|iso9660) ;;
+      *) continue ;;
+    esac
+    if mount -o ro "${dev}" "${PROBE_MNT}" >/dev/null 2>&1; then
+      for dir in "${PROBE_MNT}" "${PROBE_MNT}/win98" "${PROBE_MNT}/Win98" "${PROBE_MNT}/ISOs" "${PROBE_MNT}/isos" "${PROBE_MNT}/ISO"; do
+        [ -d "${dir}" ] || continue
+        for f in "${dir}"/*.iso "${dir}"/*.ISO "${dir}"/*.qcow2; do
+          [ -f "$f" ] || continue
+          bn="$(basename "$f")"
+          # Skip Debian installer ISOs themselves
+          case "${bn}" in
+            debian-*|win98-debian-*) continue ;;
+          esac
+          rel="${f#${PROBE_MNT}}"
+          sz_mb="$(( $(wc -c < "$f" 2>/dev/null || echo 0) / 1048576 ))"
+          devshort="$(basename "${dev}")"
+          add_media_candidate "Drive ${devshort}: ${rel} (${sz_mb} MB)" "dev" "${dev}" "${rel}"
+        done
+      done
+      umount "${PROBE_MNT}" >/dev/null 2>&1 || true
+    fi
+  done
+fi
+
+# Build Choices list for win98/media_choice
+MEDIA_CHOICES="Skip for now (provide Win98 ISO or qcow2 after reboot), Enter local path or HTTP/HTTPS URL"
+if [ -s "${MEDIA_MAP}" ]; then
+  FOUND_LIST=""
+  while IFS="$(printf '\t')" read -r lbl _t _d _r; do
+    [ -n "${lbl}" ] || continue
+    if [ -n "${FOUND_LIST}" ]; then
+      FOUND_LIST="${FOUND_LIST}, ${lbl}"
+    else
+      FOUND_LIST="${lbl}"
+    fi
+  done < "${MEDIA_MAP}"
+  if [ -n "${FOUND_LIST}" ]; then
+    MEDIA_CHOICES="${FOUND_LIST}, ${MEDIA_CHOICES}"
+  fi
+fi
+
+# Build Choices & Defaults for win98/options
+OPT_NVIDIA="Install proprietary NVIDIA driver + low-latency Xorg"
+OPT_I386="Enable 32-bit i386 multiarch + user namespaces (Steam/Proton)"
+OPT_SSH="Install and enable OpenSSH server"
+OPT_POWEROFF="Power off host PC automatically when Windows 98 SE shuts down"
+
+if [ "${HAS_NVIDIA}" = "1" ]; then
+  OPT_CHOICES="${OPT_NVIDIA}, ${OPT_I386}, ${OPT_SSH}, ${OPT_POWEROFF}"
+  OPT_DEFAULTS="${OPT_NVIDIA}, ${OPT_I386}, ${OPT_SSH}, ${OPT_POWEROFF}"
+  GPU_NOTE="${GPU_DESC} (NVIDIA GPU detected -> proprietary driver pre-selected)."
+else
+  OPT_CHOICES="${OPT_I386}, ${OPT_SSH}, ${OPT_POWEROFF}, ${OPT_NVIDIA}"
+  OPT_DEFAULTS="${OPT_I386}, ${OPT_SSH}, ${OPT_POWEROFF}"
+  GPU_NOTE="${GPU_DESC} (open-source Mesa VirGL ready out of the box)."
+fi
+
+# =============================================================================
+# Interactive Debconf State Machine (with Back button support)
+# =============================================================================
+DISK_SIZE="32G"
+MEDIA_KIND="skip"
+MEDIA_DEV=""
+MEDIA_SRC=""
+RAM_MB="512"
+APPL_MODE="auto"
+SELECTED_OPTS=""
+SELECTED_PATCHES=""
+EXTRA_PATCH_SRC=""
+
+STATE=1
+while [ "${STATE}" -le 6 ]; do
+  case "${STATE}" in
+    1)
+      db_input high win98/disk_size || true
+      if ! db_go; then
+        # Cannot back out before state 1; stay on state 1
+        STATE=1
+        continue
+      fi
+      db_get win98/disk_size
+      if [ "${RET}" = "Custom" ]; then
+        db_input high win98/disk_size_custom || true
+        if ! db_go; then
+          STATE=1
+          continue
+        fi
+        db_get win98/disk_size_custom
+        CUSTOM_SZ="$(printf '%s' "${RET}" | tr -d '[:space:]' | tr 'a-z' 'A-Z')"
+        SZ_OK=0
+        if printf '%s' "${CUSTOM_SZ}" | grep -qE '^[1-9][0-9]*[GM]$'; then
+          SZ_NUM="${CUSTOM_SZ%[GM]}"
+          SZ_UNIT="${CUSTOM_SZ#${SZ_NUM}}"
+          if [ "${SZ_UNIT}" = "G" ] && [ "${SZ_NUM}" -ge 1 ] 2>/dev/null && [ "${SZ_NUM}" -le 127 ] 2>/dev/null; then
+            SZ_OK=1
+          elif [ "${SZ_UNIT}" = "M" ] && [ "${SZ_NUM}" -ge 512 ] 2>/dev/null && [ "${SZ_NUM}" -le 130048 ] 2>/dev/null; then
+            SZ_OK=1
+          fi
+        fi
+        if [ "${SZ_OK}" = "1" ]; then
+          DISK_SIZE="${CUSTOM_SZ}"
+        else
+          db_input high win98/disk_size_invalid || true
+          db_go || true
+          STATE=1
+          continue
+        fi
+      else
+        DISK_SIZE="${RET}"
+      fi
+      STATE=2
+      ;;
+
+    2)
+      db_subst win98/media_choice CHOICES "${MEDIA_CHOICES}"
+      db_input high win98/media_choice || true
+      if ! db_go; then
+        STATE=1
+        continue
+      fi
+      db_get win98/media_choice
+      MSEL="${RET}"
+      MEDIA_KIND="skip"
+      MEDIA_DEV=""
+      MEDIA_SRC=""
+
+      case "${MSEL}" in
+        "Skip for now"*)
+          MEDIA_KIND="skip"
+          ;;
+        "Enter local path"*)
+          db_input high win98/media_custom || true
+          if ! db_go; then
+            STATE=2
+            continue
+          fi
+          db_get win98/media_custom
+          CSRC="$(printf '%s' "${RET}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+          if [ -z "${CSRC}" ]; then
+            MEDIA_KIND="skip"
+          elif printf '%s' "${CSRC}" | grep -qE '^https?://'; then
+            MEDIA_KIND="url"
+            MEDIA_SRC="${CSRC}"
+          elif [ -b "${CSRC}" ]; then
+            MEDIA_KIND="cdrom"
+            MEDIA_DEV="${CSRC}"
+            MEDIA_SRC=""
+          elif [ -f "${CSRC}" ]; then
+            MEDIA_KIND="local"
+            MEDIA_SRC="${CSRC}"
+          else
+            db_subst win98/media_error ERR "File or drive not found: ${CSRC}"
+            db_input high win98/media_error || true
+            db_go || true
+            STATE=2
+            continue
+          fi
+          ;;
+        *)
+          # Match from MEDIA_MAP
+          MATCH_LINE="$(awk -F '\t' -v k="${MSEL}" '$1 == k {print $2 "\t" $3 "\t" $4; exit}' "${MEDIA_MAP}")"
+          if [ -n "${MATCH_LINE}" ]; then
+            MEDIA_KIND="$(printf '%s' "${MATCH_LINE}" | cut -f1)"
+            MEDIA_DEV="$(printf '%s' "${MATCH_LINE}" | cut -f2)"
+            MEDIA_SRC="$(printf '%s' "${MATCH_LINE}" | cut -f3)"
+          else
+            MEDIA_KIND="skip"
+          fi
+          ;;
+      esac
+
+      # If user picked a physical CD/DVD drive with no readable ISO9660 disc yet, prompt to insert!
+      if [ "${MEDIA_KIND}" = "cdrom" ] && [ -b "${MEDIA_DEV}" ]; then
+        if ! dd if="${MEDIA_DEV}" bs=2048 skip=16 count=1 2>/dev/null | grep -q "CD001"; then
+          db_subst win98/cdrom_insert CDDEV "${MEDIA_DEV}" || true
+          db_input high win98/cdrom_insert || true
+          if ! db_go; then
+            STATE=2
+            continue
+          fi
+          if ! dd if="${MEDIA_DEV}" bs=2048 skip=16 count=1 2>/dev/null | grep -q "CD001"; then
+            db_subst win98/media_error ERR "No readable ISO9660 CD-ROM detected in ${MEDIA_DEV}"
+            db_input high win98/media_error || true
+            db_go || true
+            STATE=2
+            continue
+          fi
+        fi
+      fi
+
+      # Smart default RAM: 3072 MB if importing an existing .qcow2, 512 MB for fresh ISO
+      case "${MEDIA_SRC}" in
+        *.qcow2|*.QCOW2) db_set win98/ram_mb "3072" || true ;;
+        *)               db_set win98/ram_mb "512" || true ;;
+      esac
+      STATE=3
+      ;;
+
+    3)
+      db_input high win98/ram_mb || true
+      if ! db_go; then
+        STATE=2
+        continue
+      fi
+      db_get win98/ram_mb
+      RAM_MB="${RET:-512}"
+      STATE=4
+      ;;
+
+    4)
+      db_input high win98/mode || true
+      if ! db_go; then
+        STATE=3
+        continue
+      fi
+      db_get win98/mode
+      APPL_MODE="${RET:-auto}"
+      STATE=5
+      ;;
+
+    5)
+      db_subst win98/options OPT_CHOICES "${OPT_CHOICES}"
+      db_subst win98/options OPT_DEFAULTS "${OPT_DEFAULTS}"
+      db_subst win98/options GPU_NOTE "${GPU_NOTE}"
+      if [ -z "${SELECTED_OPTS}" ]; then
+        db_set win98/options "${OPT_DEFAULTS}" || true
+      fi
+      db_input high win98/options || true
+      if ! db_go; then
+        STATE=4
+        continue
+      fi
+      db_get win98/options
+      SELECTED_OPTS="${RET}"
+      STATE=6
+      ;;
+
+    6)
+      # Only ask about Win98 patches when NOT importing a pre-built qcow2
+      case "${MEDIA_SRC}" in
+        *.qcow2|*.QCOW2)
+          SELECTED_PATCHES=""
+          STATE=7
+          ;;
+        *)
+          db_input high win98/patches || true
+          if ! db_go; then
+            STATE=5
+            continue
+          fi
+          db_get win98/patches
+          SELECTED_PATCHES="${RET}"
+          EXTRA_PATCH_SRC=""
+          case "${SELECTED_PATCHES}" in
+            *"Stage an extra patch"*)
+              db_input high win98/extra_patch_src || true
+              if ! db_go; then
+                STATE=6
+                continue
+              fi
+              db_get win98/extra_patch_src
+              EXTRA_PATCH_SRC="$(printf '%s' "${RET}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+              ;;
+          esac
+          STATE=7
+          ;;
+      esac
+      ;;
+  esac
+done
+
+db_capb || true
+
+# Parse multiselect booleans
+DO_NVIDIA=0
+DO_I386=0
+DO_SSH=0
+DO_POWEROFF=0
+DO_PATCHER9X=0
+
+case "${SELECTED_OPTS}" in *"${OPT_NVIDIA}"*)   DO_NVIDIA=1 ;; esac
+case "${SELECTED_OPTS}" in *"${OPT_I386}"*)     DO_I386=1 ;; esac
+case "${SELECTED_OPTS}" in *"${OPT_SSH}"*)      DO_SSH=1 ;; esac
+case "${SELECTED_OPTS}" in *"${OPT_POWEROFF}"*) DO_POWEROFF=1 ;; esac
+case "${SELECTED_PATCHES}" in *"patcher9x"*)    DO_PATCHER9X=1 ;; esac
+
+mkdir -p /target/var/log/win98-appliance
+log_msg "Selections: disk=${DISK_SIZE} media=${MEDIA_KIND}:${MEDIA_DEV}:${MEDIA_SRC} ram=${RAM_MB} mode=${APPL_MODE} nvidia=${DO_NVIDIA} i386=${DO_I386} ssh=${DO_SSH} poweroff=${DO_POWEROFF} patcher9x=${DO_PATCHER9X} extra_patch=${EXTRA_PATCH_SRC}"
+
+WARNINGS=""
+add_warn() {
+  log_msg "WARN: $1"
+  if [ -n "${WARNINGS}" ]; then
+    WARNINGS="${WARNINGS}; $1"
+  else
+    WARNINGS="$1"
+  fi
+}
+
+step_info() {
+  db_subst win98/progress_install STEP "$1" || true
+  db_progress INFO win98/progress_install || true
+  log_msg "STEP: $1"
+}
+
+# =============================================================================
+# Apply Phase (all stdout/stderr redirected to installer.log)
+# =============================================================================
+step_info "Configuring APT repositories & architectures"
+
+# Enable non-free component if proprietary NVIDIA driver was selected
+if [ "${DO_NVIDIA}" = "1" ]; then
+  mkdir -p /target/etc/apt/sources.list.d
+  cat > /target/etc/apt/sources.list.d/debian-nonfree.sources <<'EOF'
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: non-free
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+fi
+
+if [ "${DO_I386}" = "1" ]; then
+  run_in_target dpkg --add-architecture i386 || add_warn "Failed to add i386 architecture"
+fi
+
+# Register offline APT pool if the ISO was built with --offline
+if [ -d "${ASSET_DIR}/pool" ] && [ -f "${ASSET_DIR}/pool/Packages.gz" ]; then
+  mkdir -p /target/tmp/win98-offline-pool
+  cp -a "${ASSET_DIR}/pool/." /target/tmp/win98-offline-pool/
+  cat > /target/etc/apt/sources.list.d/99-win98-offline.list <<'EOF'
+deb [trusted=yes] file:/tmp/win98-offline-pool ./
+EOF
+fi
+
+run_in_target apt-get update || add_warn "apt-get update returned non-zero (check network/mirrors)"
+
+step_info "Installing win98-virtio-appliance package & Stage-3 runtime"
+DEB_FILE="$(ls -1 "${ASSET_DIR}"/win98-virtio-appliance_*.deb 2>/dev/null | head -n 1 || true)"
+if [ -n "${DEB_FILE}" ] && [ -f "${DEB_FILE}" ]; then
+  cp "${DEB_FILE}" /target/tmp/win98-virtio-appliance.deb
+  if ! run_in_target apt-get install -y --no-install-recommends /tmp/win98-virtio-appliance.deb; then
+    add_warn "Failed to install win98-virtio-appliance package cleanly"
+  fi
+  rm -f /target/tmp/win98-virtio-appliance.deb
+else
+  add_warn "win98-virtio-appliance .deb missing from ISO"
+fi
+
+# Clean up temporary offline pool if present
+if [ -f /target/etc/apt/sources.list.d/99-win98-offline.list ]; then
+  rm -rf /target/etc/apt/sources.list.d/99-win98-offline.list /target/tmp/win98-offline-pool
+fi
+
+if [ "${DO_SSH}" = "1" ]; then
+  step_info "Installing OpenSSH server"
+  run_in_target apt-get install -y --no-install-recommends openssh-server || add_warn "Failed to install openssh-server"
+  run_in_target systemctl enable ssh || true
+fi
+
+if [ "${DO_NVIDIA}" = "1" ]; then
+  step_info "Installing Debian 13 proprietary NVIDIA driver & headers"
+  if ! run_in_target apt-get install -y linux-headers-amd64 nvidia-driver firmware-misc-nonfree nvidia-vaapi-driver; then
+    add_warn "Proprietary NVIDIA driver install failed (you can retry later via 'sudo win98-ctl enable-nvidia')"
+  else
+    run_in_target update-initramfs -u || true
+  fi
+fi
+
+step_info "Writing /etc/win98-appliance.conf"
+CONF="/target/etc/win98-appliance.conf"
+if [ -f "${CONF}" ]; then
+  sed -i \
+    -e "s/^WIN98_MODE=.*/WIN98_MODE=\"${APPL_MODE}\"/" \
+    -e "s/^WIN98_DISK_SIZE=.*/WIN98_DISK_SIZE=\"${DISK_SIZE}\"/" \
+    -e "s/^WIN98_RAM_MB=.*/WIN98_RAM_MB=\"${RAM_MB}\"/" \
+    -e "s/^WIN98_AUTO_POWEROFF=.*/WIN98_AUTO_POWEROFF=\"${DO_POWEROFF}\"/" \
+    "${CONF}"
+  if ! grep -q '^WIN98_DISK_SIZE=' "${CONF}"; then
+    printf 'WIN98_DISK_SIZE="%s"\n' "${DISK_SIZE}" >> "${CONF}"
+  fi
+fi
+
+# Add standard Debian user (if created by user-setup) to win98/kvm/video groups for convenience
+db_get passwd/username || true
+ADMIN_USER="${RET:-}"
+if [ -n "${ADMIN_USER}" ]; then
+  run_in_target usermod -aG sudo,kvm,video,render,audio,input,win98 "${ADMIN_USER}" || true
+fi
+
+step_info "Staging Windows 98 SE virtual disk (${DISK_SIZE}) & media"
+mkdir -p /target/var/lib/win98/isos /target/var/lib/win98/shared
+
+STAGE_MEDIA_OK=0
+IS_QCOW2=0
+case "${MEDIA_SRC}" in
+  *.qcow2|*.QCOW2) IS_QCOW2=1 ;;
+esac
+
+if [ "${MEDIA_KIND}" = "local" ] && [ -f "${MEDIA_SRC}" ]; then
+  if [ "${IS_QCOW2}" = "1" ]; then
+    cp "${MEDIA_SRC}" /target/var/lib/win98/win98-golden.qcow2.bak && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC}"
+  else
+    cp "${MEDIA_SRC}" /target/var/lib/win98/isos/win98se.iso && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC}"
+  fi
+elif [ "${MEDIA_KIND}" = "dev" ] && [ -n "${MEDIA_DEV}" ]; then
+  if mount -o ro "${MEDIA_DEV}" "${PROBE_MNT}" >/dev/null 2>&1; then
+    if [ -f "${PROBE_MNT}${MEDIA_SRC}" ]; then
+      if [ "${IS_QCOW2}" = "1" ]; then
+        cp "${PROBE_MNT}${MEDIA_SRC}" /target/var/lib/win98/win98-golden.qcow2.bak && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC} from ${MEDIA_DEV}"
+      else
+        cp "${PROBE_MNT}${MEDIA_SRC}" /target/var/lib/win98/isos/win98se.iso && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC} from ${MEDIA_DEV}"
+      fi
+    else
+      add_warn "Selected file ${MEDIA_SRC} no longer present on ${MEDIA_DEV}"
+    fi
+    umount "${PROBE_MNT}" >/dev/null 2>&1 || true
+  else
+    add_warn "Could not remount ${MEDIA_DEV} to copy Windows 98 SE media"
+  fi
+elif [ "${MEDIA_KIND}" = "cdrom" ] && [ -b "${MEDIA_DEV}" ]; then
+  step_info "Reading physical Windows 98 SE CD-ROM from ${MEDIA_DEV}"
+  # Read exact ISO9660 Primary Volume Descriptor volume_space_size (LBA 16, byte offset 80, uint32 LE)
+  # so pressed 1990s CDs never fail on optical read-ahead past the final track sector!
+  ISO_BLOCKS="$(dd if="${MEDIA_DEV}" bs=1 skip=32848 count=4 2>/dev/null | od -An -tu4 | tr -d '[:space:]' || true)"
+  if [ -n "${ISO_BLOCKS}" ] && [ "${ISO_BLOCKS}" -gt 1000 ] 2>/dev/null && [ "${ISO_BLOCKS}" -lt 2400000 ] 2>/dev/null; then
+    run_quiet dd if="${MEDIA_DEV}" of=/target/var/lib/win98/isos/win98se.iso bs=2048 count="${ISO_BLOCKS}" && \
+      STAGE_MEDIA_OK=1 || add_warn "Failed to read ${MEDIA_DEV} (${ISO_BLOCKS} blocks)"
+  else
+    run_quiet dd if="${MEDIA_DEV}" of=/target/var/lib/win98/isos/win98se.iso bs=2048 conv=noerror,sync && \
+      STAGE_MEDIA_OK=1 || add_warn "Failed to read physical CD-ROM from ${MEDIA_DEV}"
+  fi
+elif [ "${MEDIA_KIND}" = "url" ] && [ -n "${MEDIA_SRC}" ]; then
+  step_info "Downloading Windows 98 SE media from URL"
+  if [ "${IS_QCOW2}" = "1" ]; then
+    run_quiet wget -O /target/var/lib/win98/win98-golden.qcow2.bak "${MEDIA_SRC}" && STAGE_MEDIA_OK=1 || add_warn "Failed to download ${MEDIA_SRC}"
+  else
+    run_quiet wget -O /target/var/lib/win98/isos/win98se.iso "${MEDIA_SRC}" && STAGE_MEDIA_OK=1 || add_warn "Failed to download ${MEDIA_SRC}"
+  fi
+fi
+
+if [ "${STAGE_MEDIA_OK}" = "1" ] && [ "${IS_QCOW2}" = "1" ]; then
+  chmod 444 /target/var/lib/win98/win98-golden.qcow2.bak
+  run_in_target sh -c 'cd /var/lib/win98 && qemu-img create -f qcow2 -b win98-golden.qcow2.bak -F qcow2 win98.qcow2' || \
+    add_warn "Failed to create COW overlay from win98-golden.qcow2.bak"
+elif [ "${STAGE_MEDIA_OK}" = "1" ]; then
+  # Fresh BYO-Win98 ISO provided: pre-stage FAT32 disk with C:\WIN98\ + C:\DRIVERS\ + C:\SETUP98.BAT
+  # (completely eliminates OAKCDROM.SYS PIO & passes /p j for proper ACPI + PCI enumeration!)
+  step_info "Pre-staging ${DISK_SIZE} FAT32 disk with C:\\WIN98\\ & Pure-VirtIO drivers (bypassing OAKCDROM PIO)"
+  if ! run_in_target /usr/local/bin/win98-prepare-disk /var/lib/win98/win98.qcow2 "${DISK_SIZE}" /var/lib/win98/isos/win98se.iso; then
+    add_warn "Fast C:\\WIN98\\ pre-staging failed; falling back to blank ${DISK_SIZE} qcow2"
+    run_in_target qemu-img create -f qcow2 /var/lib/win98/win98.qcow2 "${DISK_SIZE}" || \
+      add_warn "Failed to create blank ${DISK_SIZE} win98.qcow2"
+  fi
+  cat > /target/var/lib/win98/.install-win98-pending <<EOF
+WIN98_SETUP_ISO=/var/lib/win98/isos/win98se.iso
+WIN98_DISK_SIZE=${DISK_SIZE}
+EOF
+else
+  # Media skipped: leave win98.qcow2 uncreated so first boot shows the BYO-Win98 prompt
+  # and 'win98-ctl install-win98' automatically honors WIN98_DISK_SIZE from win98-appliance.conf.
+  log_msg "No Win98 media staged during d-i; configured default WIN98_DISK_SIZE=${DISK_SIZE} for first-boot install."
+fi
+
+# Optional MIT patcher9x fetch if requested and not already bundled in .deb
+if [ "${DO_PATCHER9X}" = "1" ] && [ ! -f /target/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima ]; then
+  step_info "Fetching MIT JHRobotics/patcher9x v0.9.91"
+  mkdir -p /target/usr/share/win98-appliance/patcher9x
+  P9X_URL="https://github.com/JHRobotics/patcher9x/releases/download/v0.9.91/patcher9x-0.9.91-boot.ima"
+  P9X_SHA="ca4fddeb6ad44f63f42f50c668b5e9e1587f9686b21d5a68c3beac1f5781ed03"
+  if run_quiet wget -O /target/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima "${P9X_URL}"; then
+    if ! printf '%s  %s\n' "${P9X_SHA}" "/target/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima" | sha256sum -c - >/dev/null 2>&1; then
+      rm -f /target/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima
+      add_warn "patcher9x SHA-256 verification failed"
+    fi
+  else
+    rm -f /target/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima
+    add_warn "Could not download patcher9x (run 'win98-ctl fetch-patcher9x' after boot)"
+  fi
+fi
+
+# Optional user-provided extra patch / DirectX installer staged into L:\shared\
+if [ -n "${EXTRA_PATCH_SRC}" ]; then
+  step_info "Staging extra Win98 patch / DirectX file into L:\\shared\\"
+  EBASE="$(basename "${EXTRA_PATCH_SRC%%\?*}")"
+  [ -n "${EBASE}" ] || EBASE="win98-extra-patch.exe"
+  if printf '%s' "${EXTRA_PATCH_SRC}" | grep -qE '^https?://'; then
+    run_quiet wget -O "/target/var/lib/win98/shared/${EBASE}" "${EXTRA_PATCH_SRC}" || {
+      rm -f "/target/var/lib/win98/shared/${EBASE}"
+      add_warn "Could not download extra patch URL ${EXTRA_PATCH_SRC}"
+    }
+  elif [ -f "${EXTRA_PATCH_SRC}" ]; then
+    cp "${EXTRA_PATCH_SRC}" "/target/var/lib/win98/shared/${EBASE}" || \
+      add_warn "Could not copy extra patch file ${EXTRA_PATCH_SRC}"
+  else
+    add_warn "Extra patch file not found: ${EXTRA_PATCH_SRC}"
+  fi
+fi
+
+run_in_target chown -R win98:win98 /var/lib/win98 /var/log/win98-appliance || true
+rm -rf "${PROBE_MNT}" "${MEDIA_MAP}" 2>/dev/null || true
+
+# Add clean GRUB debug & recovery boot entries on the installed host (works with or without separate /boot)
+if [ -d /target/etc/grub.d ] && [ -f /target/boot/grub/grub.cfg ]; then
+  step_info "Adding GRUB Debug Console & Recovery Shell entries"
+  LINUX_LINE="$(awk '/^[[:space:]]*linux[[:space:]]+/{print; exit}' /target/boot/grub/grub.cfg | sed 's/ quiet//g')"
+  INITRD_LINE="$(awk '/^[[:space:]]*initrd[[:space:]]+/{print; exit}' /target/boot/grub/grub.cfg)"
+  SEARCH_LINE="$(awk '/^[[:space:]]*search[[:space:]]+--no-floppy/{print; exit}' /target/boot/grub/grub.cfg)"
+  if [ -n "${LINUX_LINE}" ] && [ -n "${INITRD_LINE}" ]; then
+    cat > /target/etc/grub.d/45_win98_debug <<GRUBEOF
+#!/bin/sh
+exec tail -n +3 \$0
+menuentry 'Win98SE Appliance (Verbose Debug Console)' --class debian --class gnu-linux {
+    load_video
+    insmod gzio
+    insmod part_gpt
+    insmod part_msdos
+    insmod ext2
+${SEARCH_LINE}
+${LINUX_LINE} win98.debug=1
+${INITRD_LINE}
+}
+menuentry 'Debian 13 Host Shell Only (Win98 Stopped)' --class debian --class gnu-linux {
+    load_video
+    insmod gzio
+    insmod part_gpt
+    insmod part_msdos
+    insmod ext2
+${SEARCH_LINE}
+${LINUX_LINE} systemd.mask=win98-appliance.service
+${INITRD_LINE}
+}
+GRUBEOF
+    chmod 0755 /target/etc/grub.d/45_win98_debug
+    run_in_target update-grub || true
+  fi
+fi
+
+# If user booted the installer in debug mode (win98.debug=1), carry WIN98_DEBUG=1 into installed config
+if grep -qw "win98.debug=1" /proc/cmdline 2>/dev/null; then
+  if [ -f /target/etc/win98-appliance.conf ]; then
+    if grep -q '^WIN98_DEBUG=' /target/etc/win98-appliance.conf; then
+      sed -i 's/^WIN98_DEBUG=.*/WIN98_DEBUG="1"/' /target/etc/win98-appliance.conf
+    else
+      printf 'WIN98_DEBUG="1"\n' >> /target/etc/win98-appliance.conf
+    fi
+  fi
+fi
+
+log_msg "Win98SE Pure-VirtIO Appliance d-i setup complete."
+
+if [ -n "${WARNINGS}" ]; then
+  db_subst win98/install_warning WARN "${WARNINGS}" || true
+  db_input high win98/install_warning || true
+  db_go || true
+fi
+
+exit 0

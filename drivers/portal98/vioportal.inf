@@ -1,0 +1,19 @@
+; vioportal.inf - Silent Win98SE System Device INF for QEMU ivshmem-plain (Stage 2 Portal)
+[Version]
+Signature="$CHICAGO$"
+Class=System
+ClassGUID={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Mfg%
+DriverVer=12/17/2026,2.0.0.0
+
+[Manufacturer]
+%Mfg%=VioPortalMfg
+
+[VioPortalMfg]
+%VioPortal.DeviceDesc%=NO_DRV,PCI\VEN_1AF4&DEV_1110
+
+[NO_DRV]
+
+[Strings]
+Mfg="Win98 VirtIO Lab"
+VioPortal.DeviceDesc="VirtIO IVSHMEM Portal Shared Memory"

@@ -1,0 +1,52 @@
+[Version]
+Signature="$CHICAGO$"
+Class=Net
+ClassGUID={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Mfg%
+DriverVer=12/16/2026,0.2.0.0
+
+[DestinationDirs]
+DefaultDestDir=11 ; C:\WINDOWS\SYSTEM
+VIONET.CopyFiles=11
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+vionet9.sys=1
+
+[Manufacturer]
+%Mfg%=VirtIO
+
+[VirtIO]
+%VIONET.DeviceDesc%=VIONET.ndi, PCI\VEN_1AF4&DEV_1000
+%VIONET.DeviceDesc%=VIONET.ndi, PCI\VEN_1AF4&DEV_1000&SUBSYS_00011AF4
+
+[VIONET.ndi]
+AddReg=VIONET.ndi.reg
+
+[VIONET.ndi.reg]
+HKR,Ndi,DeviceID,,"PCI\VEN_1AF4&DEV_1000"
+HKR,NDI,CardType,,"PCI"
+HKR,,DevLoader,,*ndis
+HKR,,DeviceVxDs,,vionet9.sys
+HKR,,EnumPropPages,,"netdi.dll,EnumPropPages"
+HKR,NDIS,LogDriverName,,"VIONET9"
+HKR,NDIS,MajorNdisVersion,1,04
+HKR,NDIS,MinorNdisVersion,1,00
+HKR,Ndi\Interfaces,DefUpper,,"ndis3"
+HKR,Ndi\Interfaces,DefLower,,"ethernet"
+HKR,Ndi\Interfaces,UpperRange,,"ndis3"
+HKR,Ndi\Interfaces,LowerRange,,"ethernet"
+HKR,Ndi\Install,ndis3,,"VIONET.ndis3"
+
+[VIONET.ndis3]
+CopyFiles=VIONET.CopyFiles
+
+[VIONET.CopyFiles]
+vionet9.sys,,,4
+
+[Strings]
+Mfg="Win98 VirtIO Project"
+DiskName="Windows 98 VirtIO-Net Driver Disk"
+VIONET.DeviceDesc="VirtIO-Net Paravirtual Ethernet Adapter (Win98)"

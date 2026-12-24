@@ -1,0 +1,11 @@
+format windows vxd dynamic
+option quiet
+option map=vmmous9.map
+option nodefaultlibs
+option description 'Windows 98 SE Native VMOUSE + QEMU vmmouse DirectInput VxD'
+name vmmous9.vxd
+file vmmous9_entry.obj
+file vmmous9.obj
+segment CLASS 'CODE' PRELOAD NONDISCARDABLE
+segment CLASS 'DATA' PRELOAD NONDISCARDABLE
+export VMMOUS9_DDB.1

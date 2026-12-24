@@ -1,0 +1,54 @@
+# Proprietary OS media, VM disks, appliance outputs & dev logs
+isos/
+images/
+appliance/out/
+appliance/ssh/
+logs/
+shared/
+benchmarks/
+refs/
+toolchain/
+deploy/
+
+# Compiled guest & host binaries / intermediates
+*.o
+*.obj
+*.map
+*.err
+*.res
+*.debug
+*.exe
+*.EXE
+*.dll
+*.DLL
+*.vxd
+*.VXD
+*.drv
+*.DRV
+*.sys
+*.SYS
+*.mpd
+*.MPD
+*.so
+*.so.*
+*.img
+*.flp
+*.iso
+*.qcow2
+*.bak
+
+# Host compiled executables
+drivers/portal98/portal-hostd
+drivers/portal98/win98-compositor
+drivers/portal98/win98-fuse
+
+# Wayland scanner generated protocol files
+drivers/portal98/*-protocol.c
+drivers/portal98/*-server-protocol.h
+
+# Python & OS clutter
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+*~

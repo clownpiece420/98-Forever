@@ -1,0 +1,3 @@
+LIBRARY viogpudd.dll
+EXPORTS
+    DriverInit = DriverInit@4
