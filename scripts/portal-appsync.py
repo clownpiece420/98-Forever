@@ -499,8 +499,11 @@ def discover_desktop_apps() -> list[dict]:
                 continue
 
             # Map well-known apps to optimized portal98 launch aliases
-            if app_id in ("org.kde.falkon", "falkon"):
+            if app_id in ("chromium", "chromium-browser"):
                 portal_arg = "browser"
+                nice_name = "Chromium Browser"
+            elif app_id in ("org.kde.falkon", "falkon"):
+                portal_arg = "falkon"
                 nice_name = "Falkon Browser"
             elif app_id == "discord":
                 portal_arg = '"exec discord-portal"'
@@ -636,12 +639,12 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
         except OSError:
             pass
 
-    falkon_ico = resolve_icon_path("falkon")
+    browser_ico = resolve_icon_path("chromium") or resolve_icon_path("falkon")
     discord_ico = resolve_icon_path("discord")
 
     core_desktop = [
         ("Linux Browser.lnk", "C:\\TOOLS\\PORTAL98.EXE", "browser", "C:\\TOOLS",
-         "falkon_desk.ico", falkon_ico, "generic-app", "Modern Linux Web Browser (Falkon)", False,
+         "browser_desk.ico", browser_ico, "generic-app", "Modern Linux Web Browser (Chromium)", False,
          ["Linux Browser.exe"]),
         ("Linux Terminal.lnk", "C:\\TOOLS\\PORTAL98.EXE", "term", "C:\\TOOLS",
          "term_desk.ico", "builtin:terminal", "terminal", "Linux Host Terminal (xterm)", False,
@@ -665,6 +668,11 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
         if write_if_changed(os.path.join(icons_dir, ico_f), ico_bytes):
             changed = True
         managed_icos.add(ico_f)
+        if ico_f == "browser_desk.ico":
+            # Keep legacy falkon_desk.ico alias synced for older Win98 guests referencing it
+            if write_if_changed(os.path.join(icons_dir, "falkon_desk.ico"), ico_bytes):
+                changed = True
+            managed_icos.add("falkon_desk.ico")
         lnk_bytes = build_win98_lnk(tgt, arg, wd, f"C:\\TOOLS\\ICONS\\{ico_f}", desc, is_dir=is_d)
         if write_if_changed(os.path.join(desktop_dir, lnk_name), lnk_bytes):
             changed = True

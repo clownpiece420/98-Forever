@@ -816,7 +816,7 @@ static void ensure_registry_setup(void) {
 
     /* 3) #22: Modern media/document file types -> Linux Portal */
     reg_set_sz(HKEY_CLASSES_ROOT, "Portal98File", "", "Linux Portal Modern Document/Media");
-    reg_set_sz(HKEY_CLASSES_ROOT, "Portal98File\\DefaultIcon", "", "C:\\TOOLS\\ICONS\\falkon_desk.ico,0");
+    reg_set_sz(HKEY_CLASSES_ROOT, "Portal98File\\DefaultIcon", "", "C:\\TOOLS\\ICONS\\browser_desk.ico,0");
     reg_set_sz(HKEY_CLASSES_ROOT, "Portal98File\\shell", "", "open");
     reg_set_sz(HKEY_CLASSES_ROOT, "Portal98File\\shell\\open\\command", "", open_cmd);
 

@@ -3,7 +3,7 @@
 /usr/local/bin/portal-open - Unified Cross-OS URI & Application Router (#39 & #22)
 
 Routes URLs and files cleanly between Windows 98 SE and Linux Portal windows:
-  1. Reuse-if-running: if a matching portal session (e.g. Falkon browser) is
+  1. Reuse-if-running: if a matching portal session (e.g. Chromium browser) is
      already active, opens the URL/file as a new tab in that running instance
      and raises/focuses its Win98 portal98.exe window (PMSG_RAISE).
   2. Spawn-new-window: if no matching portal session is running, asks Win98's
@@ -172,17 +172,17 @@ def pick_linux_app_for_target(target: str) -> tuple[str, str]:
             return ("exec mpv --force-window=yes", local_path)
         if shutil.which("vlc"):
             return ("exec vlc", local_path)
-        # Falkon (QtWebEngine/Chromium) natively plays MP4/WebM/OGG/FLAC!
+        # Chromium natively plays MP4/WebM/OGG/FLAC!
         return ("browser", "file://" + urllib.parse.quote(local_path))
 
     if ext in WEB_VIEW_EXTS:
         return ("browser", "file://" + urllib.parse.quote(local_path))
 
     if os.path.isdir(local_path):
-        # Open directory in Falkon or Win98 Explorer if under C:\ / L:\
+        # Open directory in Chromium or Win98 Explorer if under C:\ / L:\
         return ("browser", "file://" + urllib.parse.quote(local_path))
 
-    # Fallback: open local file in Falkon browser
+    # Fallback: open local file in Chromium browser
     if local_path.startswith("/"):
         return ("browser", "file://" + urllib.parse.quote(local_path))
     return ("browser", target)
@@ -234,7 +234,7 @@ def main() -> int:
     else:
         app_name, open_arg = pick_linux_app_for_target(target)
 
-    # 3) Reuse-if-running (e.g. open URL as new tab in active Falkon + PMSG_RAISE!)
+    # 3) Reuse-if-running (e.g. open URL as new tab in active Chromium + PMSG_RAISE!)
     if app_name == "browser":
         slot_sock = find_running_portal_slot("browser")
         if slot_sock:

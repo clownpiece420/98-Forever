@@ -688,7 +688,8 @@ typedef struct session {
     char       broker_sock_path[128];
     char       broker_info_path[128];
     char       app_norm[64];
-    char       falkon_profile[64];
+    char       browser_profile[512]; /* Chromium --user-data-dir (or Falkon --profile name) */
+    int        browser_is_falkon;    /* 1 if explicitly running Falkon or fallback */
 
     uint16_t   cur_w;                /* Main window client size (Stage-1/2 or default) */
     uint16_t   cur_h;
@@ -4220,7 +4221,7 @@ static void utf8_to_win98_cp1252(const char *src, char *dst, size_t dstsz) {
             hit = strstr(dst, empty_toks[t]);
         }
     }
-    /* Trim leading "- " if non-ASCII prefix before " - Falkon" was stripped */
+    /* Trim leading "- " if non-ASCII prefix before " - Chromium" / " - Falkon" was stripped */
     while (dst[0] == ' ' || (dst[0] == '-' && dst[1] == ' ')) {
         size_t skip = (dst[0] == '-') ? 2 : 1;
         memmove(dst, dst + skip, strlen(dst + skip) + 1);
@@ -4318,6 +4319,48 @@ static pid_t start_xwayland_rootless(const char *disp_str, int wl_sock_fd) {
     return pid;
 }
 
+static const char *find_chromium_bin(void) {
+    if (access("/usr/bin/chromium", X_OK) == 0) return "/usr/bin/chromium";
+    if (access("/usr/bin/chromium-browser", X_OK) == 0) return "/usr/bin/chromium-browser";
+    return NULL;
+}
+
+static int chromium_profile_in_use(const char *profile_dir) {
+    char lock_path[600], target[256];
+    snprintf(lock_path, sizeof(lock_path), "%s/SingletonLock", profile_dir);
+    ssize_t n = readlink(lock_path, target, sizeof(target) - 1);
+    if (n <= 0) return 0;
+    target[n] = '\0';
+    const char *dash = strrchr(target, '-');
+    if (!dash || !dash[1]) return 0;
+    char *endp = NULL;
+    long pid = strtol(dash + 1, &endp, 10);
+    if (pid <= 1 || !endp || *endp != '\0') return 0;
+    if (kill((pid_t)pid, 0) == 0 || errno == EPERM) {
+        char comm_path[64], comm[64];
+        snprintf(comm_path, sizeof(comm_path), "/proc/%ld/comm", pid);
+        FILE *cf = fopen(comm_path, "r");
+        if (cf) {
+            int is_chr = 0;
+            if (fgets(comm, sizeof(comm), cf)) {
+                if (strcasestr(comm, "chrom") != NULL) is_chr = 1;
+            }
+            fclose(cf);
+            return is_chr;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int is_browser_app_name(const char *app) {
+    return (!app || app[0] == '\0' ||
+            strcmp(app, "browser") == 0 ||
+            strcmp(app, "chromium") == 0 ||
+            strcmp(app, "chromium-browser") == 0 ||
+            strcmp(app, "falkon") == 0);
+}
+
 static void ensure_falkon_profile(const char *prof_name) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = "/tmp";
@@ -4379,11 +4422,12 @@ static int host_needs_nv550_sync_shim(void) {
     return 1;
 }
 
-static pid_t launch_linux_app(const char *disp_str, int slot, int hw_gpu, const char *app, const char *url) {
-    char prof_name[64];
-    snprintf(prof_name, sizeof(prof_name), "portal98_%d", slot);
-    if (strcmp(app, "browser") == 0 || strcmp(app, "falkon") == 0 || app[0] == '\0') {
-        ensure_falkon_profile(prof_name);
+static pid_t launch_linux_app(const session_t *s, const char *app, const char *url) {
+    const char *disp_str = s->disp_str;
+    int hw_gpu = s->use_stage3;
+    int is_browser = is_browser_app_name(app);
+    if (is_browser && s->browser_is_falkon) {
+        ensure_falkon_profile(s->browser_profile);
     }
 
     pid_t pid = fork();
@@ -4528,15 +4572,40 @@ static pid_t launch_linux_app(const char *disp_str, int slot, int hw_gpu, const 
                    "-title", "Linux Terminal (Host)",
                    (char *)NULL);
             _exit(127);
-        } else if (strcmp(app, "browser") == 0 || strcmp(app, "falkon") == 0 || app[0] == '\0') {
-            const char *start_url = (url && url[0]) ? url : "https://en.wikipedia.org/wiki/Windows_98";
-            /* Drop --no-remote while keeping per-slot --profile so portal-open can open
-             * new tabs inside an existing Falkon instance AND allow multiple separate windows! */
-            execlp("falkon", "falkon",
-                   "--profile", prof_name,
-                   start_url,
-                   (char *)NULL);
-            _exit(127);
+        } else if (is_browser) {
+            if (s->browser_is_falkon) {
+                const char *start_url = (url && url[0]) ? url : "https://en.wikipedia.org/wiki/Windows_98";
+                /* Drop --no-remote while keeping per-slot --profile so portal-open can open
+                 * new tabs inside an existing Falkon instance AND allow multiple separate windows! */
+                execlp("falkon", "falkon",
+                       "--profile", s->browser_profile,
+                       start_url,
+                       (char *)NULL);
+                _exit(127);
+            } else {
+                const char *cbin = find_chromium_bin();
+                if (!cbin) cbin = "chromium";
+                char udd_arg[600];
+                snprintf(udd_arg, sizeof(udd_arg), "--user-data-dir=%s", s->browser_profile);
+                const char *argv[16];
+                int n = 0;
+                argv[n++] = cbin;
+                argv[n++] = "--ozone-platform=x11";
+                argv[n++] = "--no-first-run";
+                argv[n++] = "--no-default-browser-check";
+                if (!hw_gpu) {
+                    argv[n++] = "--disable-gpu";
+                    argv[n++] = "--disable-gpu-compositing";
+                    argv[n++] = "--disable-dev-shm-usage";
+                }
+                argv[n++] = udd_arg;
+                if (url && url[0]) {
+                    argv[n++] = url;
+                }
+                argv[n] = NULL;
+                execvp(cbin, (char *const *)argv);
+                _exit(127);
+            }
         } else if (strcmp(app, "discord") == 0) {
             execlp("discord-portal", "discord-portal", (char *)NULL);
             _exit(127);
@@ -5423,7 +5492,34 @@ static void handle_broker_client(session_t *s, int cfd) {
                 }
                 int dn = open("/dev/null", O_RDWR);
                 if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
-                execlp("falkon", "falkon", "--profile", s->falkon_profile, url, (char *)NULL);
+                if (s->browser_is_falkon) {
+                    execlp("falkon", "falkon", "--profile", s->browser_profile, url, (char *)NULL);
+                } else {
+                    const char *cbin = find_chromium_bin();
+                    if (!cbin) cbin = "chromium";
+                    char udd_arg[600];
+                    snprintf(udd_arg, sizeof(udd_arg), "--user-data-dir=%s", s->browser_profile);
+                    if (s->use_stage3) {
+                        execlp(cbin, cbin,
+                               "--ozone-platform=x11",
+                               "--no-first-run",
+                               "--no-default-browser-check",
+                               udd_arg,
+                               url,
+                               (char *)NULL);
+                    } else {
+                        execlp(cbin, cbin,
+                               "--ozone-platform=x11",
+                               "--no-first-run",
+                               "--no-default-browser-check",
+                               "--disable-gpu",
+                               "--disable-gpu-compositing",
+                               "--disable-dev-shm-usage",
+                               udd_arg,
+                               url,
+                               (char *)NULL);
+                    }
+                }
                 _exit(127);
             }
         }
@@ -5450,9 +5546,36 @@ static void handle_broker_client(session_t *s, int cfd) {
 
 static void setup_session_broker(session_t *s, const char *app_name) {
     s->broker_fd = -1;
-    if (strcmp(app_name, "falkon") == 0 || app_name[0] == '\0') snprintf(s->app_norm, sizeof(s->app_norm), "browser");
-    else snprintf(s->app_norm, sizeof(s->app_norm), "%s", app_name);
-    snprintf(s->falkon_profile, sizeof(s->falkon_profile), "portal98_%d", s->slot_idx);
+    s->browser_is_falkon = 0;
+    s->browser_profile[0] = '\0';
+    if (is_browser_app_name(app_name)) {
+        snprintf(s->app_norm, sizeof(s->app_norm), "browser");
+        int want_falkon = (app_name && strcmp(app_name, "falkon") == 0);
+        if (want_falkon || find_chromium_bin() == NULL) {
+            s->browser_is_falkon = 1;
+            snprintf(s->browser_profile, sizeof(s->browser_profile), "portal98_%d", s->slot_idx);
+        } else {
+            const char *home = getenv("HOME");
+            if (!home || !home[0]) home = "/tmp";
+            char def_dir[512];
+            snprintf(def_dir, sizeof(def_dir), "%s/.config/chromium", home);
+            if (!chromium_profile_in_use(def_dir)) {
+                snprintf(s->browser_profile, sizeof(s->browser_profile), "%s", def_dir);
+            } else {
+                char base[512];
+                snprintf(base, sizeof(base), "%s/.config", home);
+                mkdir(base, 0700);
+                snprintf(base, sizeof(base), "%s/.config/chromium-portal98", home);
+                mkdir(base, 0700);
+                snprintf(s->browser_profile, sizeof(s->browser_profile),
+                         "%s/.config/chromium-portal98/slot_%d", home, s->slot_idx);
+                mkdir(s->browser_profile, 0700);
+            }
+        }
+    } else {
+        snprintf(s->app_norm, sizeof(s->app_norm), "%s", app_name);
+        snprintf(s->browser_profile, sizeof(s->browser_profile), "portal98_%d", s->slot_idx);
+    }
     snprintf(s->broker_sock_path, sizeof(s->broker_sock_path), "/run/win98-appliance/portal-slot-%d.sock", s->slot_idx);
     snprintf(s->broker_info_path, sizeof(s->broker_info_path), "/run/win98-appliance/portal-slot-%d.info", s->slot_idx);
 
@@ -5469,8 +5592,9 @@ static void setup_session_broker(session_t *s, const char *app_name) {
             s->broker_fd = fd;
             FILE *f = fopen(s->broker_info_path, "w");
             if (f) {
-                fprintf(f, "app=%s\ndisp=%s\nprofile=%s\npid=%d\n",
-                        s->app_norm, s->disp_str, s->falkon_profile, (int)getpid());
+                fprintf(f, "app=%s\ndisp=%s\nprofile=%s\nbrowser=%s\npid=%d\n",
+                        s->app_norm, s->disp_str, s->browser_profile,
+                        s->browser_is_falkon ? "falkon" : "chromium", (int)getpid());
                 fclose(f);
                 chmod(s->broker_info_path, 0644);
             }
@@ -6240,7 +6364,7 @@ static void run_session(int client_fd, int slot) {
 
     /* Launch requested Linux application (full HW GPU accel in Stage-3!) */
     setup_session_broker(&s, hello.app);
-    s.app_pid = launch_linux_app(s.disp_str, slot, s.use_stage3, hello.app, hello.url);
+    s.app_pid = launch_linux_app(&s, hello.app, hello.url);
     fprintf(stderr, "[portal:%d] Launched app pid=%d on %s (hw_gpu=%d screen=%ux%u evdev=%d xshape=%d xsync=%d)\n",
             s.disp_num, (int)s.app_pid, s.disp_str, s.use_stage3,
             (unsigned)s.screen_w, (unsigned)s.screen_h, s.evdev_keymap_ok,

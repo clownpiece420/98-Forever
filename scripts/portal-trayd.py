@@ -1745,7 +1745,7 @@ class PortalTrayDaemon:
             try:
                 txt = open(info_p, "r", encoding="utf-8", errors="ignore").read().lower()
                 if hint and (hint in txt or ("falkon" in hint and "browser" in txt)
-                             or ("chromium" in hint and "chromium" in txt)
+                             or ("chromium" in hint and ("browser" in txt or "chromium" in txt))
                              or ("discord" in hint and "discord" in txt)):
                     send_unix_cmd(info_p[:-5] + ".sock", "RAISE\n", timeout=1.5)
                     return

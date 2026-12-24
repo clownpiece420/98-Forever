@@ -18,7 +18,7 @@ WIN98_RUNTIME_PKGS=(
   libx11-6 libxext6 libxtst6 libxfixes3 libxrender1 libxrandr2 libxi6 libxcursor1
   libxcb1 libxcb-present0 libdrm2 libpng16-16t64 zlib1g libfuse3-4
   pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils
-  xterm falkon qt6-svg-plugins adwaita-icon-theme
+  xterm chromium adwaita-icon-theme
   fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
   samba socat novnc websockify python3 fuse3 xdg-utils librsvg2-2 libcairo2 usbutils
   dosfstools mtools xorriso cabextract
