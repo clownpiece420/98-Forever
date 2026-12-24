@@ -1,14 +1,14 @@
 # Proprietary OS media, VM disks, appliance outputs & dev logs
-isos/
-images/
-appliance/out/
-appliance/ssh/
-logs/
-shared/
-benchmarks/
-refs/
-toolchain/
-deploy/
+/isos/
+/images/
+/appliance/out/
+/appliance/ssh/
+/logs/
+/shared/
+/benchmarks/
+/refs/
+/toolchain/
+/deploy/
 
 # Compiled guest & host binaries / intermediates
 *.o
