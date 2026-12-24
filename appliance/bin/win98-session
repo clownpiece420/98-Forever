@@ -535,18 +535,22 @@ if [ -x /usr/local/bin/win98-kiosk-fullscreen ]; then
 fi
 "$@"
 RC=$?
+printf '%s\n' "${RC}" > "${WIN98_RC_FILE:-/run/win98-appliance/qemu.rc}"
 [ -n "${FSPID}" ] && kill "${FSPID}" 2>/dev/null || true
 exit "${RC}"
 XSETUPEOF
         chmod +x "${RUN_DIR}/xinitrc"
+        rm -f "${RUN_DIR}/qemu.rc"
         set +e
         if [[ "${WIN98_DEBUG}" == "1" ]]; then
-          xinit "${RUN_DIR}/xinitrc" "${SETUP_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp 2>&1 | tee -a "${WIN98_LOG_DIR}/xorg-setup.log"
+          WIN98_RC_FILE="${RUN_DIR}/qemu.rc" xinit "${RUN_DIR}/xinitrc" "${SETUP_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp 2>&1 | tee -a "${WIN98_LOG_DIR}/xorg-setup.log"
           SETUP_RC=${PIPESTATUS[0]}
         else
-          xinit "${RUN_DIR}/xinitrc" "${SETUP_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >>"${WIN98_LOG_DIR}/xorg-setup.log" 2>&1
+          WIN98_RC_FILE="${RUN_DIR}/qemu.rc" xinit "${RUN_DIR}/xinitrc" "${SETUP_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >>"${WIN98_LOG_DIR}/xorg-setup.log" 2>&1
           SETUP_RC=$?
         fi
+        [[ -r "${RUN_DIR}/qemu.rc" ]] && SETUP_RC="$(cat "${RUN_DIR}/qemu.rc" 2>/dev/null || echo "${SETUP_RC}")"
+        rm -f "${RUN_DIR}/qemu.rc"
         set -e
       else
         SETUP_VNC_DISP="$(( WIN98_VNC_PORT - 5900 ))"
@@ -807,42 +811,51 @@ if [[ "${EFFECTIVE_MODE}" == "auto" ]]; then
   fi
 fi
 
-# Choose kiosk backend (Xorg+Openbox is rock-solid on NVIDIA/nouveau/fbdev; Cage Wayland shines on Intel/AMD/VirtIO)
+# Choose kiosk backend (Xorg is rock-solid on NVIDIA/nouveau/2D-only GPUs with no render node; Cage shines on Intel/AMD/VirtIO)
 KIOSK_BACKEND="${WIN98_KIOSK_BACKEND}"
 if [[ "${KIOSK_BACKEND}" == "auto" ]]; then
-  case "${GPU_DRIVER}" in
-    nvidia|nouveau|simpledrm|fbdev|efifb|vesafb)
-      if command -v xinit >/dev/null 2>&1; then
-        KIOSK_BACKEND="xorg"
-      else
-        KIOSK_BACKEND="cage"
-      fi
-      ;;
-    *)
-      if command -v cage >/dev/null 2>&1; then
-        KIOSK_BACKEND="cage"
-      else
-        KIOSK_BACKEND="xorg"
-      fi
-      ;;
-  esac
+  if [[ -z "${RENDER_NODE}" ]]; then
+    if command -v xinit >/dev/null 2>&1; then
+      KIOSK_BACKEND="xorg"
+    else
+      KIOSK_BACKEND="cage"
+    fi
+  else
+    case "${GPU_DRIVER}" in
+      nvidia|nouveau|simpledrm|fbdev|efifb|vesafb|qxl|bochs-drm|cirrus)
+        if command -v xinit >/dev/null 2>&1; then
+          KIOSK_BACKEND="xorg"
+        else
+          KIOSK_BACKEND="cage"
+        fi
+        ;;
+      *)
+        if command -v cage >/dev/null 2>&1; then
+          KIOSK_BACKEND="cage"
+        else
+          KIOSK_BACKEND="xorg"
+        fi
+        ;;
+    esac
+  fi
 fi
 
-# Determine effective VirGL GL mode
+# Determine effective VirGL GL mode (requires a real /dev/dri/renderD* node for QEMU EGL!)
 USE_VIRGL_GL=1
 if [[ "${WIN98_GL_MODE}" == "off" ]]; then
   USE_VIRGL_GL=0
+elif [[ -z "${RENDER_NODE}" ]]; then
+  # Any 2D-only / VM GPU without /dev/dri/renderD* (qxl, simpledrm, fbdev, bochs, etc.)
+  # cannot initialize QEMU EGL/VirGL — cleanly run 2D Stage-2 GTK + IVSHMEM!
+  USE_VIRGL_GL=0
+  RENDER_KIND="none"
 elif [[ "${WIN98_GL_MODE}" == "sw" ]]; then
   USE_VIRGL_GL=1
   export LIBGL_ALWAYS_SOFTWARE=1
   RENDER_KIND="sw"
 elif [[ "${GPU_DRIVER}" == "simpledrm" || "${GPU_DRIVER}" == "fbdev" || "${GPU_DRIVER}" == "none" ]]; then
-  if [[ -n "${RENDER_NODE}" ]]; then
-    export LIBGL_ALWAYS_SOFTWARE=1
-    RENDER_KIND="sw"
-  else
-    USE_VIRGL_GL=0
-  fi
+  export LIBGL_ALWAYS_SOFTWARE=1
+  RENDER_KIND="sw"
 elif [[ "${RENDER_KIND}" == "sw" ]]; then
   export LIBGL_ALWAYS_SOFTWARE=1
 fi
@@ -854,7 +867,7 @@ fi
 
 # Determine whether Stage-3 GPU-to-GPU Zero-Copy DMA-BUF Chroma-Key Compositor should run
 USE_STAGE3=0
-if [[ "${EFFECTIVE_MODE}" == "kiosk" && "${USE_VIRGL_GL}" == "1" && "${WIN98_STAGE3}" != "0" ]]; then
+if [[ "${EFFECTIVE_MODE}" == "kiosk" && "${USE_VIRGL_GL}" == "1" && -n "${RENDER_NODE}" && "${WIN98_STAGE3}" != "0" ]]; then
   if [[ -x /usr/local/bin/win98-compositor ]] && command -v dbus-daemon >/dev/null 2>&1 && command -v xinit >/dev/null 2>&1; then
     USE_STAGE3=1
     KIOSK_BACKEND="xorg"
@@ -1158,12 +1171,16 @@ elif command -v openbox >/dev/null 2>&1; then
 fi
 "$@"
 RC=$?
+printf '%s\n' "${RC}" > "${WIN98_RC_FILE:-/run/win98-appliance/qemu.rc}"
 [ -n "${FSPID}" ] && kill "${FSPID}" 2>/dev/null || true
 exit "${RC}"
 XEOF
   chmod +x "${RUN_DIR}/xinitrc"
-  xinit "${RUN_DIR}/xinitrc" "${QEMU_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >"${WIN98_LOG_DIR}/xorg-kiosk.log" 2>&1
+  rm -f "${RUN_DIR}/qemu.rc"
+  WIN98_RC_FILE="${RUN_DIR}/qemu.rc" xinit "${RUN_DIR}/xinitrc" "${QEMU_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >"${WIN98_LOG_DIR}/xorg-kiosk.log" 2>&1
   rc=$?
+  [[ -r "${RUN_DIR}/qemu.rc" ]] && rc="$(cat "${RUN_DIR}/qemu.rc" 2>/dev/null || echo "${rc}")"
+  rm -f "${RUN_DIR}/qemu.rc"
   return "${rc}"
 }
 
@@ -1244,20 +1261,25 @@ done
 if ! kill -0 "\${QPID}" 2>/dev/null; then
   wait "\${QPID}"
   QRC=\$?
+  printf '%s\n' "\${QRC}" > "${RUN_DIR}/qemu.rc"
   kill "\${CPID}" 2>/dev/null || true
   wait "\${CPID}" 2>/dev/null || true
   exit "\${QRC}"
 else
   wait "\${CPID}"
   CRC=\$?
+  printf '%s\n' "\${CRC:-1}" > "${RUN_DIR}/qemu.rc"
   kill "\${QPID}" 2>/dev/null || true
   wait "\${QPID}" 2>/dev/null || true
   exit "\${CRC:-1}"
 fi
 XEOF
   chmod +x "${RUN_DIR}/xinitrc"
+  rm -f "${RUN_DIR}/qemu.rc"
   xinit "${RUN_DIR}/xinitrc" "${QEMU_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >"${WIN98_LOG_DIR}/xorg-kiosk.log" 2>&1
   rc=$?
+  [[ -r "${RUN_DIR}/qemu.rc" ]] && rc="$(cat "${RUN_DIR}/qemu.rc" 2>/dev/null || echo "${rc}")"
+  rm -f "${RUN_DIR}/qemu.rc"
   return "${rc}"
 }
 
@@ -1390,7 +1412,7 @@ if [[ -n "${ACT_FILE}" ]]; then
   fi
 fi
 
-if [[ "${QEMU_RC}" -eq 0 && "${WIN98_AUTO_POWEROFF}" == "1" ]]; then
+if [[ "${QEMU_RC}" -eq 0 && "${WIN98_AUTO_POWEROFF}" == "1" && $(( $(date +%s) - T_START )) -ge 8 ]]; then
   log "Windows 98 SE shut down -> powering off Debian micro-host..."
   systemctl poweroff 2>/dev/null || poweroff 2>/dev/null || true
 fi

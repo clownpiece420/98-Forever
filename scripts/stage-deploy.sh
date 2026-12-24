@@ -52,6 +52,25 @@ cp "${LAB_ROOT}/drivers/portal98/portal98.exe" \
    "${DEPLOY}/portal98/"
 cp "${LAB_ROOT}/drivers/portal98/virtio98.exe" "${DEPLOY}/VIRTIO98.EXE"
 
+# Also place a flat copy of all 6 INF driver sets directly at deploy/ root (C:\DRIVERS\)
+# so Windows 98 SE Device Manager ("Specify a location" does not recurse subdirectories!)
+# can install every single Pure-VirtIO driver from C:\DRIVERS without hunting subfolders!
+cp "${LAB_ROOT}/drivers/vioscsi9x/vioscsi9.inf" \
+   "${LAB_ROOT}/drivers/vioscsi9x/vioscsi9.mpd" \
+   "${LAB_ROOT}/drivers/vionet9x/vionet9.inf" \
+   "${LAB_ROOT}/drivers/vionet9x/vionet9.sys" \
+   "${LAB_ROOT}/drivers/viogpu9x/viogpu9.inf" \
+   "${LAB_ROOT}/drivers/viogpu9x/viogpu9.vxd" \
+   "${LAB_ROOT}/drivers/viogpu9x/viogpu9.drv" \
+   "${LAB_ROOT}/drivers/viogpu9x/viogpudd.dll" \
+   "${LAB_ROOT}/drivers/viosnd9x/viosnd9.inf" \
+   "${LAB_ROOT}/drivers/viosnd9x/viosnd9.vxd" \
+   "${LAB_ROOT}/drivers/viosnd9x/viosnd9.drv" \
+   "${LAB_ROOT}/drivers/viofs9x/viofs9.inf" \
+   "${LAB_ROOT}/drivers/viofs9x/viofs9.vxd" \
+   "${LAB_ROOT}/drivers/portal98/vioportal.inf" \
+   "${DEPLOY}/"
+
 if [[ -f "${DEPLOY}/patcher9x/patcher9x-boot.ima" ]]; then
   echo "[ok] Including staged JHRobotics/patcher9x (MIT) in deploy/"
 fi

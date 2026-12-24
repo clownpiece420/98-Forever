@@ -553,7 +553,10 @@ static void probe_all(app_state_t *st) {
     }
 
     /* 5. VirtIO-9P (L:\) */
-    HANDLE hFs = CreateFileA("\\\\.\\VIOFS9", 0, 0, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE hFs = CreateFileA("\\\\.\\VIOFS9", 0, 0, NULL, 0, 0, NULL);
+    if (hFs == INVALID_HANDLE_VALUE) {
+        hFs = CreateFileA("\\\\.\\VIOFS9.VXD", 0, 0, NULL, 0, 0, NULL);
+    }
     if (hFs != INVALID_HANDLE_VALUE) {
         st->fs_vxd_ok = 1;
         CloseHandle(hFs);
@@ -587,11 +590,19 @@ static void probe_all(app_state_t *st) {
     }
 
     /* 7. Seamless Mouse (vmmous9) */
-    HANDLE hMou = CreateFileA("\\\\.\\VMMOUS9", 0, 0, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE hMou = CreateFileA("\\\\.\\VMMOUS9.VXD", 0, 0, NULL, 0, 0, NULL);
+    if (hMou == INVALID_HANDLE_VALUE) {
+        hMou = CreateFileA("\\\\.\\VMMOUS9", 0, 0, NULL, 0, 0, NULL);
+    }
     int mou_vxd = 0;
     if (hMou != INVALID_HANDLE_VALUE) {
         mou_vxd = 1;
         CloseHandle(hMou);
+    }
+    HANDLE hMouD = OpenMutexA(SYNCHRONIZE, FALSE, "VMMOUS9D_SINGLETON");
+    if (hMouD) {
+        mou_vxd = 1;
+        CloseHandle(hMouD);
     }
     int mou_files = file_exists("C:\\WINDOWS\\SYSTEM\\VMMOUS9.VXD") &&
                     file_exists("C:\\WINDOWS\\SYSTEM\\VMMOUS9D.EXE");

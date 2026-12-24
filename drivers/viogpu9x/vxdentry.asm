@@ -462,6 +462,19 @@ _cpu_pause PROC NEAR
 _cpu_pause ENDP
 
     ALIGN 16
+PUBLIC _vmm_GetDDB
+_vmm_GetDDB PROC NEAR
+    push edi
+    mov  eax, dword ptr [esp+8]     ; Device_ID (0 = lookup by 8-byte name)
+    mov  edi, dword ptr [esp+12]    ; pointer to 8-byte DDB name
+    int  20h
+    dd   00010146h                  ; VMM Get_DDB -> ECX = DDB ptr (0 if not found)
+    mov  eax, ecx
+    pop  edi
+    ret
+_vmm_GetDDB ENDP
+
+    ALIGN 16
 PUBLIC _cpu_mb
 _cpu_mb PROC NEAR
     lock add dword ptr [esp], 0

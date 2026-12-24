@@ -24,6 +24,7 @@ vionet9.sys=1
 
 [VIONET.ndi]
 AddReg=VIONET.ndi.reg
+CopyFiles=VIONET.CopyFiles
 
 [VIONET.ndi.reg]
 HKR,Ndi,DeviceID,,"PCI\VEN_1AF4&DEV_1000"

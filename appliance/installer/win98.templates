@@ -31,12 +31,13 @@ Template: win98/media_choice
 Type: select
 Choices: ${CHOICES}
 Description: Windows 98 SE installation media (.iso, physical CD, or .qcow2):
- Select a detected Windows 98 SE ISO, physical CD/DVD drive (retail or
- bootable OEM CDs supported), or VirtIO-ready qcow2 disk image; enter a
- path/URL; or skip to provide it after reboot.
+ Select a detected original Microsoft Windows 98 SE Full ISO, physical CD/DVD
+ drive (original Retail Full or bootable OEM Full CDs supported), or a
+ VirtIO-ready qcow2 disk image; enter a path/URL; or skip to provide after reboot.
  .
- Because Microsoft Windows 98 SE is proprietary, this installer ships only
- open-source Pure-VirtIO guest drivers (deploy.iso) and no Windows files.
+ Only original, unmodified Microsoft Windows 98 Second Edition Full CDs/ISOs
+ are supported (custom, slipstreamed, vendor-recovery, Upgrade, or First
+ Edition ISOs are out of scope). No Windows files are bundled in this installer.
 
 Template: win98/media_custom
 Type: string
@@ -49,8 +50,9 @@ Description: Path, optical drive (/dev/sr0), or HTTP/HTTPS URL to Windows 98 SE 
 Template: win98/cdrom_insert
 Type: note
 Description: Insert your physical Windows 98 SE CD-ROM into ${CDDEV}
- Place your Windows 98 Second Edition CD-ROM (retail or bootable OEM CDs
- supported) into ${CDDEV}, wait a few seconds for the drive to spin up,
+ Place your original Microsoft Windows 98 Second Edition Full CD-ROM
+ (Retail Full or bootable OEM Full; custom/slipstreamed/Upgrade/FE discs are
+ out of scope) into ${CDDEV}, wait a few seconds for the drive to spin up,
  and select Continue to read the disc.
  .
  The disc will be copied cleanly to the host SSD and pre-staged onto C:\WIN98\

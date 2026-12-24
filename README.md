@@ -30,7 +30,7 @@ Boot directly into **Windows 98 SE (`4.10.2222A`)** on modern bare-metal x86_64 
 
 ## Quick Start
 
-> **Legal Note:** Microsoft Windows 98 SE is proprietary software and is **not** included in this repository or in public appliance ISOs. Bring your own Windows 98 SE media (**retail or bootable CDs**, ISOs, or a pre-installed `win98.qcow2`).
+> **Media & Legal Note:** Microsoft Windows 98 SE is proprietary software and is **not** included in this repository or in public appliance ISOs. Bring your own **original, unmodified Microsoft Windows 98 Second Edition Full** media (Retail Full or bootable OEM Full CDs/ISOs — custom, slipstreamed, Upgrade, or First Edition ISOs are out of scope) or a pre-installed `win98.qcow2`.
 
 ### Option 1 (Primary): Bare-Metal Debian 13 Installer ISO (`d-i`)
 

@@ -17,7 +17,7 @@ A minimal, hardware-agnostic **Debian 13 (`trixie`) Stable** micro-host that boo
 
 ## Option 1 (Primary): Official Debian 13 Installer ISO (`d-i`)
 
-Uses the genuine **Debian 13 (`trixie`) Installer** (Graphical & Text, full partitioning, LUKS/LVM, UEFI/BIOS, Wi-Fi, and locale/user setup) with a native `debconf` Win98 Appliance section for **guest disk size**, **Win98SE media** (auto-scanning attached USB/drives and physical CD/DVD drives — **retail or bootable Windows 98 SE CDs & ISOs are supported**), **guest RAM**, **auto-detected NVIDIA driver**, **kiosk/headless mode**, and **MIT `patcher9x`**.
+Uses the genuine **Debian 13 (`trixie`) Installer** (Graphical & Text, full partitioning, LUKS/LVM, UEFI/BIOS, Wi-Fi, and locale/user setup) with a native `debconf` Win98 Appliance section for **guest disk size**, **Win98SE media** (auto-scanning attached USB/drives and physical CD/DVD drives — **original, unmodified Microsoft Windows 98 SE Full Retail or bootable OEM CDs/ISOs are supported**; custom/slipstreamed/Upgrade/FE ISOs are out of scope), **guest RAM**, **auto-detected NVIDIA driver**, **kiosk/headless mode**, and **MIT `patcher9x`**.
 
 ```bash
 # 1. Build the Debian 13 ABI-matched .deb package (includes Stage-3 stack + deploy.iso + MIT patcher9x):

@@ -3861,7 +3861,20 @@ void __cdecl viogpu_pm_api(u32 vm, client_reg_struc_t *crs) {
         crs->Client_EDX = g_gpu.cur_stride;
         break;
 
-    case VIOGPU_PM_GET_CURSOR_BUF:
+    case VIOGPU_PM_GET_CURSOR_BUF: {
+        /* Gate hardware cursorq on VirGL 3D (Stage-3) OR VMMOUS9 (absolute pointer).
+         * In 2D Setup Mode before VMMOUS9 is installed, QEMU -display gtk hides the
+         * cursor while grabbed in relative PS/2 mode; returning CF=1 keeps viogpu9.drv
+         * on its built-in DIBENG software cursor (100% visible during setup!). */
+        static const char k_vmmous_nul[8] = {'V','M','M','O','U','S','9','\0'};
+        static const char k_vmmous_spc[8] = {'V','M','M','O','U','S','9',' '};
+        if (g_gpu.num_capsets == 0u &&
+            vmm_GetDDB(0u, k_vmmous_nul) == 0u &&
+            vmm_GetDDB(0u, k_vmmous_spc) == 0u) {
+            dbg_str("[viogpu9] 2D relative-mouse mode (no VirGL/VMMOUS9) -> DIBENG SW cursor\r\n");
+            crs->Client_EFlags |= 1UL;
+            break;
+        }
         if (viogpu_ensure_cursor_res() == 0 && g_gpu.cur_fb != 0) {
             crs->Client_EAX = (u32)g_gpu.cur_fb;
             crs->Client_ECX = 64u * 64u * 4u;
@@ -3869,6 +3882,7 @@ void __cdecl viogpu_pm_api(u32 vm, client_reg_struc_t *crs) {
             crs->Client_EFlags |= 1UL;
         }
         break;
+    }
 
     case VIOGPU_PM_GET_DDRAW_MEM: {
         if (!g_gpu.dd_shm_lin) {

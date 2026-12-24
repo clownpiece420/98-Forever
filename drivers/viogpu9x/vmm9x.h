@@ -135,6 +135,7 @@ extern u32  __cdecl vmm_PageDecommit(u32 LinPgNum, u32 nPages, u32 flags);
 extern u32  __cdecl vmm_PageCommitPhys(u32 LinPgNum, u32 nPages, u32 PhysPgNum, u32 flags);
 extern u32  __cdecl vmm_GetSystemTime(void);
 extern u32  __cdecl vmm_GetVmmReenterCount(void);
+extern u32  __cdecl vmm_GetDDB(u32 dev_id, const char *name8);
 extern u32  __cdecl vmm_SetGlobalTimeOut(u32 ms, u32 refdata, u32 callback);
 extern void __cdecl vmm_CancelTimeOut(u32 handle);
 extern void __cdecl viogpu_flush_timer_cb(void);
