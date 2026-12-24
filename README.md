@@ -73,6 +73,9 @@ Authentic Microsoft DirectX DLLs (`ddraw.dll`, `d3dim700.dll`, `d3d8.dll`) run d
 
 ## Quick Start
 
+> [!IMPORTANT]
+> **Run on real hardware, not inside a VM:** Installing or running this inside another virtual machine is extremely painful due to legacy PIO emulation and nested VM exits. It is best experienced on decently modern bare-metal x86_64 hardware with virtualization support (VT-x / AMD-V). Developed and tuned on a dual-core Celeron, though a **quad-core CPU and 8 GB+ RAM** are recommended.
+
 > **Media & Legal Note:** Microsoft Windows 98 SE is proprietary and is **not** included in this repository or any builds. Bring your own **original, unmodified Microsoft Windows 98 Second Edition Full** CD/ISO (Retail Full or bootable OEM Full — custom, slipstreamed, Upgrade, or First Edition ISOs are out of scope).
 
 ```bash
