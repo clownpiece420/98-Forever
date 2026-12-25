@@ -234,6 +234,9 @@ done
 
 useradd -m -d /var/lib/win98 -s /bin/bash -G kvm,video,render,audio,input,plugdev,netdev,sudo win98
 if [[ "${DEV_DEBUG}" == "1" ]]; then
+  echo "======================================================================" >&2
+  echo " WARNING: --dev-debug ENABLED (WEAK DEFAULT PASSWORDS — DO NOT SHIP!)" >&2
+  echo "======================================================================" >&2
   echo "root:win98" | chpasswd
   echo "win98:win98" | chpasswd
 elif [[ -n "${ADMIN_PASS}" ]]; then
@@ -243,7 +246,21 @@ else
   passwd -l root
   passwd -l win98
 fi
-echo "win98 ALL=(ALL) NOPASSWD: /usr/local/bin/win98-ctl, /bin/systemctl" > /etc/sudoers.d/win98-appliance
+cat > /etc/sudoers.d/win98-appliance <<'SUDOEOF'
+# Strictly scoped privilege list for the unprivileged 'win98' service account
+win98 ALL=(root) NOPASSWD: \
+  /usr/local/bin/win98-ctl finish-install --no-start, \
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \
+  /bin/systemctl poweroff, \
+  /bin/systemctl reboot, \
+  /bin/systemctl restart win98-appliance.service, \
+  /usr/bin/systemctl poweroff, \
+  /usr/bin/systemctl reboot, \
+  /usr/bin/systemctl restart win98-appliance.service
+SUDOEOF
 chmod 440 /etc/sudoers.d/win98-appliance
 
 WIN98_UID="$(id -u win98)"
@@ -251,9 +268,10 @@ sed -i "s|XDG_RUNTIME_DIR=/run/user/1000|XDG_RUNTIME_DIR=/run/user/${WIN98_UID}|
   /etc/systemd/system/win98-appliance.service
 
 mkdir -p /var/lib/win98/shared/Downloads /var/lib/win98/Downloads /var/lib/win98/Documents \
-         /var/lib/win98/Pictures /var/lib/win98/Desktop /mnt/win98/C \
+         /var/lib/win98/Pictures /var/lib/win98/Desktop /var/lib/win98-disks/isos /mnt/win98/C \
          /var/log/win98-appliance /run/win98-appliance
-chown -R win98:win98 /var/lib/win98 /mnt/win98/C /var/log/win98-appliance
+chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /mnt/win98/C /var/log/win98-appliance
+chmod 750 /var/lib/win98-disks
 
 cat > /etc/default/grub <<'GRUBCFG'
 GRUB_DEFAULT=0
@@ -292,10 +310,12 @@ elif [[ -f "${LAB_ROOT}/images/deploy.iso" ]]; then
 fi
 
 if [[ -n "${SRC_DISK}" ]]; then
-  cp "${SRC_DISK}" "${MNT}/var/lib/win98/win98-golden.qcow2.bak"
-  chmod 444 "${MNT}/var/lib/win98/win98-golden.qcow2.bak"
-  (cd "${MNT}/var/lib/win98" && qemu-img create -f qcow2 -b win98-golden.qcow2.bak -F qcow2 win98.qcow2 >/dev/null)
-  chroot "${MNT}" chown -R win98:win98 /var/lib/win98
+  mkdir -p "${MNT}/var/lib/win98-disks"
+  chmod 750 "${MNT}/var/lib/win98-disks"
+  cp "${SRC_DISK}" "${MNT}/var/lib/win98-disks/win98-golden.qcow2.bak"
+  chmod 444 "${MNT}/var/lib/win98-disks/win98-golden.qcow2.bak"
+  (cd "${MNT}/var/lib/win98-disks" && qemu-img create -f qcow2 -b win98-golden.qcow2.bak -F qcow2 win98.qcow2 >/dev/null)
+  chroot "${MNT}" chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks
   echo "Staged immutable golden image + COW working disk inside appliance."
 else
   echo "Built clean BYO-Win98 appliance image (no proprietary Windows image embedded)."

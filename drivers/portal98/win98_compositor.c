@@ -9024,7 +9024,7 @@ static bool init_ctrl_socket(compositor_t *c) {
         close(fd);
         return false;
     }
-    chmod(c->ctrl_sock_path, 0666);
+    chmod(c->ctrl_sock_path, 0660);
     if (listen(fd, 16) != 0) {
         perror("listen(ctrl)");
         close(fd);

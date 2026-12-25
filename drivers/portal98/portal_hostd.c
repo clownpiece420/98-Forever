@@ -89,7 +89,7 @@ static void init_portal_ivshm(void) {
     }
     if (strcmp(path, "none") == 0) return;
 
-    int fd = open(path, O_RDWR | O_CREAT, 0666);
+    int fd = open(path, O_RDWR | O_CREAT, 0660);
     if (fd < 0) {
         fprintf(stderr, "[portal-hostd] WARN: cannot open IVSHMEM %s: %s (Stage-1 TCP fallback)\n",
                 path, strerror(errno));
@@ -5588,7 +5588,7 @@ static void setup_session_broker(session_t *s, const char *app_name) {
         snprintf(su.sun_path, sizeof(su.sun_path), "%.*s",
                  (int)(sizeof(su.sun_path) - 1), s->broker_sock_path);
         if (bind(fd, (struct sockaddr *)&su, sizeof(su)) == 0 && listen(fd, 4) == 0) {
-            chmod(s->broker_sock_path, 0666);
+            chmod(s->broker_sock_path, 0660);
             s->broker_fd = fd;
             FILE *f = fopen(s->broker_info_path, "w");
             if (f) {

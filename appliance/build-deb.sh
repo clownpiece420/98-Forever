@@ -238,12 +238,13 @@ case "$1" in
              /var/lib/win98/Documents \
              /var/lib/win98/Pictures \
              /var/lib/win98/Desktop \
-             /var/lib/win98/isos \
+             /var/lib/win98-disks/isos \
              /mnt/win98/C \
              /var/log/win98-appliance \
              /run/win98-appliance \
              /usr/share/win98-appliance
-    chown -R win98:win98 /var/lib/win98 /mnt/win98/C /var/log/win98-appliance
+    chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /mnt/win98/C /var/log/win98-appliance
+    chmod 750 /var/lib/win98-disks
 
     if [ -f /etc/systemd/system/win98-appliance.service ]; then
       sed -i "s|XDG_RUNTIME_DIR=/run/user/[0-9]*|XDG_RUNTIME_DIR=/run/user/${WIN98_UID}|g" \
@@ -252,7 +253,19 @@ case "$1" in
 
     mkdir -p /etc/sudoers.d
     cat > /etc/sudoers.d/win98-appliance <<'SUDOEOF'
-win98 ALL=(ALL) NOPASSWD: /usr/local/bin/win98-ctl, /bin/systemctl
+# Strictly scoped privilege list for the unprivileged 'win98' service account
+win98 ALL=(root) NOPASSWD: \
+  /usr/local/bin/win98-ctl finish-install --no-start, \
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \
+  /bin/systemctl poweroff, \
+  /bin/systemctl reboot, \
+  /bin/systemctl restart win98-appliance.service, \
+  /usr/bin/systemctl poweroff, \
+  /usr/bin/systemctl reboot, \
+  /usr/bin/systemctl restart win98-appliance.service
 SUDOEOF
     chmod 440 /etc/sudoers.d/win98-appliance
 

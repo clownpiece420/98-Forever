@@ -507,7 +507,8 @@ if [ -n "${ADMIN_USER}" ]; then
 fi
 
 step_info "Staging Windows 98 SE virtual disk (${DISK_SIZE}) & media"
-mkdir -p /target/var/lib/win98/isos /target/var/lib/win98/shared
+mkdir -p /target/var/lib/win98-disks/isos /target/var/lib/win98/shared
+chmod 750 /target/var/lib/win98-disks
 
 STAGE_MEDIA_OK=0
 IS_QCOW2=0
@@ -517,17 +518,17 @@ esac
 
 if [ "${MEDIA_KIND}" = "local" ] && [ -f "${MEDIA_SRC}" ]; then
   if [ "${IS_QCOW2}" = "1" ]; then
-    cp "${MEDIA_SRC}" /target/var/lib/win98/win98-golden.qcow2.bak && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC}"
+    cp "${MEDIA_SRC}" /target/var/lib/win98-disks/win98-golden.qcow2.bak && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC}"
   else
-    cp "${MEDIA_SRC}" /target/var/lib/win98/isos/win98se.iso && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC}"
+    cp "${MEDIA_SRC}" /target/var/lib/win98-disks/isos/win98se.iso && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC}"
   fi
 elif [ "${MEDIA_KIND}" = "dev" ] && [ -n "${MEDIA_DEV}" ]; then
   if mount -o ro "${MEDIA_DEV}" "${PROBE_MNT}" >/dev/null 2>&1; then
     if [ -f "${PROBE_MNT}${MEDIA_SRC}" ]; then
       if [ "${IS_QCOW2}" = "1" ]; then
-        cp "${PROBE_MNT}${MEDIA_SRC}" /target/var/lib/win98/win98-golden.qcow2.bak && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC} from ${MEDIA_DEV}"
+        cp "${PROBE_MNT}${MEDIA_SRC}" /target/var/lib/win98-disks/win98-golden.qcow2.bak && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC} from ${MEDIA_DEV}"
       else
-        cp "${PROBE_MNT}${MEDIA_SRC}" /target/var/lib/win98/isos/win98se.iso && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC} from ${MEDIA_DEV}"
+        cp "${PROBE_MNT}${MEDIA_SRC}" /target/var/lib/win98-disks/isos/win98se.iso && STAGE_MEDIA_OK=1 || add_warn "Failed to copy ${MEDIA_SRC} from ${MEDIA_DEV}"
       fi
     else
       add_warn "Selected file ${MEDIA_SRC} no longer present on ${MEDIA_DEV}"
@@ -542,36 +543,36 @@ elif [ "${MEDIA_KIND}" = "cdrom" ] && [ -b "${MEDIA_DEV}" ]; then
   # so pressed 1990s CDs never fail on optical read-ahead past the final track sector!
   ISO_BLOCKS="$(dd if="${MEDIA_DEV}" bs=1 skip=32848 count=4 2>/dev/null | od -An -tu4 | tr -d '[:space:]' || true)"
   if [ -n "${ISO_BLOCKS}" ] && [ "${ISO_BLOCKS}" -gt 1000 ] 2>/dev/null && [ "${ISO_BLOCKS}" -lt 2400000 ] 2>/dev/null; then
-    run_quiet dd if="${MEDIA_DEV}" of=/target/var/lib/win98/isos/win98se.iso bs=2048 count="${ISO_BLOCKS}" && \
+    run_quiet dd if="${MEDIA_DEV}" of=/target/var/lib/win98-disks/isos/win98se.iso bs=2048 count="${ISO_BLOCKS}" && \
       STAGE_MEDIA_OK=1 || add_warn "Failed to read ${MEDIA_DEV} (${ISO_BLOCKS} blocks)"
   else
-    run_quiet dd if="${MEDIA_DEV}" of=/target/var/lib/win98/isos/win98se.iso bs=2048 conv=noerror,sync && \
+    run_quiet dd if="${MEDIA_DEV}" of=/target/var/lib/win98-disks/isos/win98se.iso bs=2048 conv=noerror,sync && \
       STAGE_MEDIA_OK=1 || add_warn "Failed to read physical CD-ROM from ${MEDIA_DEV}"
   fi
 elif [ "${MEDIA_KIND}" = "url" ] && [ -n "${MEDIA_SRC}" ]; then
   step_info "Downloading Windows 98 SE media from URL"
   if [ "${IS_QCOW2}" = "1" ]; then
-    run_quiet wget -O /target/var/lib/win98/win98-golden.qcow2.bak "${MEDIA_SRC}" && STAGE_MEDIA_OK=1 || add_warn "Failed to download ${MEDIA_SRC}"
+    run_quiet wget -O /target/var/lib/win98-disks/win98-golden.qcow2.bak "${MEDIA_SRC}" && STAGE_MEDIA_OK=1 || add_warn "Failed to download ${MEDIA_SRC}"
   else
-    run_quiet wget -O /target/var/lib/win98/isos/win98se.iso "${MEDIA_SRC}" && STAGE_MEDIA_OK=1 || add_warn "Failed to download ${MEDIA_SRC}"
+    run_quiet wget -O /target/var/lib/win98-disks/isos/win98se.iso "${MEDIA_SRC}" && STAGE_MEDIA_OK=1 || add_warn "Failed to download ${MEDIA_SRC}"
   fi
 fi
 
 if [ "${STAGE_MEDIA_OK}" = "1" ] && [ "${IS_QCOW2}" = "1" ]; then
-  chmod 444 /target/var/lib/win98/win98-golden.qcow2.bak
-  run_in_target sh -c 'cd /var/lib/win98 && qemu-img create -f qcow2 -b win98-golden.qcow2.bak -F qcow2 win98.qcow2' || \
+  chmod 444 /target/var/lib/win98-disks/win98-golden.qcow2.bak
+  run_in_target sh -c 'cd /var/lib/win98-disks && qemu-img create -f qcow2 -b win98-golden.qcow2.bak -F qcow2 win98.qcow2' || \
     add_warn "Failed to create COW overlay from win98-golden.qcow2.bak"
 elif [ "${STAGE_MEDIA_OK}" = "1" ]; then
   # Fresh BYO-Win98 ISO provided: pre-stage FAT32 disk with C:\WIN98\ + C:\DRIVERS\ + C:\SETUP98.BAT
   # (completely eliminates OAKCDROM.SYS PIO & passes /p j for proper ACPI + PCI enumeration!)
   step_info "Pre-staging ${DISK_SIZE} FAT32 disk with C:\\WIN98\\ & Pure-VirtIO drivers (bypassing OAKCDROM PIO)"
-  if ! run_in_target /usr/local/bin/win98-prepare-disk /var/lib/win98/win98.qcow2 "${DISK_SIZE}" /var/lib/win98/isos/win98se.iso; then
+  if ! run_in_target /usr/local/bin/win98-prepare-disk /var/lib/win98-disks/win98.qcow2 "${DISK_SIZE}" /var/lib/win98-disks/isos/win98se.iso; then
     add_warn "Fast C:\\WIN98\\ pre-staging failed; falling back to blank ${DISK_SIZE} qcow2"
-    run_in_target qemu-img create -f qcow2 /var/lib/win98/win98.qcow2 "${DISK_SIZE}" || \
+    run_in_target qemu-img create -f qcow2 /var/lib/win98-disks/win98.qcow2 "${DISK_SIZE}" || \
       add_warn "Failed to create blank ${DISK_SIZE} win98.qcow2"
   fi
-  cat > /target/var/lib/win98/.install-win98-pending <<EOF
-WIN98_SETUP_ISO=/var/lib/win98/isos/win98se.iso
+  cat > /target/var/lib/win98-disks/.install-win98-pending <<EOF
+WIN98_SETUP_ISO=/var/lib/win98-disks/isos/win98se.iso
 WIN98_DISK_SIZE=${DISK_SIZE}
 EOF
 else
@@ -615,7 +616,7 @@ if [ -n "${EXTRA_PATCH_SRC}" ]; then
   fi
 fi
 
-run_in_target chown -R win98:win98 /var/lib/win98 /var/log/win98-appliance || true
+run_in_target chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /var/log/win98-appliance || true
 rm -rf "${PROBE_MNT}" "${MEDIA_MAP}" 2>/dev/null || true
 
 # Add clean GRUB debug & recovery boot entries on the installed host (works with or without separate /boot)

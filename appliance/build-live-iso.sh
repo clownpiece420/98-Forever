@@ -221,10 +221,25 @@ else
   sed -i "s|XDG_RUNTIME_DIR=/run/user/[0-9]*|XDG_RUNTIME_DIR=/run/user/${WIN98_UID}|g" \
     /etc/systemd/system/win98-appliance.service
   mkdir -p /var/lib/win98/shared/Downloads /var/lib/win98/Downloads /var/lib/win98/Documents \
-           /var/lib/win98/Pictures /var/lib/win98/Desktop /var/lib/win98/isos /mnt/win98/C \
+           /var/lib/win98/Pictures /var/lib/win98/Desktop /var/lib/win98-disks/isos /mnt/win98/C \
            /var/log/win98-appliance /run/win98-appliance
-  chown -R win98:win98 /var/lib/win98 /mnt/win98/C /var/log/win98-appliance
-  echo "win98 ALL=(ALL) NOPASSWD: /usr/local/bin/win98-ctl, /bin/systemctl" > /etc/sudoers.d/win98-appliance
+  chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /mnt/win98/C /var/log/win98-appliance
+  chmod 750 /var/lib/win98-disks
+  cat > /etc/sudoers.d/win98-appliance <<'SUDOEOF'
+# Strictly scoped privilege list for the unprivileged 'win98' service account
+win98 ALL=(root) NOPASSWD: \
+  /usr/local/bin/win98-ctl finish-install --no-start, \
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \
+  /bin/systemctl poweroff, \
+  /bin/systemctl reboot, \
+  /bin/systemctl restart win98-appliance.service, \
+  /usr/bin/systemctl poweroff, \
+  /usr/bin/systemctl reboot, \
+  /usr/bin/systemctl restart win98-appliance.service
+SUDOEOF
   chmod 440 /etc/sudoers.d/win98-appliance
 fi
 
@@ -242,6 +257,9 @@ done
 
 usermod -aG sudo win98 || true
 if [[ "${DEV_DEBUG}" == "1" ]]; then
+  echo "======================================================================" >&2
+  echo " WARNING: --dev-debug ENABLED (WEAK DEFAULT PASSWORDS — DO NOT SHIP!)" >&2
+  echo "======================================================================" >&2
   echo "root:win98" | chpasswd
   echo "win98:win98" | chpasswd
 elif [[ -n "${ADMIN_PASS}" ]]; then
@@ -282,9 +300,11 @@ elif [[ ! -f "${ROOTFS}/usr/share/win98-appliance/deploy.iso" && -f "${LAB_ROOT}
 fi
 
 if [[ -n "${SRC_DISK}" ]]; then
-  cp "${SRC_DISK}" "${ROOTFS}/var/lib/win98/win98-golden.qcow2.bak"
-  chmod 444 "${ROOTFS}/var/lib/win98/win98-golden.qcow2.bak"
-  chroot "${ROOTFS}" chown win98:win98 /var/lib/win98/win98-golden.qcow2.bak
+  mkdir -p "${ROOTFS}/var/lib/win98-disks"
+  chmod 750 "${ROOTFS}/var/lib/win98-disks"
+  cp "${SRC_DISK}" "${ROOTFS}/var/lib/win98-disks/win98-golden.qcow2.bak"
+  chmod 444 "${ROOTFS}/var/lib/win98-disks/win98-golden.qcow2.bak"
+  chroot "${ROOTFS}" chown -R win98:win98 /var/lib/win98-disks
   echo "  Embedded personal Win98SE golden image: ${SRC_DISK}"
 else
   echo "  BYO-Win98 public Live ISO mode: no proprietary Windows disk image embedded."

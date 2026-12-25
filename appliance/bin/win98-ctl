@@ -163,10 +163,12 @@ EOF
     }
     if [[ "$(id -u)" -ne 0 ]]; then exec sudo "$0" install-win98 "${WIN98_ISO}" "${DISK_SIZE}"; fi
     DATA_DIR="${WIN98_DATA_DIR:-/var/lib/win98}"
-    DISK="${WIN98_DISK_IMAGE:-${DATA_DIR}/win98.qcow2}"
-    STAGED_ISO="${DATA_DIR}/isos/win98se.iso"
+    DISK_DIR="${WIN98_DISK_DIR:-/var/lib/win98-disks}"
+    DISK="${WIN98_DISK_IMAGE:-${DISK_DIR}/win98.qcow2}"
+    STAGED_ISO="$(dirname "${DISK}")/isos/win98se.iso"
     systemctl stop win98-appliance.service 2>/dev/null || true
-    mkdir -p "$(dirname "${DISK}")" "${DATA_DIR}/isos"
+    mkdir -p "$(dirname "${DISK}")" "$(dirname "${STAGED_ISO}")" "${DATA_DIR}"
+    chmod 750 "$(dirname "${DISK}")" 2>/dev/null || true
     if [[ -b "${WIN98_ISO}" ]]; then
       echo "=== Reading physical Windows 98 SE CD-ROM from ${WIN98_ISO} ==="
       # Read exact ISO9660 PVD sector count (LBA 16 offset 80, uint32 LE) to avoid optical end-of-track read-ahead I/O errors
@@ -189,11 +191,12 @@ EOF
       fi
       chmod 644 "${DISK}"
     fi
-    cat > "${DATA_DIR}/.install-win98-pending" <<EOF
+    cat > "$(dirname "${DISK}")/.install-win98-pending" <<EOF
 WIN98_SETUP_ISO=${STAGED_ISO}
 WIN98_DISK_SIZE=${DISK_SIZE}
 EOF
-    chown -R win98:win98 "${DATA_DIR}"
+    rm -f "${DATA_DIR}/.install-win98-pending"
+    chown -R win98:win98 "${DATA_DIR}" "$(dirname "${DISK}")"
     echo "=== Starting Windows 98 SE Setup Mode (TTY1 kiosk or headless noVNC) ==="
     echo "  Disk:        ${DISK} (${DISK_SIZE}, pre-staged C:\\WIN98\\ + C:\\DRIVERS\\ + C:\\SETUP98.BAT)"
     echo "  Win98 ISO:   ${STAGED_ISO} (boot 'WITHOUT CD-ROM support' -> run C:\\SETUP98)"
@@ -267,12 +270,14 @@ PY
       esac
     done
     DATA_DIR="${WIN98_DATA_DIR:-/var/lib/win98}"
-    DISK="${WIN98_DISK_IMAGE:-${DATA_DIR}/win98.qcow2}"
-    GOLDEN="${WIN98_GOLDEN_IMAGE:-${DATA_DIR}/win98-golden.qcow2.bak}"
+    DISK_DIR="${WIN98_DISK_DIR:-/var/lib/win98-disks}"
+    DISK="${WIN98_DISK_IMAGE:-${DISK_DIR}/win98.qcow2}"
+    GOLDEN="${WIN98_GOLDEN_IMAGE:-${DISK_DIR}/win98-golden.qcow2.bak}"
     if [[ "${NO_START}" == "0" ]]; then
       systemctl stop win98-appliance.service 2>/dev/null || true
     fi
-    rm -f "${DATA_DIR}/.install-win98-pending" \
+    rm -f "$(dirname "${DISK}")/.install-win98-pending" \
+          "${DATA_DIR}/.install-win98-pending" \
           "${DATA_DIR}/.pending-appliance-action" \
           "${WIN98_SHARED_DIR:-${DATA_DIR}/shared}/win98-appliance-action.txt"
     if [[ -n "${NEW_RAM}" && "${NEW_RAM}" =~ ^[0-9]+$ ]] && (( NEW_RAM >= 512 && NEW_RAM <= 3072 )); then
@@ -285,9 +290,10 @@ PY
     fi
     if [[ -f "${DISK}" && ! -f "${GOLDEN}" ]]; then
       echo "Sealing clean golden backup -> ${GOLDEN} (enables 'win98-ctl reset-golden')..."
+      mkdir -p "$(dirname "${GOLDEN}")"
       mv "${DISK}" "${GOLDEN}"
       chmod 444 "${GOLDEN}"
-      (cd "${DATA_DIR}" && qemu-img create -f qcow2 -b "$(basename "${GOLDEN}")" -F qcow2 "$(basename "${DISK}")" >/dev/null)
+      (cd "$(dirname "${DISK}")" && qemu-img create -f qcow2 -b "$(basename "${GOLDEN}")" -F qcow2 "$(basename "${DISK}")" >/dev/null)
       chmod 644 "${DISK}"
       chown win98:win98 "${GOLDEN}" "${DISK}"
     fi
@@ -327,12 +333,13 @@ PY
     ;;
 
   reset-golden)
-    GOLDEN="${WIN98_GOLDEN_IMAGE:-/var/lib/win98/win98-golden.qcow2.bak}"
-    DISK="${WIN98_DISK_IMAGE:-/var/lib/win98/win98.qcow2}"
+    DISK_DIR="${WIN98_DISK_DIR:-/var/lib/win98-disks}"
+    GOLDEN="${WIN98_GOLDEN_IMAGE:-${DISK_DIR}/win98-golden.qcow2.bak}"
+    DISK="${WIN98_DISK_IMAGE:-${DISK_DIR}/win98.qcow2}"
     [[ -f "${GOLDEN}" ]] || { echo "Golden backup not found: ${GOLDEN}" >&2; exit 1; }
     sudo systemctl stop win98-appliance.service 2>/dev/null || true
     sudo rm -f "${DISK}"
-    sudo -u win98 qemu-img create -f qcow2 -b "${GOLDEN}" -F qcow2 "${DISK}" >/dev/null
+    (cd "$(dirname "${DISK}")" && sudo -u win98 qemu-img create -f qcow2 -b "$(basename "${GOLDEN}")" -F qcow2 "$(basename "${DISK}")" >/dev/null)
     sudo chmod 644 "${DISK}"
     echo "Reset COW disk ${DISK} cleanly from ${GOLDEN}."
     ;;

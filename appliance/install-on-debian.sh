@@ -60,9 +60,28 @@ else
   fi
   WIN98_UID="$(id -u win98)"
   mkdir -p /var/lib/win98/shared/Downloads /var/lib/win98/Downloads /var/lib/win98/Documents \
-           /var/lib/win98/Pictures /var/lib/win98/Desktop /var/lib/win98/isos /mnt/win98/C \
+           /var/lib/win98/Pictures /var/lib/win98/Desktop /var/lib/win98-disks/isos /mnt/win98/C \
            /var/log/win98-appliance /run/win98-appliance /usr/share/win98-appliance
-  chown -R win98:win98 /var/lib/win98 /mnt/win98/C /var/log/win98-appliance /run/win98-appliance
+  chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /mnt/win98/C /var/log/win98-appliance /run/win98-appliance
+  chmod 750 /var/lib/win98-disks
+
+  mkdir -p /etc/sudoers.d
+  cat > /etc/sudoers.d/win98-appliance <<'SUDOEOF'
+# Strictly scoped privilege list for the unprivileged 'win98' service account
+win98 ALL=(root) NOPASSWD: \
+  /usr/local/bin/win98-ctl finish-install --no-start, \
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \
+  /bin/systemctl poweroff, \
+  /bin/systemctl reboot, \
+  /bin/systemctl restart win98-appliance.service, \
+  /usr/bin/systemctl poweroff, \
+  /usr/bin/systemctl reboot, \
+  /usr/bin/systemctl restart win98-appliance.service
+SUDOEOF
+  chmod 440 /etc/sudoers.d/win98-appliance
 
   echo "=== [4/6] Installing Appliance Scripts, PipeWire RT Tuning & Xorg Config ==="
   win98_install_host_scripts "${LAB_ROOT}" "" 1
@@ -88,19 +107,22 @@ elif [[ -f "${LAB_ROOT}/images/deploy.iso" ]]; then
 fi
 
 if [[ -n "${SRC_DISK}" && -f "${SRC_DISK}" ]]; then
-  if [[ ! -f /var/lib/win98/win98-golden.qcow2.bak ]]; then
-    cp "${SRC_DISK}" /var/lib/win98/win98-golden.qcow2.bak
-    chown win98:win98 /var/lib/win98/win98-golden.qcow2.bak
-    chmod 444 /var/lib/win98/win98-golden.qcow2.bak
+  mkdir -p /var/lib/win98-disks
+  chmod 750 /var/lib/win98-disks
+  if [[ ! -f /var/lib/win98-disks/win98-golden.qcow2.bak ]]; then
+    cp "${SRC_DISK}" /var/lib/win98-disks/win98-golden.qcow2.bak
+    chown win98:win98 /var/lib/win98-disks/win98-golden.qcow2.bak
+    chmod 444 /var/lib/win98-disks/win98-golden.qcow2.bak
   fi
-  if [[ ! -f /var/lib/win98/win98.qcow2 ]]; then
-    (cd /var/lib/win98 && qemu-img create -f qcow2 -b win98-golden.qcow2.bak -F qcow2 win98.qcow2 >/dev/null)
-    chown win98:win98 /var/lib/win98/win98.qcow2
-    chmod 644 /var/lib/win98/win98.qcow2
+  if [[ ! -f /var/lib/win98-disks/win98.qcow2 ]]; then
+    (cd /var/lib/win98-disks && qemu-img create -f qcow2 -b win98-golden.qcow2.bak -F qcow2 win98.qcow2 >/dev/null)
+    chown win98:win98 /var/lib/win98-disks/win98.qcow2
+    chmod 644 /var/lib/win98-disks/win98.qcow2
   fi
+  chown win98:win98 /var/lib/win98-disks
 else
   echo "[info] No --disk supplied (BYO-Win98 mode). Run 'win98-ctl install-win98 /path/to/win98se.iso'"
-  echo "       or place an existing disk at /var/lib/win98/win98.qcow2 before starting."
+  echo "       or place an existing disk at /var/lib/win98-disks/win98.qcow2 before starting."
 fi
 
 echo "=== Enabling systemd Appliance Service ==="

@@ -422,7 +422,7 @@ static void *ctrl_sock_thread(void *arg) {
         close(lfd);
         return NULL;
     }
-    chmod(g_ctrl_sock_path, 0666);
+    chmod(g_ctrl_sock_path, 0660);
     while (!g_stop) {
         int cfd = accept(lfd, NULL, NULL);
         if (cfd < 0) {

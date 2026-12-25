@@ -29,8 +29,9 @@ WIN98_VNC_PORT="${WIN98_VNC_PORT:-5900}"
 WIN98_NOVNC_PORT="${WIN98_NOVNC_PORT:-6080}"
 WIN98_AUDIO_PORT="${WIN98_AUDIO_PORT:-6081}"
 WIN98_DATA_DIR="${WIN98_DATA_DIR:-/var/lib/win98}"
-WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE:-${WIN98_DATA_DIR}/win98.qcow2}"
-WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE:-${WIN98_DATA_DIR}/win98-golden.qcow2.bak}"
+WIN98_DISK_DIR="${WIN98_DISK_DIR:-/var/lib/win98-disks}"
+WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE:-${WIN98_DISK_DIR}/win98.qcow2}"
+WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE:-${WIN98_DISK_DIR}/win98-golden.qcow2.bak}"
 WIN98_SHARED_DIR="${WIN98_SHARED_DIR:-${WIN98_DATA_DIR}/shared}"
 WIN98_LOG_DIR="${WIN98_LOG_DIR:-/var/log/win98-appliance}"
 WIN98_PORTAL_PORT="${WIN98_PORTAL_PORT:-9898}"
@@ -162,13 +163,23 @@ if grep -qw "nomodeset"           <<< "${CMDLINE}"; then
   WIN98_KIOSK_BACKEND="xorg"
 fi
 
+# Backwards compatibility: if upgraded from older layout where disks lived in /var/lib/win98
+if [[ ! -f "${WIN98_DISK_IMAGE}" && ! -f "${WIN98_GOLDEN_IMAGE}" ]]; then
+  if [[ -f "${WIN98_DATA_DIR}/win98.qcow2" || -f "${WIN98_DATA_DIR}/win98-golden.qcow2.bak" ]]; then
+    WIN98_DISK_IMAGE="${WIN98_DATA_DIR}/win98.qcow2"
+    WIN98_GOLDEN_IMAGE="${WIN98_DATA_DIR}/win98-golden.qcow2.bak"
+  fi
+fi
+
 # First-boot Windows 98 SE Setup Mode (triggered by Debian Installer ISO or 'win98-ctl install-win98')
-INSTALL_MARKER="${WIN98_DATA_DIR}/.install-win98-pending"
+INSTALL_MARKER="${WIN98_DISK_DIR}/.install-win98-pending"
+[[ -f "${INSTALL_MARKER}" ]] || INSTALL_MARKER="${WIN98_DATA_DIR}/.install-win98-pending"
 if [[ -f "${INSTALL_MARKER}" ]]; then
-  WIN98_SETUP_ISO=""
-  # shellcheck disable=SC1090
-  source "${INSTALL_MARKER}" 2>/dev/null || true
+  WIN98_SETUP_ISO="$(tr -d '\r' < "${INSTALL_MARKER}" 2>/dev/null | awk -F= '$1=="WIN98_SETUP_ISO"{print $2; exit}')"
+  MARKER_DISK_SIZE="$(tr -d '\r' < "${INSTALL_MARKER}" 2>/dev/null | awk -F= '$1=="WIN98_DISK_SIZE"{print $2; exit}')"
+  [[ -n "${MARKER_DISK_SIZE}" ]] && WIN98_DISK_SIZE="${MARKER_DISK_SIZE}"
   if [[ -n "${WIN98_SETUP_ISO}" && -f "${WIN98_SETUP_ISO}" ]]; then
+    mkdir -p "$(dirname "${WIN98_DISK_IMAGE}")" 2>/dev/null || true
     if [[ ! -f "${WIN98_DISK_IMAGE}" ]]; then
       if [[ -x /usr/local/bin/win98-prepare-disk ]]; then
         /usr/local/bin/win98-prepare-disk "${WIN98_DISK_IMAGE}" "${WIN98_DISK_SIZE:-32G}" "${WIN98_SETUP_ISO}" || \
@@ -180,7 +191,7 @@ if [[ -f "${INSTALL_MARKER}" ]]; then
     fi
     QEMU_SETUP_BIN="$(command -v qemu-system-i386 || command -v qemu-system-x86_64)"
     truncate -s 16M "${PORTAL_SHM}" 2>/dev/null || true
-    chmod 666 "${PORTAL_SHM}" 2>/dev/null || true
+    chmod 660 "${PORTAL_SHM}" 2>/dev/null || true
 
     # Helper: inspect C:\ partition VBR via qemu-io (read-only, zero root/nbd) to detect
     # whether Win98SE Setup Phase 1 has already written Microsoft's MSWIN4.1 VBR onto C:\.
@@ -595,10 +606,8 @@ XSETUPEOF
       ACT_FILE="${WIN98_SHARED_DIR}/win98-appliance-action.txt"
     fi
     if [[ -n "${ACT_FILE}" ]]; then
-      ACTION=""
-      TARGET_RAM=""
-      # shellcheck disable=SC1090
-      source <(tr -d '\r' < "${ACT_FILE}") 2>/dev/null || true
+      ACTION="$(tr -d '\r' < "${ACT_FILE}" 2>/dev/null | awk -F= '$1=="ACTION"{print $2; exit}')"
+      TARGET_RAM="$(tr -d '\r' < "${ACT_FILE}" 2>/dev/null | awk -F= '$1=="TARGET_RAM"{print $2; exit}')"
       rm -f "${WIN98_DATA_DIR}/.pending-appliance-action" "${WIN98_SHARED_DIR}/win98-appliance-action.txt"
       if [[ "${ACTION}" == "finish-install" ]]; then
         log "Guest VIRTIO98 wizard requested finish-install (target RAM=${TARGET_RAM:-keep}) -> switching to Pure-VirtIO Stage-3!"
@@ -620,9 +629,10 @@ fi
 # Ensure working disk exists (instant lightweight COW overlay backed by immutable golden image,
 # or clean Bring-Your-Own-Win98 first-boot guidance when running the public Appliance ISO!)
 if [[ ! -f "${WIN98_DISK_IMAGE}" ]]; then
+  mkdir -p "$(dirname "${WIN98_DISK_IMAGE}")" 2>/dev/null || true
   if [[ -f "${WIN98_GOLDEN_IMAGE}" ]]; then
     log "Creating COW working disk ${WIN98_DISK_IMAGE} backed by ${WIN98_GOLDEN_IMAGE}"
-    qemu-img create -f qcow2 -b "${WIN98_GOLDEN_IMAGE}" -F qcow2 "${WIN98_DISK_IMAGE}" >/dev/null
+    (cd "$(dirname "${WIN98_DISK_IMAGE}")" && qemu-img create -f qcow2 -b "$(basename "${WIN98_GOLDEN_IMAGE}")" -F qcow2 "$(basename "${WIN98_DISK_IMAGE}")" >/dev/null)
     chmod 644 "${WIN98_DISK_IMAGE}"
   else
     LAN_HINT="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')"
@@ -955,7 +965,7 @@ fi
 # Start localhost-only Linux App Portal daemon (127.0.0.1:9898 -> Stage-3 DMA-BUF or Stage-2 IVSHMEM)
 if [[ -x /usr/local/bin/portal-hostd ]]; then
   truncate -s 16M "${PORTAL_SHM}"
-  chmod 666 "${PORTAL_SHM}" 2>/dev/null || true
+  chmod 660 "${PORTAL_SHM}" 2>/dev/null || true
   COMP_ENV="none"
   [[ "${USE_STAGE3}" == "1" ]] && COMP_ENV="${COMPOSITOR_CTRL_SOCK}"
   NICE_CMD=""
@@ -1398,10 +1408,8 @@ elif [[ -f "${WIN98_SHARED_DIR}/win98-appliance-action.txt" ]]; then
   ACT_FILE="${WIN98_SHARED_DIR}/win98-appliance-action.txt"
 fi
 if [[ -n "${ACT_FILE}" ]]; then
-  ACTION=""
-  TARGET_RAM=""
-  # shellcheck disable=SC1090
-  source <(tr -d '\r' < "${ACT_FILE}") 2>/dev/null || true
+  ACTION="$(tr -d '\r' < "${ACT_FILE}" 2>/dev/null | awk -F= '$1=="ACTION"{print $2; exit}')"
+  TARGET_RAM="$(tr -d '\r' < "${ACT_FILE}" 2>/dev/null | awk -F= '$1=="TARGET_RAM"{print $2; exit}')"
   rm -f "${WIN98_DATA_DIR}/.pending-appliance-action" "${WIN98_SHARED_DIR}/win98-appliance-action.txt"
   if [[ "${ACTION}" == "raise-ram" && -n "${TARGET_RAM}" && "${TARGET_RAM}" =~ ^[0-9]+$ ]]; then
     log "Guest VIRTIO98 wizard requested safe RAM upgrade -> ${TARGET_RAM} MB; restarting Win98SE..."
