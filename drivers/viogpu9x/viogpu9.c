@@ -3337,6 +3337,10 @@ static void viogpu_init_tsc_timer(void) {
     irq_restore(ef);
 
     g_viotime_hooked = 1u;
+    g_gpu.flags |= VIOGPU_FLAG_VTD_TSC_RT;
+    if (g_prev_vtd_usc != 0u) {
+        g_gpu.flags |= VIOGPU_FLAG_VTD_TSC_USC;
+    }
     dbg_str("[viogpu9] VTD RDTSC accelerator ON! (rt_prev=");
     dbg_hex(g_prev_vtd_rt); dbg_str(" usc_prev="); dbg_hex(g_prev_vtd_usc);
     dbg_str(" tsc="); dbg_dec(mhz);
@@ -3481,6 +3485,7 @@ static int viogpu_init(u8 is_dynamic) {
             g_gpu.s3d_desc_cap[1]    = (u16)(r1 + 1u);
             g_gpu.s3d_pres_desc_base = (u16)(r0 + 1u + r1 + 1u);
             g_gpu.s3d_enabled        = 1u;
+            g_gpu.flags             |= VIOGPU_FLAG_ASYNC_3D;
             dbg_str("[viogpu9] Async3D double-buffer ON! (runs="); dbg_dec(r0);
             dbg_char('+'); dbg_dec(r1); dbg_str(" descs=");
             dbg_dec(r0 + r1 + 4u); dbg_char('/'); dbg_dec(g_gpu.ctrlq.size);

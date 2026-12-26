@@ -63,6 +63,9 @@
 #define VIOGPU_FLAG_EDID                (1UL << 2)
 #define VIOGPU_FLAG_HAS_VGA             (1UL << 3)  /* virtio-vga (has legacy BAR0) */
 #define VIOGPU_FLAG_SCANOUT_ACTIVE      (1UL << 4)
+#define VIOGPU_FLAG_VTD_TSC_RT          (1UL << 5)  /* Ring-0 RDTSC VTD_Get_Real_Time (QPC) active */
+#define VIOGPU_FLAG_VTD_TSC_USC         (1UL << 6)  /* Ring-0 RDTSC VTD_Update_System_Clock (timeGetTime) active */
+#define VIOGPU_FLAG_ASYNC_3D            (1UL << 7)  /* Double-buffered Async SUBMIT_3D / PRESENT_3D active */
 
 #pragma pack(push, 1)
 

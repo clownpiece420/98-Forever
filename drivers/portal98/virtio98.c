@@ -157,8 +157,15 @@ static int dir_exists(const char *path) {
 #define IOCTL_VIOGPU_GET_INFO       0x01u
 #define IOCTL_VIOGPU_MAP_PORTAL_SHM 0x30u
 #define VIOGPU_FLAG_VIRGL           (1UL << 1)
+#define VIOGPU_FLAG_VTD_TSC_RT      (1UL << 5)
+#define VIOGPU_FLAG_VTD_TSC_USC     (1UL << 6)
+#define VIOGPU_FLAG_ASYNC_3D        (1UL << 7)
 #define VIOSND_SHM_OFFSET           0x00F01000UL
 #define VIOSND_SHM_MAGIC            0x534E4439UL
+#define VIOTIME_SHM_OFFSET          0x00F04000UL
+#define VIOTIME_SHM_MAGIC           0x39435354UL
+#define VIOTIME_FLAG_INVARIANT      0x00000001UL
+#define VIOTIME_FLAG_CALIBRATED     0x00000002UL
 
 #pragma pack(push, 1)
 typedef struct {
@@ -188,6 +195,17 @@ typedef struct {
     volatile uint32_t sink_count;
     volatile uint32_t default_sink;
 } viosnd_shm_hdr_t;
+
+typedef struct {
+    volatile uint32_t magic;
+    volatile uint32_t version;
+    volatile uint32_t flags;
+    volatile uint32_t qpc_freq;
+    volatile uint32_t tsc_hz_lo;
+    volatile uint32_t tsc_hz_hi;
+    volatile uint32_t mult;
+    volatile uint32_t shift;
+} viotime_shm_hdr_t;
 #pragma pack(pop)
 
 /* ---- Status model ---- */
@@ -205,7 +223,7 @@ typedef struct {
 } check_row_t;
 
 #define DRV_ROWS 8
-#define CHN_ROWS 7
+#define CHN_ROWS 8
 
 typedef struct {
     check_row_t drv[DRV_ROWS];
@@ -223,6 +241,7 @@ typedef struct {
     int mouse_ok;
     int patch9x_ok;
     int tools_ok;
+    int vtd_tsc_ok;
 
     /* Live host telemetry from 10.0.2.2:9897 */
     int  host_ctl_ok;
@@ -448,6 +467,7 @@ static void probe_all(app_state_t *st) {
     st->chn[4].label = "PipeWire Sync";
     st->chn[5].label = "Guest Tools";
     st->chn[6].label = "Guest RAM";
+    st->chn[7].label = "TSC Timer";
 
     /* Guest physical RAM via Win98-native GlobalMemoryStatus */
     MEMORYSTATUS ms;
@@ -485,6 +505,10 @@ static void probe_all(app_state_t *st) {
 
     int snd_shm_ok = 0;
     unsigned snd_sinks = 0;
+    uint32_t gpu_flags = 0;
+    int tsc_shm_present = 0;
+    uint32_t tsc_shm_flags = 0;
+    unsigned tsc_mhz = 0;
 
     if (hGpu != INVALID_HANDLE_VALUE) {
         viogpu_info_t gi;
@@ -492,6 +516,7 @@ static void probe_all(app_state_t *st) {
         m_zero(&gi, sizeof(gi));
         st->gpu_ok = 1;
         if (DeviceIoControl(hGpu, IOCTL_VIOGPU_GET_INFO, NULL, 0, &gi, sizeof(gi), &br, NULL) && gi.cur_w > 0) {
+            gpu_flags = gi.flags;
             char b1[16], b2[16], b3[16];
             u32_to_s(gi.cur_w, b1, sizeof(b1));
             u32_to_s(gi.cur_h, b2, sizeof(b2));
@@ -501,21 +526,25 @@ static void probe_all(app_state_t *st) {
             s_cat(st->drv[1].detail, b2, sizeof(st->drv[1].detail));
             s_cat(st->drv[1].detail, "x", sizeof(st->drv[1].detail));
             s_cat(st->drv[1].detail, b3, sizeof(st->drv[1].detail));
-            if (gi.flags & VIOGPU_FLAG_VIRGL) s_cat(st->drv[1].detail, " VirGL", sizeof(st->drv[1].detail));
+            if (gi.flags & VIOGPU_FLAG_VIRGL) {
+                s_cat(st->drv[1].detail, (gi.flags & VIOGPU_FLAG_ASYNC_3D) ? " VirGL+A3D" : " VirGL",
+                      sizeof(st->drv[1].detail));
+            }
             if (st->dd_ok) {
-                s_cat(st->drv[1].detail, " + DX HAL", sizeof(st->drv[1].detail));
+                s_cat(st->drv[1].detail, " DX", sizeof(st->drv[1].detail));
                 st->drv[1].state = ST_OK;
             } else {
-                s_cat(st->drv[1].detail, " (no DX HAL)", sizeof(st->drv[1].detail));
+                s_cat(st->drv[1].detail, " (no DX)", sizeof(st->drv[1].detail));
                 st->drv[1].state = ST_WARN;
             }
         } else {
+            gpu_flags = gi.flags;
             st->drv[1].state = st->dd_ok ? ST_OK : ST_WARN;
             s_copy(st->drv[1].detail, st->dd_ok ? "viogpu9.vxd + DX HAL active" : "viogpu9 active (install Tools)",
                    sizeof(st->drv[1].detail));
         }
 
-        /* Probe IVSHMEM BAR2 + PipeWire 'SND9' page */
+        /* Probe IVSHMEM BAR2 + PipeWire 'SND9' & Invariant-TSC 'TSC9' pages */
         viogpu_portal_shm_t shm;
         m_zero(&shm, sizeof(shm));
         if (DeviceIoControl(hGpu, IOCTL_VIOGPU_MAP_PORTAL_SHM, NULL, 0, &shm, sizeof(shm), &br, NULL) &&
@@ -525,6 +554,14 @@ static void probe_all(app_state_t *st) {
             if (sh->magic == VIOSND_SHM_MAGIC) {
                 snd_shm_ok = 1;
                 snd_sinks = sh->sink_count;
+            }
+            if (shm.size_bytes >= (VIOTIME_SHM_OFFSET + 4096u)) {
+                volatile viotime_shm_hdr_t *th = (volatile viotime_shm_hdr_t *)(shm.linear_addr + VIOTIME_SHM_OFFSET);
+                if (th->magic == VIOTIME_SHM_MAGIC) {
+                    tsc_shm_present = 1;
+                    tsc_shm_flags   = th->flags;
+                    tsc_mhz = (unsigned)(th->tsc_hz_hi * 4295u + th->tsc_hz_lo / 1000000u);
+                }
             }
         }
         CloseHandle(hGpu);
@@ -761,6 +798,38 @@ static void probe_all(app_state_t *st) {
             s_cat(st->chn[6].detail, " (Needs patch9x)", sizeof(st->chn[6].detail));
         }
     }
+
+    /* Ch 7: Ring-0 Invariant-TSC VTD Timing Hooks (QPC + timeGetTime) */
+    {
+        int rt_on  = ((gpu_flags & VIOGPU_FLAG_VTD_TSC_RT) != 0u);
+        int usc_on = ((gpu_flags & VIOGPU_FLAG_VTD_TSC_USC) != 0u);
+        st->vtd_tsc_ok = rt_on;
+        if (rt_on) {
+            st->chn[7].state = ST_OK;
+            s_copy(st->chn[7].detail, usc_on ? "RDTSC QPC+TGT" : "RDTSC QPC ON", sizeof(st->chn[7].detail));
+            if (tsc_mhz >= 100u) {
+                char mbuf[16];
+                u32_to_s(tsc_mhz, mbuf, sizeof(mbuf));
+                s_cat(st->chn[7].detail, " (", sizeof(st->chn[7].detail));
+                s_cat(st->chn[7].detail, mbuf, sizeof(st->chn[7].detail));
+                s_cat(st->chn[7].detail, " MHz)", sizeof(st->chn[7].detail));
+            }
+        } else if (st->host_ctl_ok && st->is_setup_mode) {
+            st->chn[7].state = ST_WAIT;
+            s_copy(st->chn[7].detail, "Starts after 'Finish Setup'", sizeof(st->chn[7].detail));
+        } else if (tsc_shm_present && (tsc_shm_flags & (VIOTIME_FLAG_INVARIANT | VIOTIME_FLAG_CALIBRATED)) == 0u) {
+            st->chn[7].state = ST_WAIT;
+            s_copy(st->chn[7].detail, "Non-invariant host TSC (PIT)", sizeof(st->chn[7].detail));
+        } else if (tsc_shm_present && (tsc_shm_flags & (VIOTIME_FLAG_INVARIANT | VIOTIME_FLAG_CALIBRATED)) ==
+                                      (VIOTIME_FLAG_INVARIANT | VIOTIME_FLAG_CALIBRATED)) {
+            st->chn[7].state = ST_WARN;
+            s_copy(st->chn[7].detail, "Run '1. Install Tools' + reboot", sizeof(st->chn[7].detail));
+        } else {
+            st->chn[7].state = ST_WARN;
+            s_copy(st->chn[7].detail, st->ivshmem_ok ? "PIT fallback (no TSC9 page)" : "Needs viogpu9 + IVSHMEM",
+                   sizeof(st->chn[7].detail));
+        }
+    }
 }
 
 /* ---- Action 1: Install Guest Tools & Auto-Start (replaces any .BAT file!) ---- */
@@ -778,6 +847,52 @@ static int copy_tool(const char *root, const char *rel, const char *dst) {
     s_cat(src, rel, sizeof(src));
     if (!file_exists(src)) return 0;
     return CopyFileA(src, dst, FALSE) ? 1 : 0;
+}
+
+static int files_identical(const char *p1, const char *p2) {
+    HANDLE h1 = CreateFileA(p1, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h1 == INVALID_HANDLE_VALUE) return 0;
+    HANDLE h2 = CreateFileA(p2, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h2 == INVALID_HANDLE_VALUE) { CloseHandle(h1); return 0; }
+    DWORD s1 = GetFileSize(h1, NULL), s2 = GetFileSize(h2, NULL);
+    int eq = (s1 != 0xFFFFFFFFu && s1 == s2);
+    if (eq && s1 > 0) {
+        static unsigned char b1[4096], b2[4096];
+        DWORD rem = s1;
+        while (rem > 0 && eq) {
+            DWORD chunk = (rem > sizeof(b1)) ? (DWORD)sizeof(b1) : rem;
+            DWORD r1 = 0, r2 = 0;
+            if (!ReadFile(h1, b1, chunk, &r1, NULL) || !ReadFile(h2, b2, chunk, &r2, NULL) || r1 != chunk || r2 != chunk) {
+                eq = 0;
+                break;
+            }
+            for (DWORD i = 0; i < chunk; i++) {
+                if (b1[i] != b2[i]) { eq = 0; break; }
+            }
+            rem -= chunk;
+        }
+    }
+    CloseHandle(h2);
+    CloseHandle(h1);
+    return eq;
+}
+
+/* Update a Ring-0 VxD (like VIOGPU9.VXD with VTD RDTSC timer + Async3D hooks):
+ * Returns: 0 = missing src/fail, 1 = copied directly, 2 = already up to date,
+ *          3 = locked in use -> staged via WININIT.INI for atomic swap on reboot. */
+static int update_vxd_file(const char *root, const char *rel, const char *dst, const char *staged) {
+    char src[260];
+    s_copy(src, root, sizeof(src));
+    s_cat(src, "\\", sizeof(src));
+    s_cat(src, rel, sizeof(src));
+    if (!file_exists(src)) return 0;
+    if (file_exists(dst) && files_identical(src, dst)) return 2;
+    if (CopyFileA(src, dst, FALSE)) return 1;
+    if (CopyFileA(src, staged, FALSE)) {
+        WritePrivateProfileStringA("rename", dst, staged, "C:\\WINDOWS\\WININIT.INI");
+        return 3;
+    }
+    return 0;
 }
 
 static void launch_bg(const char *exe, const char *cwd) {
@@ -966,6 +1081,10 @@ static void do_install_tools(HWND hwnd) {
     total++; ok += copy_tool(root, "VIOGPU9\\HOSTGPU.EXE",      "C:\\WINDOWS\\SYSTEM\\HOSTGPU.EXE");
     total++; ok += copy_tool(root, "VMMOUS9\\VMMOUS9.VXD",      "C:\\WINDOWS\\SYSTEM\\VMMOUS9.VXD");
     total++; ok += copy_tool(root, "VMMOUS9\\VMMOUS9D.EXE",     "C:\\WINDOWS\\SYSTEM\\VMMOUS9D.EXE");
+    int vxd_rc = update_vxd_file(root, "VIOGPU9\\VIOGPU9.VXD",
+                                 "C:\\WINDOWS\\SYSTEM\\VIOGPU9.VXD",
+                                 "C:\\WINDOWS\\SYSTEM\\VIOGPU9.NEW");
+    if (vxd_rc > 0) { total++; ok++; }
 
     /* Copy ourselves to C:\TOOLS\VIRTIO98.EXE as well */
     char selfPath[260];
@@ -1040,7 +1159,7 @@ static void do_install_tools(HWND hwnd) {
     launch_bg("C:\\TOOLS\\TRAY98.EXE",   "C:\\TOOLS");
     launch_bg("C:\\WINDOWS\\SYSTEM\\HOSTGPU.EXE", "C:\\WINDOWS\\SYSTEM");
 
-    char msg[384], b1[16], b2[16];
+    char msg[512], b1[16], b2[16];
     u32_to_s((unsigned)ok, b1, sizeof(b1));
     u32_to_s((unsigned)total, b2, sizeof(b2));
     s_copy(msg, "Installed ", sizeof(msg));
@@ -1050,9 +1169,16 @@ static void do_install_tools(HWND hwnd) {
     s_cat(msg, " Pure-VirtIO guest tools into C:\\TOOLS\\ & C:\\WINDOWS\\SYSTEM\\.\n"
                "Registered auto-start agents, vmmous9.vxd, and BootDelay=0.\n", sizeof(msg));
     if (himem_rc == 1) {
-        s_cat(msg, "Patched HIMEM.SYS Fast-A20 (backup at C:\\WINDOWS\\HIMEM.BAK).\n\n", sizeof(msg));
+        s_cat(msg, "Patched HIMEM.SYS Fast-A20 (backup at C:\\WINDOWS\\HIMEM.BAK).\n", sizeof(msg));
     } else if (himem_rc == 2) {
-        s_cat(msg, "HIMEM.SYS Fast-A20 patch already active.\n\n", sizeof(msg));
+        s_cat(msg, "HIMEM.SYS Fast-A20 patch already active.\n", sizeof(msg));
+    }
+    if (vxd_rc == 3) {
+        s_cat(msg, "Staged VIOGPU9.VXD (RDTSC VTD timer + Async3D) via WININIT.INI -> reboot to activate.\n\n", sizeof(msg));
+    } else if (g_st.vtd_tsc_ok) {
+        s_cat(msg, "Ring-0 RDTSC VTD timer hooks (QPC + timeGetTime) active.\n\n", sizeof(msg));
+    } else if (vxd_rc == 1 || vxd_rc == 2) {
+        s_cat(msg, "VIOGPU9.VXD (RDTSC VTD timer + Async3D) installed.\n\n", sizeof(msg));
     } else {
         s_cat(msg, "\n", sizeof(msg));
     }
@@ -1445,10 +1571,10 @@ static void paint_window(HWND hwnd) {
     TextOutA(hdc, 18, 34, sub, (int)s_len(sub));
 
     /* Left Panel: Pure-VirtIO Drivers & Patches (fits 640x480 VGA cleanly!) */
-    int lx = 8, ly = 62, lw = 298, lh = 264;
+    int lx = 8, ly = 62, lw = 298, lh = 266;
     draw_panel_box(hdc, lx, ly, lw, lh, " Pure-VirtIO Drivers & Patches ");
     for (int i = 0; i < DRV_ROWS; i++) {
-        int ry = ly + 22 + i * 29;
+        int ry = ly + 21 + i * 27;
         draw_badge(hdc, lx + 8, ry, g_st.drv[i].state);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(0, 0, 0));
@@ -1460,10 +1586,10 @@ static void paint_window(HWND hwnd) {
     }
 
     /* Right Panel: Host Integration Channels */
-    int rx = 312, ry0 = 62, rw = cr.right - 320, rh = 264;
+    int rx = 312, ry0 = 62, rw = cr.right - 320, rh = 266;
     draw_panel_box(hdc, rx, ry0, rw, rh, " Host Channels & Runtime ");
     for (int i = 0; i < CHN_ROWS; i++) {
-        int ry = ry0 + 22 + i * 29;
+        int ry = ry0 + 21 + i * 27;
         draw_badge(hdc, rx + 8, ry, g_st.chn[i].state);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(0, 0, 0));
@@ -1487,7 +1613,7 @@ static void paint_window(HWND hwnd) {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(10, 36, 106));
         SelectObject(hdc, g_font_ui);
-        draw_clipped_text(hdc, rx + 10, ry0 + rh - 24, rw - 18, foot);
+        draw_clipped_text(hdc, rx + 10, ry0 + rh - 22, rw - 18, foot);
     }
 
     BitBlt(winDc, 0, 0, cr.right, cr.bottom, hdc, 0, 0, SRCCOPY);
