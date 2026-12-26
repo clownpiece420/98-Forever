@@ -786,12 +786,13 @@ AUDIO_BRIDGE_PID=""
 DBUS_DISPLAY_PID=""
 SETUP_CTL_PID=""
 QMP_WATCH_PID=""
+CPU_PIN_PID=""
 PW_PIDS=()
 
 cleanup() {
   local p
   for p in "${PORTAL_PID}" "${AUDIO_SYNC_PID}" "${APPSYNC_PID}" "${TRAYD_PID}" "${OPENURI_PID}" \
-           "${PORTAL_DBUS_PID}" "${FUSE_PID}" "${NOVNC_PID}" "${AUDIO_BRIDGE_PID}" "${DBUS_DISPLAY_PID}" "${SETUP_CTL_PID}" "${QMP_WATCH_PID}"; do
+           "${PORTAL_DBUS_PID}" "${FUSE_PID}" "${NOVNC_PID}" "${AUDIO_BRIDGE_PID}" "${DBUS_DISPLAY_PID}" "${SETUP_CTL_PID}" "${QMP_WATCH_PID}" "${CPU_PIN_PID}"; do
     [[ -n "${p}" ]] && kill "${p}" 2>/dev/null || true
   done
   if [[ -n "${SMB_PID}" ]]; then
@@ -1418,10 +1419,125 @@ PYQMP
   QMP_WATCH_PID=$!
 }
 
+# Pin Win98 vCPU -> CPU 0 and QEMU/VirGL + win98-compositor -> remaining physical cores.
+# Prevents Linux CFS wake_affine from colliding VirGL on Core 0 with Win98's vCPU!
+start_cpu_pinner() {
+  [[ -n "${CPU_PIN_PID}" ]] && kill "${CPU_PIN_PID}" 2>/dev/null || true
+  CPU_PIN_PID=""
+  [[ "${WIN98_CPU_PIN:-auto}" == "0" || "${WIN98_CPU_PIN:-auto}" == "off" ]] && return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "${RUN_DIR}/qmp.sock" "${WIN98_LOG_DIR}/session.log" <<'PYPIN' >/dev/null 2>&1 &
+import glob, json, os, socket, sys, time
+sock_path, log_path = sys.argv[1], sys.argv[2]
+ncpu = os.cpu_count() or 1
+if ncpu < 2:
+    raise SystemExit(0)
+
+# Exclude CPU 0 and its SMT sibling(s) from host/VirGL pool when >2 logical CPUs exist
+sibs = {0}
+try:
+    raw = open("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").read().strip()
+    for part in raw.split(","):
+        if "-" in part:
+            a, b = map(int, part.split("-"))
+            sibs.update(range(a, b + 1))
+        else:
+            sibs.add(int(part))
+except Exception:
+    pass
+host_cpus = set(range(ncpu)) - sibs
+if not host_cpus:
+    host_cpus = set(range(1, ncpu))
+
+vcpu_tids = set()
+for _ in range(400):
+    if os.path.exists(sock_path):
+        s = None
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(1.0)
+            s.connect(sock_path)
+            f = s.makefile("rwb", buffering=0)
+            f.readline()
+            f.write(b'{"execute":"qmp_capabilities"}\n')
+            f.readline()
+            f.write(b'{"execute":"query-cpus-fast"}\n')
+            resp = json.loads(f.readline().decode("utf-8", "ignore"))
+            tids = {int(c["thread-id"]) for c in resp.get("return", []) if "thread-id" in c}
+            if tids:
+                vcpu_tids = tids
+                break
+        except Exception:
+            pass
+        finally:
+            if s is not None:
+                try: s.close()
+                except Exception: pass
+    time.sleep(0.05)
+
+if not vcpu_tids:
+    raise SystemExit(0)
+
+# Resolve QEMU TGID from /proc/<vcpu_tid>/status (works unprivileged)
+qemu_pid = None
+for tid in vcpu_tids:
+    try:
+        for line in open(f"/proc/{tid}/status"):
+            if line.startswith("Tgid:"):
+                qemu_pid = int(line.split()[1])
+                break
+    except Exception:
+        pass
+    if qemu_pid:
+        break
+
+my_uid = os.getuid()
+def pin_all():
+    pinned_vcpu, pinned_host = 0, 0
+    if qemu_pid:
+        for tpath in glob.glob(f"/proc/{qemu_pid}/task/*"):
+            try:
+                tid = int(os.path.basename(tpath))
+                os.sched_setaffinity(tid, {0} if tid in vcpu_tids else host_cpus)
+                if tid in vcpu_tids: pinned_vcpu += 1
+                else: pinned_host += 1
+            except Exception:
+                pass
+    for p in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            if os.stat(p).st_uid != my_uid:
+                continue
+            comm = open(p).read().strip()
+            if comm in ("win98-composito", "Xorg"):
+                pid = int(p.split("/")[2])
+                for tpath in glob.glob(f"/proc/{pid}/task/*"):
+                    try:
+                        os.sched_setaffinity(int(os.path.basename(tpath)), host_cpus)
+                        pinned_host += 1
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return pinned_vcpu, pinned_host
+
+pv, ph = pin_all()
+try:
+    with open(log_path, "a") as lf:
+        lf.write(f"[win98-session] {time.strftime('%H:%M:%S')} CPU pinning ACTIVE: Win98 vCPU {sorted(vcpu_tids)} -> cpu [0], QEMU/VirGL+compositor ({ph} threads) -> cpus {sorted(host_cpus)}\n")
+except Exception:
+    pass
+# Second pass after 3s to catch lazy GL/gdbus worker threads
+time.sleep(3.0)
+pin_all()
+PYPIN
+  CPU_PIN_PID=$!
+}
+
 log "Launching Win98SE Pure-VirtIO VM (live=${LIVE_BOOT}, mode=${EFFECTIVE_MODE}/${KIOSK_BACKEND}, gpu_drv=${GPU_DRIVER}, gl=${USE_VIRGL_GL}[${RENDER_KIND}], stage3=${USE_STAGE3}, ram=${WIN98_RAM_MB}MB, audio=${AUDIO_DRV})"
 
 build_qemu_args "${USE_VIRGL_GL}" "${USE_STAGE3}"
 start_qmp_event_watcher
+start_cpu_pinner
 
 set +e
 T_START="$(date +%s)"
@@ -1439,6 +1555,7 @@ if [[ "${EFFECTIVE_MODE}" == "kiosk" ]]; then
       T_START="$(date +%s)"
       build_qemu_args "${USE_VIRGL_GL}" 0
       start_qmp_event_watcher
+      start_cpu_pinner
       run_kiosk_xorg
       QEMU_RC=$?
     fi
@@ -1459,6 +1576,7 @@ if [[ "${EFFECTIVE_MODE}" == "kiosk" ]]; then
     sed -i 's/^KIOSK_BACKEND=.*/KIOSK_BACKEND=xorg/; s/^USE_VIRGL_GL=.*/USE_VIRGL_GL=0/; s/^USE_STAGE3=.*/USE_STAGE3=0/' "${RUN_DIR}/state.env"
     build_qemu_args 0 0
     start_qmp_event_watcher
+    start_cpu_pinner
     run_kiosk_xorg
     QEMU_RC=$?
     if [[ "${QEMU_RC}" -ne 0 && $(( $(date +%s) - T_END )) -lt 6 ]]; then
@@ -1480,6 +1598,7 @@ if [[ -n "${QMP_WATCH_PID}" ]]; then
   done
   kill "${QMP_WATCH_PID}" 2>/dev/null || true
   QMP_WATCH_PID=""
+CPU_PIN_PID=""
 fi
 [[ -r "${RUN_DIR}/qemu-exit-reason" ]] && EXIT_REASON="$(head -n 1 "${RUN_DIR}/qemu-exit-reason" 2>/dev/null || true)"
 
