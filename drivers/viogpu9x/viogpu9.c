@@ -34,6 +34,12 @@ VIO_STATIC_ASSERT(sizeof(viogpu_ddhal_shm_t) <= 4096u, ddhal_shm_page);
 #define ASYNC2D_RESP_OFF    0x0C80u  /* 128 B: batched 2D TRANSFER + FLUSH responses */
 #define CUR_CMD_OFF         0x0E00u  /* 56-byte cursor cmd inside curq's 4 KB page */
 
+/* Dedicated 4 KB aux DMA page offsets for double-buffered async SUBMIT_3D & PRESENT_3D */
+#define S3D_RESP0_OFF       0x0000u  /* 64 B: SUBMIT_3D slot 0 response */
+#define S3D_RESP1_OFF       0x0040u  /* 64 B: SUBMIT_3D slot 1 response */
+#define S3D_PRES_CMD_OFF    0x0080u  /* 64 B: PRESENT_3D RESOURCE_FLUSH command */
+#define S3D_PRES_RESP_OFF   0x00C0u  /* 64 B: PRESENT_3D RESOURCE_FLUSH response */
+
 #define CTRLQ_MAX_SIZE      64u
 #define CURQ_MAX_SIZE       16u
 
@@ -259,6 +265,26 @@ typedef struct viogpu_dev {
     u32 resp_pages_phys[RESP_BUF_PAGES];
     u32 *cur_fb;
 
+    /* Double-buffered Async SUBMIT_3D & Pipelined PRESENT_3D (overlaps Win98 CPU + VirGL!) */
+    u8  *s3d_buf[2];
+    u32  s3d_pages_phys[2][CMD_BUF_PAGES];
+    u32  s3d_aux_lin;
+    u32  s3d_aux_phys;
+    u16  s3d_desc_base[2];
+    u16  s3d_desc_cap[2];
+    u16  s3d_pres_desc_base;
+    u16  s3d_sub_target[2];
+    u16  s3d_pres_target;
+    volatile u8  s3d_enabled;
+    volatile u8  s3d_sub_busy[2];
+    volatile u8  s3d_pres_busy;
+    volatile u8  s3d_inflight;
+    u8           s3d_sub_next;
+    u8           pad_s3d[2];
+    u32  s3d_async_submits;
+    u32  s3d_async_presents;
+    u32  s3d_zero_wait_hits;
+
     /* Virtqueues */
     vio_vq_t ctrlq;
     vio_vq_t curq;
@@ -357,6 +383,12 @@ static vpicd_irq_desc_t g_irq_desc;
 
 static void gpu_kick_async_2d_locked(u32 res_id, u32 x, u32 y, u32 w, u32 h, u64 offset);
 static void viogpu_wait_inflight_2d(void);
+static int  ctrlq_drain_stale(u32 timeout_ms);
+static int  ctrl_sync_acquire(void);
+static void ctrl_sync_release(void);
+static void viogpu_reap_async3d_locked(void);
+static int  viogpu_wait_async3d_locked(u8 wait_all, u8 wait_sub_slot, u8 wait_pres, u32 timeout_ms);
+static void viogpu_wait_inflight_3d(void);
 
 /* ============================================================================
  * Shared Ring-3/Ring-0 Memory Allocator (PR_SHARED: 0x80000000..0xBFFFFFFF)
@@ -641,6 +673,382 @@ static u32 alloc_fixed_dma(u32 npages, u32 *out_phys_arr) {
     return lin;
 }
 
+static u32 count_phys_runs(const u32 *phys, u32 npages) {
+    u32 i, runs;
+    if (npages == 0u) return 0u;
+    runs = 1u;
+    for (i = 1u; i < npages; i++) {
+        if (phys[i] != phys[i - 1u] + 4096u) runs++;
+    }
+    return runs;
+}
+
+/*
+ * Allocate fixed DMA pages, preferring a single physically contiguous block
+ * (1 VirtIO descriptor instead of 36) with automatic non-contiguous fallback.
+ */
+static u32 alloc_dma_prefer_contig(u32 npages, u32 *out_phys_arr, u32 *out_runs) {
+    u32 lin, phys_contig = 0u, i;
+    volatile u8 *p;
+    lin = vmm_PageAllocate(npages, PG_SYS, 0, 0, 0, 0xFFFFFu, &phys_contig,
+                           PAGEFIXED | PAGECONTIG | PAGEZEROINIT);
+    if (lin && phys_contig != 0u) {
+        p = (volatile u8 *)lin;
+        for (i = 0u; i < npages; i++) p[i << 12] = 0u;
+        if (vmm_CopyPageTable(lin >> 12, npages, out_phys_arr, 0)) {
+            int ok = 1;
+            for (i = 0u; i < npages; i++) {
+                if ((out_phys_arr[i] & 1u) == 0u) { ok = 0; break; }
+                out_phys_arr[i] &= 0xFFFFF000UL;
+            }
+            if (ok) {
+                if (out_runs) *out_runs = count_phys_runs(out_phys_arr, npages);
+                return lin;
+            }
+        }
+        vmm_PageFree(lin, 0);
+    }
+    lin = alloc_fixed_dma(npages, out_phys_arr);
+    if (lin && out_runs) {
+        *out_runs = count_phys_runs(out_phys_arr, npages);
+    }
+    return lin;
+}
+
+/*
+ * Reap any completed double-buffered async SUBMIT_3D / PRESENT_3D slots.
+ * CALLER MUST HOLD CLI (interrupts disabled)!
+ */
+static void viogpu_reap_async3d_locked(void) {
+    vio_vq_t *vq = &g_gpu.ctrlq;
+    u16 cur_used;
+    u8 slot;
+
+    if (!g_gpu.s3d_inflight) return;
+    cur_used = *vq->used_idx_ptr;
+
+    for (slot = 0u; slot < 2u; slot++) {
+        if (g_gpu.s3d_sub_busy[slot] &&
+            ((signed short)(cur_used - g_gpu.s3d_sub_target[slot])) >= 0) {
+            virtio_gpu_ctrl_hdr_t *resp =
+                (virtio_gpu_ctrl_hdr_t *)(g_gpu.s3d_aux_lin + (slot ? S3D_RESP1_OFF : S3D_RESP0_OFF));
+            cpu_mb();
+            g_gpu.s3d_sub_busy[slot] = 0u;
+            if (g_gpu.s3d_inflight > 0u) g_gpu.s3d_inflight--;
+            g_gpu.cmd_count++;
+            if (resp->type >= 0x1200u) {
+                g_gpu.err_count++;
+            }
+        }
+    }
+
+    if (g_gpu.s3d_pres_busy &&
+        ((signed short)(cur_used - g_gpu.s3d_pres_target)) >= 0) {
+        virtio_gpu_ctrl_hdr_t *resp =
+            (virtio_gpu_ctrl_hdr_t *)(g_gpu.s3d_aux_lin + S3D_PRES_RESP_OFF);
+        cpu_mb();
+        g_gpu.s3d_pres_busy = 0u;
+        if (g_gpu.s3d_inflight > 0u) g_gpu.s3d_inflight--;
+        g_gpu.cmd_count++;
+        if (resp->type >= 0x1200u) {
+            g_gpu.err_count++;
+        }
+    }
+
+    if (((signed short)(cur_used - vq->last_used_idx)) > 0) {
+        vq->last_used_idx = cur_used;
+    }
+
+    if (g_gpu.s3d_inflight == 0u) {
+        if (vq->last_used_idx == vq->avail_idx) {
+            g_gpu.ctrlq_stale = 0u;
+        }
+        if (g_gpu.ctrl_busy > 0u) g_gpu.ctrl_busy--;
+    }
+}
+
+/*
+ * Wait for a specific async 3D slot (or all in-flight async 3D cmds when wait_all=1).
+ * Returns 0 on success, -1 on timeout.
+ */
+static int viogpu_wait_async3d_locked(u8 wait_all, u8 wait_sub_slot, u8 wait_pres, u32 timeout_ms) {
+    vio_vq_t *vq = &g_gpu.ctrlq;
+    u32 ef, start_ms, spins, max_spins;
+    u16 target;
+    int if_en, done;
+
+    if (!g_gpu.initialized || !g_gpu.s3d_inflight) return 0;
+
+    ef = irq_save_disable();
+    viogpu_reap_async3d_locked();
+    if (wait_all)       done = (g_gpu.s3d_inflight == 0u);
+    else if (wait_pres) done = (!g_gpu.s3d_pres_busy);
+    else                done = (!g_gpu.s3d_sub_busy[wait_sub_slot & 1u]);
+    if (done) {
+        g_gpu.s3d_zero_wait_hits++;
+        irq_restore(ef);
+        return 0;
+    }
+    if (wait_all)       target = vq->avail_idx;
+    else if (wait_pres) target = g_gpu.s3d_pres_target;
+    else                target = g_gpu.s3d_sub_target[wait_sub_slot & 1u];
+    irq_restore(ef);
+
+    if_en = (int)((cpu_get_eflags() & 0x0200u) != 0u);
+    max_spins = if_en ? 200000000u : 4000000u;
+    start_ms = vmm_GetSystemTime();
+    spins = 0u;
+    while (((signed short)(*vq->used_idx_ptr - target)) < 0) {
+        cpu_pause();
+        spins++;
+        if ((spins & 0x3FFu) == 0u) {
+            if (spins >= max_spins ||
+                (if_en && (vmm_GetSystemTime() - start_ms) >= timeout_ms)) {
+                dbg_str("[viogpu9] TIMEOUT waiting for async 3D slot!\r\n");
+                g_gpu.err_count++;
+                ef = irq_save_disable();
+                vq->last_used_idx = *vq->used_idx_ptr;
+                if (vq->last_used_idx != vq->avail_idx) {
+                    g_gpu.ctrlq_stale = 1u;
+                }
+                if (g_gpu.s3d_inflight > 0u) {
+                    g_gpu.s3d_sub_busy[0] = 0u;
+                    g_gpu.s3d_sub_busy[1] = 0u;
+                    g_gpu.s3d_pres_busy   = 0u;
+                    g_gpu.s3d_inflight    = 0u;
+                    if (g_gpu.ctrl_busy > 0u) g_gpu.ctrl_busy--;
+                }
+                irq_restore(ef);
+                return -1;
+            }
+        }
+    }
+
+    ef = irq_save_disable();
+    viogpu_reap_async3d_locked();
+    irq_restore(ef);
+    return 0;
+}
+
+static void viogpu_wait_inflight_3d(void) {
+    if (!g_gpu.initialized || !g_gpu.s3d_inflight) return;
+    (void)viogpu_wait_async3d_locked(1u, 0u, 0u, 5000u);
+}
+
+/*
+ * Double-buffered Async SUBMIT_3D: copies VirGL command stream into ping-pong
+ * DMA slot 0/1, rings VirtIO doorbell, and returns immediately so Win98 CPU
+ * overlaps recording the next draw batch with QEMU/VirGL/OpenGL execution!
+ */
+static u32 gpu_submit_3d_async(u32 cid, const u8 *payload, u32 sz) {
+    vio_vq_t *vq = &g_gpu.ctrlq;
+    virtio_gpu_cmd_submit_t *req;
+    virtio_gpu_ctrl_hdr_t *resp;
+    u32 req_len = sizeof(*req) + sz;
+    u32 rem, pg, seg_len, ef, resp_phys;
+    u16 didx, base_d, cap_d, used_d, slot_ring;
+    u8 slot;
+
+    if (!ctrl_sync_acquire()) return WIN32_ERROR_GEN_FAILURE;
+
+    ef = irq_save_disable();
+    g_gpu.sync_waiting++;
+    irq_restore(ef);
+
+    viogpu_wait_inflight_2d();
+    if (g_gpu.ctrlq_stale) {
+        if (ctrlq_drain_stale(5000u) != 0) {
+            ef = irq_save_disable();
+            if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+            irq_restore(ef);
+            ctrl_sync_release();
+            return WIN32_ERROR_GEN_FAILURE;
+        }
+    }
+
+    slot = g_gpu.s3d_sub_next;
+    g_gpu.s3d_sub_next = (u8)(slot ^ 1u);
+
+    /* Only wait if OUR target ping-pong slot is still executing on host */
+    if (g_gpu.s3d_sub_busy[slot]) {
+        if (viogpu_wait_async3d_locked(0u, slot, 0u, 5000u) != 0) {
+            ef = irq_save_disable();
+            if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+            irq_restore(ef);
+            ctrl_sync_release();
+            return WIN32_ERROR_GEN_FAILURE;
+        }
+    } else if (g_gpu.s3d_inflight) {
+        ef = irq_save_disable();
+        viogpu_reap_async3d_locked();
+        irq_restore(ef);
+    }
+
+    req = (virtio_gpu_cmd_submit_t *)g_gpu.s3d_buf[slot];
+    k_memset(req, 0, sizeof(*req));
+    req->hdr.type     = VIRTIO_GPU_CMD_SUBMIT_3D;
+    req->hdr.flags    = 0u;
+    req->hdr.fence_id = 0u;
+    req->hdr.ctx_id   = cid;
+    req->size         = sz;
+    k_memcpy(g_gpu.s3d_buf[slot] + sizeof(*req), payload, sz);
+
+    resp = (virtio_gpu_ctrl_hdr_t *)(g_gpu.s3d_aux_lin + (slot ? S3D_RESP1_OFF : S3D_RESP0_OFF));
+    resp->type = 0u;
+    resp_phys = g_gpu.s3d_aux_phys + (slot ? S3D_RESP1_OFF : S3D_RESP0_OFF);
+
+    base_d = g_gpu.s3d_desc_base[slot];
+    cap_d  = g_gpu.s3d_desc_cap[slot];
+    didx   = base_d;
+    used_d = 0u;
+
+    rem = req_len;
+    pg  = 0u;
+    while (rem > 0u) {
+        u32 phys;
+        if (pg >= CMD_BUF_PAGES || (u16)(used_d + 1u) >= cap_d) {
+            ef = irq_save_disable();
+            if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+            irq_restore(ef);
+            ctrl_sync_release();
+            g_gpu.err_count++;
+            return WIN32_ERROR_GEN_FAILURE;
+        }
+        phys = g_gpu.s3d_pages_phys[slot][pg++];
+        seg_len = (rem >= 4096u) ? 4096u : rem;
+        rem -= seg_len;
+        while (rem > 0u && pg < CMD_BUF_PAGES &&
+               g_gpu.s3d_pages_phys[slot][pg] == phys + seg_len) {
+            u32 add = (rem >= 4096u) ? 4096u : rem;
+            seg_len += add;
+            rem -= add;
+            pg++;
+        }
+        vq->desc[didx].addr  = (u64)phys;
+        vq->desc[didx].len   = seg_len;
+        vq->desc[didx].flags = VRING_DESC_F_NEXT;
+        vq->desc[didx].next  = (u16)(didx + 1u);
+        didx++;
+        used_d++;
+    }
+
+    vq->desc[didx].addr  = (u64)resp_phys;
+    vq->desc[didx].len   = sizeof(virtio_gpu_ctrl_hdr_t);
+    vq->desc[didx].flags = VRING_DESC_F_WRITE;
+    vq->desc[didx].next  = 0u;
+
+    ef = irq_save_disable();
+    if (g_gpu.s3d_inflight == 0u) {
+        g_gpu.ctrl_busy++;
+        *vq->avail_flags = VRING_AVAIL_F_NO_INTERRUPT;
+    }
+    slot_ring = vq->avail_idx & (vq->size - 1u);
+    vq->avail_ring[slot_ring] = base_d;
+    cpu_mb();
+    vq->avail_idx++;
+    *vq->avail_idx_ptr = vq->avail_idx;
+    g_gpu.s3d_sub_target[slot] = vq->avail_idx;
+    g_gpu.s3d_sub_busy[slot]   = 1u;
+    g_gpu.s3d_inflight++;
+    g_gpu.s3d_async_submits++;
+    cpu_mb();
+    *vq->notify_addr = vq->index;
+    if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+    irq_restore(ef);
+
+    ctrl_sync_release();
+    return WIN32_NO_ERROR;
+}
+
+/*
+ * Pipelined Async PRESENT_3D (MaxFrameLatency = 1): drains only the PREVIOUS
+ * frame's RESOURCE_FLUSH (if still running), then queues the new frame's
+ * RESOURCE_FLUSH asynchronously and returns so Frame N+1 starts immediately!
+ */
+static u32 gpu_present_3d_async(u32 res_id, u32 x, u32 y, u32 w, u32 h) {
+    vio_vq_t *vq = &g_gpu.ctrlq;
+    virtio_gpu_resource_flush_t *cmd;
+    virtio_gpu_ctrl_hdr_t *resp;
+    u32 ef;
+    u16 base_d, slot_ring;
+
+    if (!ctrl_sync_acquire()) return WIN32_ERROR_GEN_FAILURE;
+
+    ef = irq_save_disable();
+    g_gpu.sync_waiting++;
+    irq_restore(ef);
+
+    viogpu_wait_inflight_2d();
+    if (g_gpu.ctrlq_stale) {
+        if (ctrlq_drain_stale(5000u) != 0) {
+            ef = irq_save_disable();
+            if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+            irq_restore(ef);
+            ctrl_sync_release();
+            return WIN32_ERROR_GEN_FAILURE;
+        }
+    }
+
+    /* Cap frame-ahead to 1: wait only if Frame N-1's present hasn't finished yet */
+    if (g_gpu.s3d_pres_busy) {
+        if (viogpu_wait_async3d_locked(0u, 0u, 1u, 5000u) != 0) {
+            ef = irq_save_disable();
+            if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+            irq_restore(ef);
+            ctrl_sync_release();
+            return WIN32_ERROR_GEN_FAILURE;
+        }
+    } else if (g_gpu.s3d_inflight) {
+        ef = irq_save_disable();
+        viogpu_reap_async3d_locked();
+        irq_restore(ef);
+    }
+
+    cmd  = (virtio_gpu_resource_flush_t *)(g_gpu.s3d_aux_lin + S3D_PRES_CMD_OFF);
+    resp = (virtio_gpu_ctrl_hdr_t *)(g_gpu.s3d_aux_lin + S3D_PRES_RESP_OFF);
+    k_memset(cmd, 0, sizeof(*cmd));
+    cmd->hdr.type    = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+    cmd->r.x         = x;
+    cmd->r.y         = y;
+    cmd->r.width     = w;
+    cmd->r.height    = h;
+    cmd->resource_id = res_id;
+    resp->type       = 0u;
+
+    base_d = g_gpu.s3d_pres_desc_base;
+    vq->desc[base_d].addr       = (u64)(g_gpu.s3d_aux_phys + S3D_PRES_CMD_OFF);
+    vq->desc[base_d].len        = sizeof(*cmd);
+    vq->desc[base_d].flags      = VRING_DESC_F_NEXT;
+    vq->desc[base_d].next       = (u16)(base_d + 1u);
+
+    vq->desc[base_d + 1u].addr  = (u64)(g_gpu.s3d_aux_phys + S3D_PRES_RESP_OFF);
+    vq->desc[base_d + 1u].len   = sizeof(*resp);
+    vq->desc[base_d + 1u].flags = VRING_DESC_F_WRITE;
+    vq->desc[base_d + 1u].next  = 0u;
+
+    ef = irq_save_disable();
+    if (g_gpu.s3d_inflight == 0u) {
+        g_gpu.ctrl_busy++;
+        *vq->avail_flags = VRING_AVAIL_F_NO_INTERRUPT;
+    }
+    slot_ring = vq->avail_idx & (vq->size - 1u);
+    vq->avail_ring[slot_ring] = base_d;
+    cpu_mb();
+    vq->avail_idx++;
+    *vq->avail_idx_ptr = vq->avail_idx;
+    g_gpu.s3d_pres_target = vq->avail_idx;
+    g_gpu.s3d_pres_busy   = 1u;
+    g_gpu.s3d_inflight++;
+    g_gpu.s3d_async_presents++;
+    cpu_mb();
+    *vq->notify_addr = vq->index;
+    if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+    irq_restore(ef);
+
+    ctrl_sync_release();
+    return WIN32_NO_ERROR;
+}
+
 /*
  * Drain any stale timed-out controlq descriptors before reusing desc[] or cmd_buf/resp_buf.
  * Returns 0 once ctrlq is fully caught up (last_used_idx == avail_idx), -1 if still stuck.
@@ -847,6 +1255,9 @@ static u32 gpu_ctrl_cmd_locked(u32 req_len, u32 resp_len, u32 timeout_ms) {
     irq_restore(ef);
 
     viogpu_wait_inflight_2d();
+    if (g_gpu.s3d_inflight) {
+        (void)viogpu_wait_async3d_locked(1u, 0u, 0u, timeout_ms);
+    }
 
     /* Never reuse live descriptors after a timeout without draining! */
     if (g_gpu.ctrlq_stale || vq->last_used_idx != vq->avail_idx) {
@@ -1528,6 +1939,9 @@ static int gpu_transfer_and_flush_2d(u32 res_id, u32 x, u32 y, u32 w, u32 h, u64
     }
 
     if (!ctrl_sync_acquire()) return -1;
+    if (g_gpu.s3d_inflight) {
+        (void)viogpu_wait_async3d_locked(1u, 0u, 0u, 2000u);
+    }
 
     if (g_gpu.ctrlq_stale || vq->last_used_idx != vq->avail_idx) {
         if (ctrlq_drain_stale(2000u) != 0) {
@@ -1743,6 +2157,7 @@ static void viogpu_destroy_scanout_2d(void) {
     g_gpu.pend_valid = 0;
     irq_restore(ef);
     viogpu_wait_inflight_2d();
+    viogpu_wait_inflight_3d();
 
     if (g_gpu.fb_res_id != 0) {
         gpu_set_scanout(0, 0, 0, 0, 0, 0);
@@ -2062,6 +2477,9 @@ static int viogpu_flush_2d_exec(u8 force_now, u32 x0, u32 y0, u32 x1, u32 y1, u8
             vq->last_used_idx = vq->avail_idx;
             g_gpu.ctrlq_stale = 0u;
         }
+        if (g_gpu.s3d_inflight) {
+            viogpu_reap_async3d_locked();
+        }
         /* Opportunistically harvest if QEMU already completed before IRQ ran */
         if (g_gpu.flush_inflight) {
             u16 need = (u16)(g_gpu.flush_expect_used ? g_gpu.flush_expect_used : 2u);
@@ -2079,8 +2497,10 @@ static int viogpu_flush_2d_exec(u8 force_now, u32 x0, u32 y0, u32 x1, u32 y1, u8
         }
 
         if (g_gpu.ctrlq_stale || g_gpu.flush_inflight || g_gpu.ctrl_busy > 0 || g_gpu.sync_waiting > 0) {
+            int need_timer = (g_gpu.s3d_inflight > 0u && !g_gpu.flush_inflight && g_gpu.flush_timer_handle == 0u);
             g_gpu.flushes_coalesced++;
             irq_restore(ef);
+            if (need_timer) viogpu_arm_flush_timer(FLUSH_COALESCE_MS);
             return 0;
         }
 
@@ -2108,6 +2528,9 @@ static int viogpu_flush_2d_exec(u8 force_now, u32 x0, u32 y0, u32 x1, u32 y1, u8
     }
 
     /* Fallback path when IRQ virtualization is unavailable: sync single-kick drain */
+    if (g_gpu.s3d_inflight) {
+        viogpu_reap_async3d_locked();
+    }
     if (g_gpu.ctrl_busy > 0) {
         g_gpu.flushes_coalesced++;
         irq_restore(ef);
@@ -3044,6 +3467,30 @@ static int viogpu_init(u8 is_dynamic) {
     (void)vq_setup(&g_gpu.curq, VIRTIO_GPU_VQ_CURSOR, CURQ_MAX_SIZE,
                    g_gpu.curq_lin, g_gpu.curq_phys);
 
+    /* 6b. Allocate double-buffered Async SUBMIT_3D + PRESENT_3D DMA rings (VirGL only) */
+    if ((g_gpu.flags & VIOGPU_FLAG_VIRGL) && g_gpu.ctrlq.size >= 8u) {
+        u32 r0 = 0u, r1 = 0u;
+        g_gpu.s3d_aux_lin = alloc_fixed_dma(1u, &g_gpu.s3d_aux_phys);
+        g_gpu.s3d_buf[0]  = (u8 *)alloc_dma_prefer_contig(CMD_BUF_PAGES, g_gpu.s3d_pages_phys[0], &r0);
+        g_gpu.s3d_buf[1]  = (u8 *)alloc_dma_prefer_contig(CMD_BUF_PAGES, g_gpu.s3d_pages_phys[1], &r1);
+        if (g_gpu.s3d_aux_lin && g_gpu.s3d_buf[0] && g_gpu.s3d_buf[1] &&
+            r0 > 0u && r1 > 0u && (r0 + 1u + r1 + 1u + 2u) <= g_gpu.ctrlq.size) {
+            g_gpu.s3d_desc_base[0]   = 0u;
+            g_gpu.s3d_desc_cap[0]    = (u16)(r0 + 1u);
+            g_gpu.s3d_desc_base[1]   = (u16)(r0 + 1u);
+            g_gpu.s3d_desc_cap[1]    = (u16)(r1 + 1u);
+            g_gpu.s3d_pres_desc_base = (u16)(r0 + 1u + r1 + 1u);
+            g_gpu.s3d_enabled        = 1u;
+            dbg_str("[viogpu9] Async3D double-buffer ON! (runs="); dbg_dec(r0);
+            dbg_char('+'); dbg_dec(r1); dbg_str(" descs=");
+            dbg_dec(r0 + r1 + 4u); dbg_char('/'); dbg_dec(g_gpu.ctrlq.size);
+            dbg_str(")\r\n");
+        } else {
+            dbg_str("[viogpu9] Async3D unavailable (runs="); dbg_dec(r0);
+            dbg_char('+'); dbg_dec(r1); dbg_str(") -> sync 3D fallback\r\n");
+        }
+    }
+
     /* 7. DRIVER_OK! */
     cc->device_status = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER
                       | VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
@@ -3174,6 +3621,7 @@ static void viogpu_reap_owner(u32 close_tag, u32 close_hdev, u8 last_proc_handle
     if (!has_any) return;
 
     viogpu_wait_inflight_2d();
+    viogpu_wait_inflight_3d();
 
     if (need_scanout_restore) {
         if (g_gpu.fb_res_id != 0u) {
@@ -3255,6 +3703,9 @@ static void viogpu_shutdown(void) {
     dbg_str(" coalesced="); dbg_dec(g_gpu.flushes_coalesced);
     dbg_str(" irqs="); dbg_dec(g_gpu.irq_count);
     dbg_str(" drains="); dbg_dec(g_gpu.async_irq_drains);
+    dbg_str(" s3d_sub="); dbg_dec(g_gpu.s3d_async_submits);
+    dbg_str(" s3d_pres="); dbg_dec(g_gpu.s3d_async_presents);
+    dbg_str(" s3d_0wait="); dbg_dec(g_gpu.s3d_zero_wait_hits);
     dbg_str(" cleaning resources & resetting VirtIO-GPU\r\n");
 
     /* Quiesce timer & block any new async 2D kicks before waiting/teardown */
@@ -3267,6 +3718,7 @@ static void viogpu_shutdown(void) {
     irq_restore(ef);
 
     viogpu_wait_inflight_2d();
+    viogpu_wait_inflight_3d();
     if (g_gpu.irq_handle != 0) {
         u32 h = g_gpu.irq_handle;
         ef = irq_save_disable();
@@ -3296,6 +3748,10 @@ static void viogpu_shutdown(void) {
     if (g_gpu.ctx_tbl)   { vmm_PageFree((u32)g_gpu.ctx_tbl, 0); g_gpu.ctx_tbl = 0; g_gpu.proc_tbl = 0; }
     if (g_gpu.res_tbl)   { vmm_PageFree((u32)g_gpu.res_tbl, 0); g_gpu.res_tbl = 0; }
     if (g_gpu.cur_fb)    { free_shared_pages((u32)g_gpu.cur_fb); g_gpu.cur_fb = 0; }
+    if (g_gpu.s3d_buf[1])  { vmm_PageFree((u32)g_gpu.s3d_buf[1], 0); g_gpu.s3d_buf[1] = 0; }
+    if (g_gpu.s3d_buf[0])  { vmm_PageFree((u32)g_gpu.s3d_buf[0], 0); g_gpu.s3d_buf[0] = 0; }
+    if (g_gpu.s3d_aux_lin) { vmm_PageFree(g_gpu.s3d_aux_lin, 0);     g_gpu.s3d_aux_lin = 0; }
+    g_gpu.s3d_enabled = 0u;
     if (g_gpu.resp_buf)  { vmm_PageFree((u32)g_gpu.resp_buf, 0); g_gpu.resp_buf = 0; }
     if (g_gpu.cmd_buf)   { vmm_PageFree((u32)g_gpu.cmd_buf, 0); g_gpu.cmd_buf = 0; }
     if (g_gpu.curq_lin)  { vmm_PageFree(g_gpu.curq_lin, 0); g_gpu.curq_lin = 0; }
@@ -3758,6 +4214,10 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
             return WIN32_ERROR_INVALID_PARAM;
         }
 
+        if (g_gpu.s3d_enabled) {
+            return gpu_submit_3d_async(cid, (const u8 *)dp->lpvInBuffer + sizeof(*in), sz);
+        }
+
         if (!ctrl_sync_acquire()) return WIN32_ERROR_GEN_FAILURE;
         req = (virtio_gpu_cmd_submit_t *)g_gpu.cmd_buf;
         k_memset(req, 0, sizeof(*req));
@@ -3865,6 +4325,9 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
             irq_restore(ef);
 
             if (rtype != VIRTIO_GPU_RESP_OK_NODATA) return WIN32_ERROR_GEN_FAILURE;
+        }
+        if (g_gpu.s3d_enabled) {
+            return gpu_present_3d_async(in->res_id, in->x, in->y, in->width, in->height);
         }
         rtype = gpu_resource_flush(in->res_id, in->x, in->y, in->width, in->height);
         return (rtype == VIRTIO_GPU_RESP_OK_NODATA) ? WIN32_NO_ERROR : WIN32_ERROR_GEN_FAILURE;

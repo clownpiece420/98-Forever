@@ -299,6 +299,12 @@ SUDOEOF
     ldconfig >/dev/null 2>&1 || true
     fc-cache -f >/dev/null 2>&1 || true
     sysctl -p /etc/sysctl.d/99-win98-userns.conf >/dev/null 2>&1 || true
+    if [ -w /sys/kernel/mm/transparent_hugepage/shmem_enabled ]; then
+      echo within_size > /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null || true
+    fi
+    if [ -w /sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages ]; then
+      echo 2048 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages 2>/dev/null || true
+    fi
 
     # Keep system smbd disabled so our unprivileged localhost-only win98-smb-bridge owns SMB1
     systemctl disable smbd nmbd >/dev/null 2>&1 || true

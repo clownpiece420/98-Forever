@@ -1063,11 +1063,25 @@ build_qemu_args() {
   fi
 
   if [[ "${use_blob}" == "1" ]]; then
+    local memfd_opts="memory-backend-memfd,id=ram0,size=${WIN98_RAM_MB}M,share=on"
+    local want_hp="${WIN98_HUGEPAGES:-auto}"
+    if [[ "${want_hp}" != "0" && "${want_hp}" != "off" ]]; then
+      local need_hp=$(( (WIN98_RAM_MB + 1) / 2 ))
+      local avail_mb=0 oc_hp=0 free_hp=0
+      avail_mb="$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)"
+      oc_hp="$(cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages 2>/dev/null || echo 0)"
+      free_hp="$(cat /sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages 2>/dev/null || echo 0)"
+      if (( WIN98_RAM_MB % 2 == 0 && (oc_hp + free_hp) >= need_hp )) && \
+         { [[ "${want_hp}" == "1" || "${want_hp}" == "on" ]] || (( HOST_RAM_MB >= 6144 && avail_mb >= WIN98_RAM_MB + 1024 )); }; then
+        memfd_opts+=",hugetlb=on,hugetlbsize=2M,prealloc=on"
+        log "2 MB Huge Pages ACTIVE for memory-backend-memfd (${need_hp} x 2M, prealloc=on, dynamic overcommit)"
+      fi
+    fi
     QEMU_ARGS=(
       "${QEMU_BIN}"
       -machine "pc,acpi=on,vmport=on,hpet=off,memory-backend=ram0"
       -m "${WIN98_RAM_MB}"
-      -object "memory-backend-memfd,id=ram0,size=${WIN98_RAM_MB}M,share=on"
+      -object "${memfd_opts}"
     )
   else
     QEMU_ARGS=(

@@ -98,7 +98,8 @@ win98_install_host_tuning() {
            "${rootfs}/etc/systemd/user/pipewire.service.d" \
            "${rootfs}/etc/systemd/user/pipewire-pulse.service.d" \
            "${rootfs}/etc/X11/xorg.conf.d" \
-           "${rootfs}/etc/polkit-1/rules.d"
+           "${rootfs}/etc/polkit-1/rules.d" \
+           "${rootfs}/etc/tmpfiles.d"
 
   cat > "${rootfs}/etc/security/limits.d/99-win98-audio.conf" <<'EOF'
 @audio  -   rtprio   95
@@ -151,6 +152,14 @@ polkit.addRule(function(action, subject) {
         return polkit.Result.YES;
     }
 });
+EOF
+
+  # Enable dynamic 2 MB Huge Pages (zero static RAM reservation!) for QEMU's
+  # memory-backend-memfd (hugetlb=on,prealloc=on) and shmem/displaysurface THP.
+  # Shrinks 3 GB Win98 KVM EPT table from 768,000 x 4 KB -> 1,536 x 2 MB (512x less TLB pressure).
+  cat > "${rootfs}/etc/tmpfiles.d/win98-hugepages.conf" <<'EOF'
+w /sys/kernel/mm/transparent_hugepage/shmem_enabled - - - - within_size
+w /sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages - - - - 2048
 EOF
 
   mkdir -p "${rootfs}/etc/sysctl.d" "${rootfs}/etc/X11" "${rootfs}/etc/modprobe.d"

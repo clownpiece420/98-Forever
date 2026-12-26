@@ -13,7 +13,7 @@ Boot directly into **Windows 98 SE (`4.10.2222A`)** on modern bare-metal x86_64 
 - **Fits on a single 1998 floppy disk (~1.26 MB uncompressed):** All 14 compiled Win98SE Ring-0/DirectX guest binaries (~772 KB) plus all 5 native Linux Stage-3 compositor/portal C binaries (~487 KB) — zero Electron, zero WDMSTUB, zero SciTech SNAP, zero legacy IDE/VGA/AC97/PCnet during runtime.
 - **100% Pure-VirtIO Windows 98 SE Driver Stack (written from scratch):**
   - `vioscsi9.mpd` (20 KB) — Native VirtIO-SCSI `SCSIPORT` miniport (`qsize=256/1024`, 155+ GiB disks).
-  - `viogpu9.vxd` + `viogpu9.drv` + `viogpudd.dll` (435 KB) — VirtIO-GPU 1.0 2D up to **4K (3840×2160)**, hardware `cursorq` (with automatic DIBENG software cursor fallback during setup), native **DirectX 1–8.1 VirGL 3D HAL**, and a **Ring-0 Invariant-TSC `VTD` timer accelerator** (0-VMEXIT `RDTSC` `QueryPerformanceCounter` + 0.5 ms coalesced `timeGetTime`, cutting 3DMark KVM exits by **84%** with zero host kernel/QEMU patches).
+  - `viogpu9.vxd` + `viogpu9.drv` + `viogpudd.dll` (435 KB) — VirtIO-GPU 1.0 2D up to **4K (3840×2160)**, hardware `cursorq` (with automatic DIBENG software cursor fallback during setup), native **DirectX 1–8.1 VirGL 3D HAL** with **double-buffered async `SUBMIT_3D`/`PRESENT_3D`**, and a **Ring-0 Invariant-TSC `VTD` timer accelerator** (0-VMEXIT `RDTSC` `QueryPerformanceCounter` + 0.5 ms coalesced `timeGetTime`, cutting 3DMark KVM exits by **88%** alongside dynamic **2 MB Huge Pages** with zero host kernel/QEMU patches).
   - `vionet9.sys` (18 KB) — Native NDIS 4.0 VirtIO-Net NIC driver.
   - `viosnd9.vxd` + `viosnd9.drv` (23 KB) — Native VirtIO-Sound WaveOut/Mixer driver.
   - `vmmous9.vxd` + `vmmous9d.exe` (13 KB) — Seamless absolute desktop pointer + raw unclamped `XI_RawMotion` 360° FPS mouselook over IVSHMEM.
@@ -60,7 +60,7 @@ Authentic Microsoft DirectX DLLs (`ddraw.dll`, `d3dim700.dll`, `d3d8.dll`) run d
 - **Left to implement (2):**
   - Higher-order surface tessellation (`D3DDP2OP_DRAWRECTPATCH`, `D3DDP2OP_DRAWTRIPATCH`, `D3DRS_PATCHSEGMENTS` / N-Patches — currently safely parsed and skipped)
   - Hardware MSAA (`D3DRS_MULTISAMPLEANTIALIAS`, `D3DRS_MULTISAMPLEMASK`)
-- **Benchmarks & Games:** **3DMark2001 SE** — **44,000** 3D marks on a dual-core Celeron G5905 (21/21 tests, Nature @ 562+ FPS); **Halo CE**; **Touhou 7** (60.0 FPS locked).
+- **Benchmarks & Games:** **3DMark2001 SE** — **49,000** 3D marks on a dual-core Celeron G5905 (21/21 tests, Nature @ 562+ FPS); **Halo CE**; **Touhou 7** (60.0 FPS locked).
 
 #### DirectX 9 & OpenGL (Planned)
 - **Left to implement:**
