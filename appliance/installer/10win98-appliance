@@ -504,10 +504,13 @@ fi
 step_info "Writing /etc/win98-appliance.conf (user=${SVC_USER})"
 CONF="/target/etc/win98-appliance.conf"
 if [ -f "${CONF}" ]; then
+  SD_ACT="poweroff"
+  [ "${DO_POWEROFF}" = "0" ] && SD_ACT="stay"
   sed -i \
     -e "s/^WIN98_MODE=.*/WIN98_MODE=\"${APPL_MODE}\"/" \
     -e "s/^WIN98_DISK_SIZE=.*/WIN98_DISK_SIZE=\"${DISK_SIZE}\"/" \
     -e "s/^WIN98_RAM_MB=.*/WIN98_RAM_MB=\"${RAM_MB}\"/" \
+    -e "s/^WIN98_SHUTDOWN_ACTION=.*/WIN98_SHUTDOWN_ACTION=\"${SD_ACT}\"/" \
     -e "s/^WIN98_AUTO_POWEROFF=.*/WIN98_AUTO_POWEROFF=\"${DO_POWEROFF}\"/" \
     -e "s|^WIN98_USER=.*|WIN98_USER=\"${SVC_USER}\"|" \
     -e "s|^WIN98_DATA_DIR=.*|WIN98_DATA_DIR=\"${SVC_HOME}\"|" \

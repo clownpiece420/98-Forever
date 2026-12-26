@@ -1,13 +1,15 @@
 /*
  * bios_ui.h - Pure, deterministic Award v4.51PG POST & CMOS Setup state machine
  *
- * Completely decoupled from framebuffer/TTY/filesystem I/O so every navigation
- * path, confirmation modal, dirty check, and 80x25 CP437 screen render can be
- * exhaustively unit-tested in-process.
+ * Completely decoupled from framebuffer/TTY I/O; backup, log, and media hooks
+ * are injectable via bios_runtime_ctx_t so every interactive screen, modal,
+ * confirmation guard, and 80x25 CP437 render can be exhaustively unit-tested.
  */
 #ifndef CIRNO_BIOS_UI_H
 #define CIRNO_BIOS_UI_H
 
+#include "bios_backup.h"
+#include "bios_logs.h"
 #include "bios_schema.h"
 #include "bios_sysinfo.h"
 
@@ -71,7 +73,7 @@ typedef struct {
 
 typedef struct {
     bios_cell_t cells[BIOS_ROWS][BIOS_COLS];
-    bool        draw_post_sprites; /* True on SCR_POST -> VGA renderer blits emblem + EPA badge */
+    bool        draw_post_sprites; /* True on BSCR_POST -> VGA renderer blits emblem + EPA badge */
 } bios_grid_t;
 
 typedef enum {
@@ -83,7 +85,11 @@ typedef enum {
     BKEY_ENTER,
     BKEY_ESC,
     BKEY_SPACE,
+    BKEY_TAB,
+    BKEY_BACKSPACE,
     BKEY_DEL,
+    BKEY_HOME,
+    BKEY_END,
     BKEY_PLUS,
     BKEY_MINUS,
     BKEY_PGUP,
@@ -97,6 +103,16 @@ typedef enum {
     BKEY_Y,
     BKEY_N,
     BKEY_Q,
+    BKEY_C,
+    BKEY_R,
+    BKEY_D,
+    BKEY_G,
+    BKEY_K,
+    BKEY_L,
+    BKEY_1,
+    BKEY_2,
+    BKEY_3,
+    BKEY_4,
     BKEY_OTHER,
 } bios_key_t;
 
@@ -104,11 +120,18 @@ typedef enum {
     BSCR_POST = 0,
     BSCR_MAIN,
     BSCR_CATEGORY,
+    BSCR_MEDIA,
+    BSCR_BACKUP,
     BSCR_HEALTH,
+    BSCR_LOGVIEW,
+    BSCR_NETWORK,
     BSCR_CONFIRM_SAVE,
     BSCR_CONFIRM_DISCARD,
     BSCR_CONFIRM_OPTIMIZED,
     BSCR_CONFIRM_SAFE,
+    BSCR_CONFIRM_SNAP_APPLY,
+    BSCR_CONFIRM_SNAP_DEL,
+    BSCR_CONFIRM_GOLDEN,
     BSCR_MESSAGE,
 } bios_screen_t;
 
@@ -120,37 +143,76 @@ typedef enum {
 } bios_action_t;
 
 typedef struct {
-    bios_screen_t  screen;
-    bios_screen_t  return_screen;   /* Screen behind modal confirm/message dialog */
-    bios_config_t  cfg;             /* Working config */
-    bios_config_t  snapshot_cfg;    /* Baseline for F5 (Previous Values) & discard */
-    bios_sysinfo_t sys;
+    const char              *disk_path;
+    const char              *golden_path;
+    const char              *resync_flag_path;
+    const char              *log_dir;
+    const bios_backup_ops_t *backup_ops;
+    /* Optional mockable hooks (NULL -> default real implementations) */
+    int (*media_scan)(bios_item_kind_t kind, bios_media_list_t *out);
+    int (*log_load)(const char *log_dir, int tab, bios_log_buf_t *out);
+    void (*refresh_sysinfo)(bios_sysinfo_t *sys, int guest_ram_mb,
+                            const char *disk_path, const char *golden_path);
+} bios_runtime_ctx_t;
+
+typedef struct {
+    bios_screen_t      screen;
+    bios_screen_t      return_screen;   /* Screen behind modal confirm/message dialog */
+    bios_config_t      cfg;             /* Working config */
+    bios_config_t      snapshot_cfg;    /* Baseline for F5 (Previous Values) & discard */
+    bios_sysinfo_t     sys;
+    bios_runtime_ctx_t rt;
 
     /* POST animation & timer */
-    uint32_t       post_elapsed_ms;
-    int            post_delay_sec;  /* 0=immediate, >0=seconds, -1=wait for keypress */
-    bool           post_wait_key;
+    uint32_t           post_elapsed_ms;
+    int                post_delay_sec;  /* 0=immediate, >0=seconds, -1=wait for keypress */
+    bool               post_wait_key;
 
-    /* Main menu 2-column cursor: col 0 (0..4) | col 1 (0..5) */
-    int            main_col;
-    int            main_row;
+    /* Main menu 2-column cursor: col 0 (0..5) | col 1 (0..7) */
+    int                main_col;
+    int                main_row;
 
     /* Category submenu */
-    bios_cat_t     active_cat;
-    int            cat_cursor;
+    bios_cat_t         active_cat;
+    int                cat_cursor;
+    int                cat_scroll;
+
+    /* Virtual Media picker (BSCR_MEDIA) */
+    int                media_item_idx;
+    bios_media_list_t  media_list;
+    int                media_cursor;
+    int                media_scroll;
+
+    /* Baka-Proof Backup Manager (BSCR_BACKUP) */
+    bios_backup_list_t backups;
+    int                backup_cursor;
+    int                backup_scroll;
+    char               backup_status[80];
+    bool               backup_status_err;
+
+    /* Built-in 4-Tab Log Viewer (BSCR_LOGVIEW) */
+    int                log_tab;
+    int                log_scroll;
+    bios_log_buf_t     log_buf;
 
     /* Modal status/error message */
-    char           msg_title[48];
-    char           msg_body[160];
-    bool           msg_is_error;
+    char               msg_title[48];
+    char               msg_body[160];
+    bool               msg_is_error;
 } bios_state_t;
 
 void          bios_ui_init(bios_state_t *st, const bios_config_t *loaded_cfg,
                            const bios_sysinfo_t *sys, bool start_in_post);
+void          bios_ui_set_runtime(bios_state_t *st, const bios_runtime_ctx_t *rt);
 bios_action_t bios_ui_tick(bios_state_t *st, uint32_t dt_ms);
 bios_action_t bios_ui_handle_key(bios_state_t *st, bios_key_t key);
 void          bios_ui_show_message(bios_state_t *st, const char *title,
                                    const char *body, bool is_error);
 void          bios_ui_render(const bios_state_t *st, bios_grid_t *grid);
+
+/* Helpers to open/refresh interactive screens (also used by --dump-ppm & tests) */
+void          bios_ui_open_backup(bios_state_t *st);
+void          bios_ui_open_logview(bios_state_t *st, int tab);
+void          bios_ui_open_media_picker(bios_state_t *st, int item_idx);
 
 #endif /* CIRNO_BIOS_UI_H */

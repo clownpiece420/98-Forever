@@ -2066,6 +2066,18 @@ static void query_window_csd(session_t *s, portal_xwin_t *pw,
 
     uint16_t min_w = pw ? pw->min_w : 0;
     uint16_t min_h = pw ? pw->min_h : 0;
+    /* CIRNO-9 BIOS override: WIN98_PORTAL_CSD=win98 | borderless | auto */
+    {
+        const char *csd_env = getenv("WIN98_PORTAL_CSD");
+        if (csd_env) {
+            if (strcmp(csd_env, "win98") == 0) {
+                csd = 0;
+                self_mr = 0;
+            } else if (strcmp(csd_env, "borderless") == 0) {
+                csd = 1;
+            }
+        }
+    }
     if (out_csd)     *out_csd     = csd;
     if (out_self_mr) *out_self_mr = self_mr;
     if (out_min_w)   *out_min_w   = min_w;
@@ -4307,6 +4319,11 @@ static pid_t start_xwayland_rootless(const char *disp_str, int wl_sock_fd) {
         setenv("WAYLAND_SOCKET", wfd, 1);
         unsetenv("WAYLAND_DISPLAY");
         unsetenv("LIBGL_ALWAYS_SOFTWARE");
+        /* CIRNO-9 BIOS rescue escape hatch: WIN98_XWAYLAND_GLAMOR=sw */
+        const char *glamor_env = getenv("WIN98_XWAYLAND_GLAMOR");
+        if (glamor_env && strcmp(glamor_env, "sw") == 0) {
+            setenv("XWAYLAND_NO_GLAMOR", "1", 1);
+        }
 
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
@@ -4432,18 +4449,35 @@ static void close_inherited_fds(void) {
     for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
 }
 
+static void apply_nv550_vk_sync_env(void) {
+    /* CIRNO-9 BIOS WIN98_NV550_SYNC: auto | force | off (legacy 0 = off) */
+    const char *sync_env = getenv("WIN98_NV550_SYNC");
+    if (sync_env && (strcmp(sync_env, "0") == 0 || strcmp(sync_env, "off") == 0)) {
+        setenv("WIN98_NV550_SYNC", "0", 1);
+        setenv("DISABLE_WIN98_NV550_VK_SYNC", "1", 1);
+        unsetenv("WIN98_NV550_VK_SYNC_FORCE");
+    } else if (sync_env && (strcmp(sync_env, "force") == 0 || strcmp(sync_env, "1") == 0)) {
+        unsetenv("DISABLE_WIN98_NV550_VK_SYNC");
+        setenv("WIN98_NV550_VK_SYNC_FORCE", "1", 1);
+    }
+}
+
 static void setup_child_env_common(const session_t *s) {
     /* Drop any inherited ambient/effective capabilities (e.g. CAP_WAKE_ALARM from
      * PAM/systemd) so bubblewrap / Steam pressure-vessel / Flatpak user namespaces
-     * never fail with "Unexpected capabilities but not setuid"! */
+     * never fail with "Unexpected capabilities but not setuid"!
+     * Controlled by CIRNO-9 BIOS toggle WIN98_CAP_DROP (1=default on, 0=off). */
+    const char *cap_env = getenv("WIN98_CAP_DROP");
+    if (!cap_env || strcmp(cap_env, "0") != 0) {
 #ifdef PR_CAP_AMBIENT
-    prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+        prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
 #endif
-    {
-        struct __user_cap_header_struct chdr = { _LINUX_CAPABILITY_VERSION_3, 0 };
-        struct __user_cap_data_struct cdata[2];
-        memset(cdata, 0, sizeof(cdata));
-        syscall(SYS_capset, &chdr, cdata);
+        {
+            struct __user_cap_header_struct chdr = { _LINUX_CAPABILITY_VERSION_3, 0 };
+            struct __user_cap_data_struct cdata[2];
+            memset(cdata, 0, sizeof(cdata));
+            syscall(SYS_capset, &chdr, cdata);
+        }
     }
     /* Guarantee valid UTF-8 locale so Qt/Chromium/Electron render CJK & Emoji cleanly (#40) */
     if (!setlocale(LC_CTYPE, "")) {
@@ -4459,6 +4493,7 @@ static void setup_child_env_common(const session_t *s) {
     if (access("/run/win98-appliance/portal-dbus.sock", F_OK) == 0) {
         setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/win98-appliance/portal-dbus.sock", 1);
     }
+    apply_nv550_vk_sync_env();
 }
 
 static int read_portal_argfile(const char *arg, char *out, size_t cap) {
@@ -4541,12 +4576,21 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
              * pressure-vessel/reaper/srt-/streaming_client/plain xterm; streaming_client loads
              * the shim via its own wrapper when WIN98_NV550_SYNC != 0, and nv550_sync_shim.c
              * also self-bypasses those processes safely). */
-            int need_nv550 = host_needs_nv550_sync_shim();
-            if (!need_nv550) {
-                setenv("WIN98_NV550_SYNC", "0", 1);
-            }
+            /* CIRNO-9 BIOS toggle WIN98_NV550_SYNC: auto | force | off (legacy 0 = off) */
             const char *sync_env = getenv("WIN98_NV550_SYNC");
-            int sync_disabled = (sync_env && sync_env[0] == '0');
+            int sync_disabled = (sync_env && (strcmp(sync_env, "0") == 0 || strcmp(sync_env, "off") == 0));
+            int sync_forced   = (sync_env && (strcmp(sync_env, "force") == 0 || strcmp(sync_env, "1") == 0));
+            int need_nv550 = 0;
+            if (sync_disabled) {
+                need_nv550 = 0;
+            } else if (sync_forced) {
+                need_nv550 = (access("/usr/local/lib/libwin98_nv550_sync.so", R_OK) == 0);
+            } else {
+                need_nv550 = host_needs_nv550_sync_shim();
+                if (!need_nv550) {
+                    setenv("WIN98_NV550_SYNC", "0", 1);
+                }
+            }
             /* Extract executable basename (first non-env/non-wrapper token) so URLs/args
              * containing e.g. "steam" never accidentally bypass the shim. */
             char app_base[128];

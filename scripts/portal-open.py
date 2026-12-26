@@ -381,6 +381,30 @@ def load_apps_index() -> dict:
     return {"apps": []}
 
 
+def steam_portal_cmd() -> str:
+    """Resolve Steam launch command honoring CIRNO-9 BIOS WIN98_STEAM_CEF_GPU (auto|disable|hw)."""
+    steam_bin = shutil.which("steam") or "/usr/games/steam"
+    mode = (os.environ.get("WIN98_STEAM_CEF_GPU") or "auto").strip().lower()
+    if mode == "hw":
+        return f"exec {steam_bin}"
+    if mode == "disable":
+        return f"exec {steam_bin} -cef-disable-gpu-compositing"
+    # Auto: disable CEF GPU compositing only on NVIDIA <=550 (when /sys/module/nvidia_drm exists
+    # and driver version < 555); keep hardware CEF on AMD/Intel/NVIDIA 555+.
+    disable_cef = False
+    if os.path.isdir("/sys/module/nvidia_drm"):
+        disable_cef = True
+        try:
+            with open("/sys/module/nvidia/version", encoding="utf-8", errors="ignore") as vf:
+                ver_txt = vf.read().strip()
+            maj = int(ver_txt.split(".", 1)[0])
+            if maj >= 555:
+                disable_cef = False
+        except Exception:
+            pass
+    return f"exec {steam_bin} -cef-disable-gpu-compositing" if disable_cef else f"exec {steam_bin}"
+
+
 def find_app_by_slug(index: dict, slug: str) -> dict | None:
     sl = slug.strip().lower()
     if not sl:
@@ -400,7 +424,7 @@ def find_app_by_slug(index: dict, slug: str) -> dict | None:
     if sl in ("discord", "discord-portal"):
         return {"slug": "discord", "portal_app": "exec discord-portal", "is_browser": False}
     if sl == "steam":
-        return {"slug": "steam", "portal_app": "exec /usr/games/steam -cef-disable-gpu-compositing", "is_browser": False}
+        return {"slug": "steam", "portal_app": steam_portal_cmd(), "is_browser": False}
     return None
 
 
@@ -765,7 +789,7 @@ def main() -> int:
                 browser_hint=handler.get("slug", "") if is_b else "",
             )
         if scheme == "steam" and (shutil.which("steam") or os.path.isfile("/usr/games/steam")):
-            return launch_or_reuse_linux_app("exec /usr/games/steam -cef-disable-gpu-compositing", raw, is_browser=False)
+            return launch_or_reuse_linux_app(steam_portal_cmd(), raw, is_browser=False)
         if scheme == "discord" and (shutil.which("discord-portal") or os.path.isfile("/usr/local/bin/discord-portal")):
             return launch_or_reuse_linux_app("exec discord-portal", raw, is_browser=False)
         sys.stderr.write(f"[portal-open] No handler registered for URI scheme '{scheme}:'\n")

@@ -357,6 +357,12 @@ def resolve_icon_file(icon_name: str, extra_theme_path: str = "") -> str | None:
         "/usr/local/share/icons",
         "/usr/share/icons",
     ]
+    if (os.environ.get("WIN98_ICON_PRIORITY") or "user").strip().lower() == "system":
+        icon_roots = [
+            "/usr/share/icons",
+            "/usr/local/share/icons",
+            os.path.join(os.path.expanduser("~"), ".local", "share", "icons"),
+        ]
     for root in icon_roots:
         for th in ("hicolor", "Adwaita", "breeze", "gnome"):
             for sz in ("32x32", "48x48", "64x64", "24x24", "16x16", "256x256", "scalable"):

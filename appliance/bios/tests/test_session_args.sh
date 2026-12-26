@@ -54,6 +54,14 @@ assert_not_has() {
 
 echo "=== CIRNO-9 BIOS -> win98-session QEMU Args Integration Tests ==="
 
+# Case 0: Stock appliance/config/win98-appliance.conf validates with 0 warnings!
+if "${CIRNO_BIOS}" --check-conf --conf "${APP_ROOT}/appliance/config/win98-appliance.conf" >/dev/null; then
+  PASS=$((PASS + 1))
+else
+  echo "  [FAIL] stock win98-appliance.conf had --check-conf warnings!" >&2
+  FAIL=$((FAIL + 1))
+fi
+
 # Case 1: Optimized defaults
 cat > "${TMPDIR}/c1.conf" <<'EOF'
 WIN98_RAM_MB="3072"
@@ -122,22 +130,37 @@ assert_has     "safe 2d vga"      "$OUT" "virtio-vga,id=vga0,addr=0x2"
 assert_not_has "safe no blob"     "$OUT" "blob=true"
 assert_not_has "safe no dbus"     "$OUT" "dbus,addr="
 
-# Case 4: Full cirno-bios --apply-staged -> win98-session round-trip
+# Case 4: Full cirno-bios --apply-staged -> win98-session round-trip (including ISO/Floppy/GPU node!)
 cp "${TMPDIR}/c1.conf" "${TMPDIR}/c4.conf"
 cat > "${TMPDIR}/staged.conf" <<'EOF'
 WIN98_RAM_MB="1536"
 WIN98_CPU_MODEL="host-invtsc"
 WIN98_SCSI_IOTHREAD="on"
 WIN98_USB_MODE="off"
+WIN98_GPU_NODE="renderD129"
+WIN98_BOOT_TARGET="cdrom"
+WIN98_BOOT_ISO="/var/lib/win98-disks/isos/th07.iso"
+WIN98_BOOT_FLOPPY="/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima"
+WIN98_VTD_TSC="pit"
+WIN98_SCALE_MODE="integer"
+WIN98_PW_MIN_QUANTUM="2048"
+WIN98_NV550_SYNC="off"
+WIN98_SHUTDOWN_ACTION="bios"
 EOF
 chmod 0600 "${TMPDIR}/staged.conf"
 "${CIRNO_BIOS}" --apply-staged "${TMPDIR}/staged.conf" --conf "${TMPDIR}/c4.conf" >/dev/null
 "${CIRNO_BIOS}" --check-conf --conf "${TMPDIR}/c4.conf" >/dev/null
 OUT="$(run_dry "${TMPDIR}/c4.conf")"
-assert_has     "roundtrip ram"    "$OUT" "size=1536M"
-assert_has     "roundtrip invtsc" "$OUT" "host,migratable=no,host-cache-info=on"
-assert_has     "roundtrip ioth"   "$OUT" "iothread=ioth0"
-assert_not_has "roundtrip no usb" "$OUT" "usb-ehci"
+assert_has     "roundtrip ram"      "$OUT" "size=1536M"
+assert_has     "roundtrip invtsc"   "$OUT" "host,migratable=no,host-cache-info=on"
+assert_has     "roundtrip ioth"     "$OUT" "iothread=ioth0"
+assert_not_has "roundtrip no usb"   "$OUT" "usb-ehci"
+assert_has     "roundtrip gpu 129"  "$OUT" "rendernode=/dev/dri/renderD129"
+assert_has     "roundtrip boot cd"  "$OUT" "order=dc,menu=on"
+assert_has     "roundtrip cd bidx"  "$OUT" "scsi-cd,bus=vscsi0.0,scsi-id=1,id=cdrom0,drive=hostcd0,bootindex=1"
+assert_has     "roundtrip hd bidx2" "$OUT" "scsi-hd,bus=vscsi0.0,scsi-id=0,drive=osdisk0,bootindex=2"
+assert_has     "roundtrip iso drv"  "$OUT" "file=/var/lib/win98-disks/isos/th07.iso,format=raw,if=none,id=hostcd0,media=cdrom,readonly=on"
+assert_has     "roundtrip flp drv"  "$OUT" "file=/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima,format=raw,if=floppy,readonly=on"
 
 # Case 5: Low-RAM (4GB) host auto-caps guest RAM safely & skips hugepages
 OUT="$(run_dry "${TMPDIR}/c1.conf" WIN98_DRY_RUN_HOST_RAM_MB="4096" WIN98_DRY_RUN_AVAIL_MB="3000")"
@@ -178,7 +201,44 @@ OUT="$(run_dry "${TMPDIR}/c1.conf" WIN98_DRY_RUN_CMDLINE="quiet nomodeset")"
 assert_has     "nomodeset 2d vga"  "$OUT" "virtio-vga,id=vga0,addr=0x2"
 assert_not_has "nomodeset no gl"   "$OUT" "virtio-vga-gl"
 
-# Case 10: win98-ctl never executes shell payloads inside CONF (read_conf_var safety check)
+# Case 10: Boot Target = safe-2d forces 2D VGA + Stage-2 without changing GL_MODE; floppy boot order
+cat > "${TMPDIR}/c10.conf" <<'EOF'
+WIN98_BOOT_TARGET="safe-2d"
+WIN98_GL_MODE="auto"
+WIN98_STAGE3="auto"
+WIN98_HOST_CDROM="none"
+EOF
+OUT="$(run_dry "${TMPDIR}/c10.conf")"
+assert_has     "safe-2d 2d vga"   "$OUT" "virtio-vga,id=vga0,addr=0x2"
+assert_not_has "safe-2d no gl"    "$OUT" "virtio-vga-gl"
+assert_not_has "safe-2d no dbus"  "$OUT" "dbus,addr="
+
+cat > "${TMPDIR}/c11.conf" <<'EOF'
+WIN98_BOOT_TARGET="floppy"
+WIN98_BOOT_ISO="/home/test/bad,comma.iso"
+WIN98_BOOT_FLOPPY="/usr/share/win98-appliance/patcher9x/patcher9x-boot.ima"
+WIN98_RAM_MB="0800"
+WIN98_PW_MIN_QUANTUM="0512"
+WIN98_HOST_CDROM="none"
+EOF
+OUT="$(run_dry "${TMPDIR}/c11.conf")"
+assert_has     "floppy order=ac"      "$OUT" "order=ac,menu=on"
+assert_has     "floppy bootindexA=1"  "$OUT" "isa-fdc.bootindexA=1"
+assert_has     "floppy hd bootindex2" "$OUT" "scsi-hd,bus=vscsi0.0,scsi-id=0,drive=osdisk0,bootindex=2"
+assert_has     "octal-safe ram 800"   "$OUT" "size=800M,share=on"
+assert_not_has "comma iso blocked"    "$OUT" "bad,comma.iso"
+
+# Case 11b: cdrom boot target with NO ISO/CD keeps bootindex=1 on HD; colon protocol ISO rejected
+cat > "${TMPDIR}/c11b.conf" <<'EOF'
+WIN98_BOOT_TARGET="cdrom"
+WIN98_BOOT_ISO="nbd:127.0.0.1:10809/evil.iso"
+WIN98_HOST_CDROM="none"
+EOF
+OUT="$(run_dry "${TMPDIR}/c11b.conf")"
+assert_has     "empty cd hd bootindex1" "$OUT" "scsi-hd,bus=vscsi0.0,scsi-id=0,drive=osdisk0,bootindex=1"
+assert_not_has "colon proto rejected"   "$OUT" "nbd:127.0.0.1"
+
+# Case 12: win98-ctl never executes shell payloads inside CONF (read_conf_var safety check)
 PWN_MARK="${TMPDIR}/pwned"
 cat > "${TMPDIR}/evil.conf" <<EOF
 WIN98_USER="\$(touch ${PWN_MARK})"

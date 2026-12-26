@@ -327,6 +327,12 @@ def resolve_icon_path(icon_name: str) -> str | None:
         "/usr/local/share/icons",
         "/usr/share/icons",
     ]
+    if (os.environ.get("WIN98_ICON_PRIORITY") or "user").strip().lower() == "system":
+        icon_roots = [
+            "/usr/share/icons",
+            "/usr/local/share/icons",
+            os.path.join(WIN98_HOME, ".local", "share", "icons"),
+        ]
     for root in icon_roots:
         for th in themes:
             for sz in sizes:
@@ -838,9 +844,23 @@ def discover_desktop_apps() -> list[dict]:
                 slug_hint = "discord"
                 is_browser = False
             elif app_id == "steam":
-                # Avoid NVIDIA 550 Xwayland GLX child-window GOB tiling corruption in CEF webviews;
-                # Steam games / Proton / DXVK still run with 100% full native GPU hardware acceleration!
-                portal_app = "exec /usr/games/steam -cef-disable-gpu-compositing"
+                # Honor CIRNO-9 BIOS WIN98_STEAM_CEF_GPU (auto | disable | hw);
+                # Steam games / Proton / DXVK always run with 100% full native GPU acceleration!
+                cef_mode = (os.environ.get("WIN98_STEAM_CEF_GPU") or "auto").strip().lower()
+                use_sw_cef = (cef_mode == "disable")
+                if cef_mode == "auto" and os.path.isdir("/sys/module/nvidia_drm"):
+                    use_sw_cef = True
+                    try:
+                        with open("/sys/module/nvidia/version", encoding="utf-8", errors="ignore") as vf:
+                            vtxt = vf.read().strip()
+                        if int(vtxt.split(".", 1)[0]) >= 555:
+                            use_sw_cef = False
+                    except Exception:
+                        pass
+                portal_app = (
+                    "exec /usr/games/steam -cef-disable-gpu-compositing"
+                    if use_sw_cef else "exec /usr/games/steam"
+                )
                 nice_name = "Steam"
                 slug_hint = "steam"
                 is_browser = False
@@ -1317,17 +1337,44 @@ def main() -> int:
     last_snap = ""
     synced_once = False
     last_assoc_snap = 0.0
+    disk_img_dir = os.path.dirname(os.environ.get("WIN98_DISK_IMAGE", "/var/lib/win98-disks/win98.qcow2"))
+    resync_flags = list(dict.fromkeys([
+        os.path.join(os.environ.get("WIN98_DISK_DIR", "/var/lib/win98-disks"), ".portal-resync-needed"),
+        os.path.join(disk_img_dir, ".portal-resync-needed"),
+        os.path.join(WIN98_HOME, ".portal-resync-needed"),
+    ]))
+    handled_unlinked: dict[str, tuple[int, int]] = {}
     while True:
         if os.path.isdir(os.path.join(WIN98_C, "WINDOWS", "Desktop")):
             snap = desktop_snapshot_hash()
-            # Reconcile on first boot/reconnect, .desktop change, or if golden restore wiped manifest/shims
+            # Reconcile on first boot/reconnect, .desktop change, Baka-Proof Golden Restore flag,
+            # or if golden restore wiped manifest/shims
             manifest_ok = os.path.isfile(os.path.join(WIN98_C, "TOOLS", "ICONS", "appsync-manifest.json"))
             apps_dir_ok = os.path.isdir(os.path.join(WIN98_C, "TOOLS", "APPS"))
-            if (not synced_once) or (snap != last_snap) or (not manifest_ok) or (not apps_dir_ok):
-                if sync_once(renderer, verbose=True, force=False):
+            active_flags: list[tuple[str, tuple[int, int]]] = []
+            for fp in resync_flags:
+                try:
+                    st = os.lstat(fp)
+                    if not os.path.isfile(fp) or os.path.islink(fp):
+                        continue
+                    sig = (st.st_ino, st.st_mtime_ns)
+                    if handled_unlinked.get(fp) != sig:
+                        active_flags.append((fp, sig))
+                except OSError:
+                    handled_unlinked.pop(fp, None)
+            flag_hit = bool(active_flags)
+            if (not synced_once) or (snap != last_snap) or (not manifest_ok) or (not apps_dir_ok) or flag_hit:
+                if sync_once(renderer, verbose=True, force=flag_hit):
                     last_snap = snap
                     synced_once = True
                     last_assoc_snap = time.time()
+                    for fp, sig in active_flags:
+                        try:
+                            os.unlink(fp)
+                            handled_unlinked.pop(fp, None)
+                        except OSError as e:
+                            sys.stderr.write(f"[portal-appsync] WARN: could not remove {fp}: {e}\n")
+                            handled_unlinked[fp] = sig
             elif time.time() - last_assoc_snap >= 30.0:
                 live = reg_assoc_list_apps()
                 if live is not None and not live:

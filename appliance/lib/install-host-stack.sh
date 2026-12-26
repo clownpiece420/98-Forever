@@ -63,6 +63,10 @@ win98_stage_host_sources() {
     "${lab_root}/appliance/bios/bios_config.c" \
     "${lab_root}/appliance/bios/bios_sysinfo.h" \
     "${lab_root}/appliance/bios/bios_sysinfo.c" \
+    "${lab_root}/appliance/bios/bios_backup.h" \
+    "${lab_root}/appliance/bios/bios_backup.c" \
+    "${lab_root}/appliance/bios/bios_logs.h" \
+    "${lab_root}/appliance/bios/bios_logs.c" \
     "${lab_root}/appliance/bios/bios_ui.h" \
     "${lab_root}/appliance/bios/bios_ui.c" \
     "${lab_root}/appliance/bios/bios_vga.h" \

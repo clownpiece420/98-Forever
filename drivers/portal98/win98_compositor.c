@@ -942,7 +942,18 @@ typedef struct compositor {
     int32_t          vmmous_accum_dx, vmmous_accum_dy;
     uint32_t         vmmous_seq;
     uint32_t         vmmous_rel_epoch;
-    uint64_t         guest_mouse_min_iv_ms; /* Configurable Win98 mouse coalescing interval (WIN98_GUEST_MOUSE_HZ) */
+    uint64_t         guest_mouse_min_iv_ms;  /* Configurable Win98 mouse coalescing interval (WIN98_GUEST_MOUSE_HZ) */
+    uint64_t         portal_mouse_min_iv_ms; /* Configurable Portal hover coalescing (WIN98_PORTAL_MOUSE_HZ) */
+    uint64_t         last_portal_motion_ms;
+    bool             pending_portal_motion;
+    int              pending_portal_mx, pending_portal_my;
+    double           pending_portal_rdx, pending_portal_rdy;
+    guint            portal_mouse_flush_src;
+    uint64_t         fps_mouse_min_iv_us;    /* Configurable locked FPS raw delta batching (WIN98_FPS_MOUSE_HZ) */
+    uint64_t         last_fps_rel_us;
+    int              pending_w98_dx, pending_w98_dy;
+    double           pending_wl_rel_dx, pending_wl_rel_dy;
+    guint            fps_mouse_flush_src;
 
     /* Host XKB State & 0-Hop Native Wayland Cursor Cache (Main Thread only) */
     int                xkb_ev_base;
@@ -1509,6 +1520,10 @@ static void pending_win98_dmabuf_clear(pending_win98_dmabuf_t *p) {
     p->valid = false;
 }
 
+/* CIRNO-9 BIOS scaling mode (set once in main() before threads start):
+ * 0 = aspect (4:3 / aspect-fit), 1 = integer (pixel-exact), 2 = stretch, 3 = center (1:1) */
+static int g_scale_mode = 0;
+
 static void compute_viewport_dims(int ww, int wh, int gw, int gh,
                                   int *ox, int *oy, int *ow, int *oh) {
     if (gw <= 0) gw = 1024;
@@ -1516,13 +1531,35 @@ static void compute_viewport_dims(int ww, int wh, int gw, int gh,
     if (ww <= 0) ww = 1024;
     if (wh <= 0) wh = 768;
 
-    double sx = (double)ww / (double)gw;
-    double sy = (double)wh / (double)gh;
-    double s = sx < sy ? sx : sy;
-    int dw = (int)(gw * s + 0.5);
-    int dh = (int)(gh * s + 0.5);
+    int dw = ww, dh = wh;
+    if (g_scale_mode == 2) {
+        /* Stretch fullscreen */
+        dw = ww;
+        dh = wh;
+    } else if (g_scale_mode == 3 && gw <= ww && gh <= wh) {
+        /* 1:1 unscaled centered */
+        dw = gw;
+        dh = gh;
+    } else if (g_scale_mode == 1 && ww >= gw && wh >= gh) {
+        /* Integer pixel-exact multiple */
+        int kx = ww / gw;
+        int ky = wh / gh;
+        int k  = (kx < ky) ? kx : ky;
+        if (k < 1) k = 1;
+        dw = gw * k;
+        dh = gh * k;
+    } else {
+        /* Aspect-Fit (default, or fallback if guest exceeds monitor in integer/center) */
+        double sx = (double)ww / (double)gw;
+        double sy = (double)wh / (double)gh;
+        double s  = sx < sy ? sx : sy;
+        dw = (int)(gw * s + 0.5);
+        dh = (int)(gh * s + 0.5);
+    }
     if (dw > ww) dw = ww;
     if (dh > wh) dh = wh;
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
     *ox = (ww - dw) / 2;
     *oy = (wh - dh) / 2;
     *ow = dw;
@@ -1645,6 +1682,15 @@ static void set_tex_linear_clamp_rt(GLuint tex) {
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+static void set_win98_tex_filter_clamp_rt(GLuint tex) {
+    GLint filt = (g_scale_mode == 1 || g_scale_mode == 3) ? GL_NEAREST : GL_LINEAR;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
@@ -2534,7 +2580,7 @@ static void win98_ensure_shadow_fbo_rt(compositor_t *c, uint32_t w, uint32_t h) 
     if (!c->win98_shadow_tex) {
         glGenTextures(1, &c->win98_shadow_tex);
         glActiveTexture(GL_TEXTURE0);
-        set_tex_linear_clamp_rt(c->win98_shadow_tex);
+        set_win98_tex_filter_clamp_rt(c->win98_shadow_tex);
     }
     if (c->win98_shadow_w != w || c->win98_shadow_h != h) {
         glActiveTexture(GL_TEXTURE0);
@@ -2767,7 +2813,7 @@ static void *render_thread_fn(void *arg) {
                 if (img != EGL_NO_IMAGE_KHR) {
                     if (!c->win98_tex) {
                         glGenTextures(1, &c->win98_tex);
-                        set_tex_linear_clamp_rt(c->win98_tex);
+                        set_win98_tex_filter_clamp_rt(c->win98_tex);
                     }
                     bind_egl_image_to_tex(c, c->win98_tex, img);
                     c->win98_egl_img   = img;
@@ -2800,7 +2846,7 @@ static void *render_thread_fn(void *arg) {
                 if (!c->win98_is_dmabuf) {
                     if (!c->win98_tex) {
                         glGenTextures(1, &c->win98_tex);
-                        set_tex_linear_clamp_rt(c->win98_tex);
+                        set_win98_tex_filter_clamp_rt(c->win98_tex);
                     }
                     glBindTexture(GL_TEXTURE_2D, c->win98_tex);
                     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
@@ -8924,6 +8970,13 @@ static gboolean on_ctrl_client_data(gint fd, GIOCondition cond, gpointer user_da
                 g_source_remove(c->mouse_flush_src);
                 c->mouse_flush_src = 0;
             }
+            c->pending_portal_motion  = false;
+            c->pending_portal_rdx     = 0.0;
+            c->pending_portal_rdy     = 0.0;
+            if (c->portal_mouse_flush_src) {
+                g_source_remove(c->portal_mouse_flush_src);
+                c->portal_mouse_flush_src = 0;
+            }
             qemu_send_mouse_move(c, c->last_host_mx, c->last_host_my);
             qemu_send_mouse_btn(c, 1u, true);
             send_ctrl_reply(fd, 1, msg.slot, 0, 0, 0, msg.req_id);
@@ -10268,14 +10321,27 @@ static void qemu_send_mouse_move(compositor_t *c, int mx, int my) {
     compute_viewport_dims(ww, wh, (int)gw, (int)gh, &vpx, &vpy, &vpw, &vph);
 
     if (c->mouse_is_abs && vpw > 0 && vph > 0 && gw > 0 && gh > 0) {
-        double rx = (vpw > 1) ? ((double)(mx - vpx) / (double)(vpw - 1)) : 0.0;
-        double ry = (vph > 1) ? ((double)(my - vpy) / (double)(vph - 1)) : 0.0;
-        if (rx < 0.0) rx = 0.0;
-        if (rx > 1.0) rx = 1.0;
-        if (ry < 0.0) ry = 0.0;
-        if (ry > 1.0) ry = 1.0;
-        uint32_t gx = (uint32_t)llround(rx * (double)(gw > 1u ? (gw - 1u) : 0u));
-        uint32_t gy = (uint32_t)llround(ry * (double)(gh > 1u ? (gh - 1u) : 0u));
+        uint32_t gx = 0u, gy = 0u;
+        if (g_scale_mode == 1 || g_scale_mode == 3) {
+            /* Exact integer/1:1 pixel bucket mapping (zero 3x boundary drift) */
+            int rx_i = mx - vpx;
+            int ry_i = my - vpy;
+            if (rx_i < 0) rx_i = 0;
+            if (ry_i < 0) ry_i = 0;
+            if (rx_i >= vpw) rx_i = vpw - 1;
+            if (ry_i >= vph) ry_i = vph - 1;
+            gx = (uint32_t)(((int64_t)rx_i * (int64_t)gw) / (int64_t)vpw);
+            gy = (uint32_t)(((int64_t)ry_i * (int64_t)gh) / (int64_t)vph);
+        } else {
+            double rx = (vpw > 1) ? ((double)(mx - vpx) / (double)(vpw - 1)) : 0.0;
+            double ry = (vph > 1) ? ((double)(my - vpy) / (double)(vph - 1)) : 0.0;
+            if (rx < 0.0) rx = 0.0;
+            if (rx > 1.0) rx = 1.0;
+            if (ry < 0.0) ry = 0.0;
+            if (ry > 1.0) ry = 1.0;
+            gx = (uint32_t)llround(rx * (double)(gw > 1u ? (gw - 1u) : 0u));
+            gy = (uint32_t)llround(ry * (double)(gh > 1u ? (gh - 1u) : 0u));
+        }
         if (gx >= gw) gx = gw - 1u;
         if (gy >= gh) gy = gh - 1u;
         dbus_call_noreply(c->bus_conn, "org.qemu.Display1.Mouse", "SetAbsPosition",
@@ -10420,6 +10486,21 @@ static bool host_to_guest_xy_mt(compositor_t *c, int mx, int my, int *ogx, int *
     int vpx, vpy, vpw, vph;
     compute_viewport_dims(ww, wh, (int)gw, (int)gh, &vpx, &vpy, &vpw, &vph);
     if (vpw <= 0 || vph <= 0) return false;
+    if (g_scale_mode == 1 || g_scale_mode == 3) {
+        int rx_i = mx - vpx;
+        int ry_i = my - vpy;
+        if (rx_i < 0) rx_i = 0;
+        if (ry_i < 0) ry_i = 0;
+        if (rx_i >= vpw) rx_i = vpw - 1;
+        if (ry_i >= vph) ry_i = vph - 1;
+        int gx = (int)(((int64_t)rx_i * (int64_t)gw) / (int64_t)vpw);
+        int gy = (int)(((int64_t)ry_i * (int64_t)gh) / (int64_t)vph);
+        if (gx >= (int)gw) gx = (int)gw - 1;
+        if (gy >= (int)gh) gy = (int)gh - 1;
+        *ogx = gx;
+        *ogy = gy;
+        return true;
+    }
     double rx = (vpw > 1) ? ((double)(mx - vpx) / (double)(vpw - 1)) : 0.0;
     double ry = (vph > 1) ? ((double)(my - vpy) / (double)(vph - 1)) : 0.0;
     if (rx < 0.0) rx = 0.0;
@@ -10898,11 +10979,38 @@ static void wl_seat_warp_to_constraint_hint_mt(compositor_t *c, wl_ptr_constrain
     }
 }
 
+static void cancel_pending_portal_motion_mt(compositor_t *c) {
+    if (c->portal_mouse_flush_src) {
+        g_source_remove(c->portal_mouse_flush_src);
+        c->portal_mouse_flush_src = 0;
+    }
+    c->pending_portal_motion = false;
+    c->pending_portal_rdx    = 0.0;
+    c->pending_portal_rdy    = 0.0;
+}
+
+static void cancel_pending_fps_rel_mt(compositor_t *c) {
+    if (c->fps_mouse_flush_src) {
+        g_source_remove(c->fps_mouse_flush_src);
+        c->fps_mouse_flush_src = 0;
+    }
+    c->pending_w98_dx    = 0;
+    c->pending_w98_dy    = 0;
+    c->pending_wl_rel_dx = 0.0;
+    c->pending_wl_rel_dy = 0.0;
+}
+
+static void flush_pending_fps_rel_mt(compositor_t *c);
+
 static void wl_seat_deactivate_constraint_mt(compositor_t *c, wl_ptr_constraint_t *pc,
                                              bool allow_warp, bool send_event) {
     if (!pc || !pc->active) return;
-    pc->active = false;
     bool was_lock = pc->is_lock;
+    if (was_lock) {
+        /* Flush any buffered 1ms FPS relative deltas BEFORE clearing lock state! */
+        flush_pending_fps_rel_mt(c);
+    }
+    pc->active = false;
     if (c->wl_locked_constraint == pc) {
         c->wl_locked_constraint = NULL;
     }
@@ -11041,6 +11149,7 @@ static void wl_seat_sync_constraints_mt(compositor_t *c) {
                 g_source_remove(c->mouse_flush_src);
                 c->mouse_flush_src = 0;
             }
+            cancel_pending_portal_motion_mt(c);
             sync_win98_rel_mode_mt(c);
             if (want_pc->res && c->wl_dpy) {
                 zwp_locked_pointer_v1_send_locked(want_pc->res);
@@ -11096,6 +11205,8 @@ static void wl_seat_detach_surface_mt(compositor_t *c, wl_surf_state_t *sf) {
         }
     }
     if (c->wl_ptr_focus_surf == sf) {
+        cancel_pending_portal_motion_mt(c);
+        cancel_pending_fps_rel_mt(c);
         wl_seat_set_pointer_focus_ex(c, NULL, 0.0, 0.0, false);
     }
     if (c->wl_kbd_focus_surf == sf) {
@@ -11113,6 +11224,8 @@ static void client_detach_seat_mt(compositor_t *c, portal_client_t *cli) {
         wl_seat_deactivate_constraint_mt(c, c->wl_confined_constraint, false, false);
     }
     if (c->wl_ptr_focus_surf && c->wl_ptr_focus_surf->owner == cli) {
+        cancel_pending_portal_motion_mt(c);
+        cancel_pending_fps_rel_mt(c);
         c->wl_ptr_btns_down  = 0u;
         c->direct_mouse_btns = 0u;
         c->direct_mouse_slot = -1;
@@ -11227,6 +11340,7 @@ static void wl_seat_check_focus_loss_mt(compositor_t *c) {
         if (!psf->slot ||
             is_sys_combo_escaped_slot_mt(c, psf->slot->index) ||
             !slot_is_direct_input_ok_mt(c, psf->slot, false)) {
+            cancel_pending_portal_motion_mt(c);
             wl_seat_set_pointer_focus_ex(c, NULL, 0.0, 0.0, false);
             c->last_direct_mouse_slot = -1;
         }
@@ -11646,6 +11760,14 @@ static void sync_win98_rel_mode_mt(compositor_t *c) {
         }
     }
     if (want != c->win98_rel_active) {
+        if (!want) {
+            /* Flush final buffered Win98 FPS deltas before dropping rel_active */
+            flush_pending_fps_rel_mt(c);
+        } else {
+            /* Discard any stale deltas & cancel Portal hover before entering new Win98 FPS epoch */
+            cancel_pending_portal_motion_mt(c);
+            cancel_pending_fps_rel_mt(c);
+        }
         c->win98_rel_active = want;
         c->rel_frac_x = 0.0;
         c->rel_frac_y = 0.0;
@@ -11700,6 +11822,7 @@ static void set_portal_rel_lock_mt(compositor_t *c, int slot) {
     if (changed) {
         int prev_slot = c->portal_rel_slot;
         if (prev_slot >= 0 && target != prev_slot) {
+            flush_pending_fps_rel_mt(c);
             wl_seat_release_ptr_btns_mt(c);
         }
         c->portal_rel_slot = target;
@@ -11715,6 +11838,8 @@ static void set_portal_rel_lock_mt(compositor_t *c, int slot) {
                 g_source_remove(c->mouse_flush_src);
                 c->mouse_flush_src = 0;
             }
+            cancel_pending_portal_motion_mt(c);
+            cancel_pending_fps_rel_mt(c);
             wl_seat_set_pointer_focus_ex(c, c->slots[target].bound_surf, 0.0, 0.0, false);
             wl_seat_set_kbd_focus(c, c->slots[target].bound_surf);
         }
@@ -11898,31 +12023,124 @@ static inline bool is_held_mouse_btn(unsigned int btn) {
     return (btn >= 1u && btn < 32u && !(btn >= 4u && btn <= 7u));
 }
 
+static void flush_pending_portal_motion_mt(compositor_t *c) {
+    if (c->portal_mouse_flush_src) {
+        g_source_remove(c->portal_mouse_flush_src);
+        c->portal_mouse_flush_src = 0;
+    }
+    if (!c->pending_portal_motion) return;
+    int pmx = c->pending_portal_mx;
+    int pmy = c->pending_portal_my;
+    double prdx = c->pending_portal_rdx;
+    double prdy = c->pending_portal_rdy;
+    c->pending_portal_motion = false;
+    c->pending_portal_rdx    = 0.0;
+    c->pending_portal_rdy    = 0.0;
+    /* CRITICAL: NEVER dispatch absolute hover motion while FPS pointer lock or WM drag is active! */
+    if (wl_get_locked_surf_mt(c) != NULL || c->win98_rel_active || c->direct_wm_drag_active) {
+        return;
+    }
+    if (try_dispatch_direct_motion_mt(c, pmx, pmy, prdx, prdy)) {
+        c->last_portal_motion_ms = now_ms();
+    }
+}
+
+static gboolean on_portal_mouse_flush_timer(gpointer user_data) {
+    compositor_t *c = (compositor_t *)user_data;
+    c->portal_mouse_flush_src = 0;
+    flush_pending_portal_motion_mt(c);
+    return G_SOURCE_REMOVE;
+}
+
+static void flush_pending_fps_rel_mt(compositor_t *c) {
+    if (c->fps_mouse_flush_src) {
+        g_source_remove(c->fps_mouse_flush_src);
+        c->fps_mouse_flush_src = 0;
+    }
+    if (c->pending_w98_dx != 0 || c->pending_w98_dy != 0) {
+        if (c->win98_rel_active) {
+            push_win98_rel_motion_mt(c, c->pending_w98_dx, c->pending_w98_dy);
+            c->last_fps_rel_us = now_us();
+        }
+        c->pending_w98_dx = 0;
+        c->pending_w98_dy = 0;
+    }
+    if (c->pending_wl_rel_dx != 0.0 || c->pending_wl_rel_dy != 0.0) {
+        wl_surf_state_t *lsf = wl_get_locked_surf_mt(c);
+        if (lsf != NULL) {
+            if (c->wl_ptr_focus_surf != lsf) {
+                wl_seat_set_pointer_focus_ex(c, lsf, c->wl_ptr_sx, c->wl_ptr_sy, false);
+            }
+            wl_seat_send_rel_motion_client_mt(c, lsf->owner,
+                                              c->pending_wl_rel_dx, c->pending_wl_rel_dy, true);
+            c->last_fps_rel_us = now_us();
+        }
+        c->pending_wl_rel_dx = 0.0;
+        c->pending_wl_rel_dy = 0.0;
+    }
+}
+
+static gboolean on_fps_mouse_flush_timer(gpointer user_data) {
+    compositor_t *c = (compositor_t *)user_data;
+    c->fps_mouse_flush_src = 0;
+    flush_pending_fps_rel_mt(c);
+    return G_SOURCE_REMOVE;
+}
+
+static guint compute_fps_delay_ms(uint64_t min_iv_us, uint64_t el_us) {
+    if (el_us >= min_iv_us) return 1u;
+    uint64_t rem_us = min_iv_us - el_us;
+    guint ms = (guint)((rem_us + 999ULL) / 1000ULL);
+    return (ms < 1u) ? 1u : ms;
+}
+
 static void flush_x11_motion_batches_mt(compositor_t *c,
                                         bool *io_saw_motion, int mot_x, int mot_y,
                                         int *io_w98_dx, int *io_w98_dy,
                                         double *io_wl_dx, double *io_wl_dy,
                                         bool throttle_win98) {
+    wl_surf_state_t *lsf = wl_get_locked_surf_mt(c);
+
     if (*io_w98_dx != 0 || *io_w98_dy != 0) {
-        if (c->win98_rel_active) {
-            push_win98_rel_motion_mt(c, *io_w98_dx, *io_w98_dy);
-        }
+        c->pending_w98_dx += *io_w98_dx;
+        c->pending_w98_dy += *io_w98_dy;
         *io_w98_dx = 0;
         *io_w98_dy = 0;
     }
+    if (c->pending_w98_dx != 0 || c->pending_w98_dy != 0) {
+        uint64_t el_us = now_us() - c->last_fps_rel_us;
+        if (!throttle_win98 || c->fps_mouse_min_iv_us == 0ULL || el_us >= c->fps_mouse_min_iv_us) {
+            flush_pending_fps_rel_mt(c);
+        } else if (!c->fps_mouse_flush_src) {
+            c->fps_mouse_flush_src = g_timeout_add(compute_fps_delay_ms(c->fps_mouse_min_iv_us, el_us),
+                                                   on_fps_mouse_flush_timer, c);
+        }
+    }
 
-    wl_surf_state_t *lsf = wl_get_locked_surf_mt(c);
     if (lsf != NULL) {
         *io_saw_motion = false;
+        cancel_pending_portal_motion_mt(c);
         if (*io_wl_dx != 0.0 || *io_wl_dy != 0.0) {
-            if (c->wl_ptr_focus_surf != lsf) {
-                wl_seat_set_pointer_focus_ex(c, lsf, c->wl_ptr_sx, c->wl_ptr_sy, false);
-            }
-            wl_seat_send_rel_motion_client_mt(c, lsf->owner, *io_wl_dx, *io_wl_dy, true);
+            c->pending_wl_rel_dx += *io_wl_dx;
+            c->pending_wl_rel_dy += *io_wl_dy;
             *io_wl_dx = 0.0;
             *io_wl_dy = 0.0;
         }
+        if (c->pending_wl_rel_dx != 0.0 || c->pending_wl_rel_dy != 0.0) {
+            uint64_t el_us = now_us() - c->last_fps_rel_us;
+            if (!throttle_win98 || c->fps_mouse_min_iv_us == 0ULL || el_us >= c->fps_mouse_min_iv_us) {
+                flush_pending_fps_rel_mt(c);
+            } else if (!c->fps_mouse_flush_src) {
+                c->fps_mouse_flush_src = g_timeout_add(compute_fps_delay_ms(c->fps_mouse_min_iv_us, el_us),
+                                                       on_fps_mouse_flush_timer, c);
+            }
+        }
         return;
+    }
+    if (!throttle_win98) {
+        /* Immediate lossless flush before any click, scroll, key, or focus event (only when unlocked!) */
+        flush_pending_fps_rel_mt(c);
+        flush_pending_portal_motion_mt(c);
     }
 
     if (*io_saw_motion) {
@@ -11931,7 +12149,45 @@ static void flush_x11_motion_batches_mt(compositor_t *c,
         double rdy = *io_wl_dy;
         *io_wl_dx = 0.0;
         *io_wl_dy = 0.0;
-        if (!try_dispatch_direct_motion_mt(c, mot_x, mot_y, rdx, rdy)) {
+
+        /* Optional Portal hover coalescing (WIN98_PORTAL_MOUSE_HZ): coalesce only
+         * continuous hover within the SAME direct slot; enter/leave & clicks stay 0 ms! */
+        if (throttle_win98 && c->portal_mouse_min_iv_ms > 0ULL &&
+            c->wl_ptr_focus_surf != NULL && c->last_direct_mouse_slot >= 0) {
+            int cur_slot = find_direct_mouse_slot_mt(c, mot_x, mot_y, NULL, NULL);
+            if (cur_slot == c->last_direct_mouse_slot) {
+                uint64_t el = now_ms() - c->last_portal_motion_ms;
+                if (el < c->portal_mouse_min_iv_ms) {
+                    c->last_host_mx          = mot_x;
+                    c->last_host_my          = mot_y;
+                    c->pending_portal_motion = true;
+                    c->pending_portal_mx     = mot_x;
+                    c->pending_portal_my     = mot_y;
+                    c->pending_portal_rdx   += rdx;
+                    c->pending_portal_rdy   += rdy;
+                    if (!c->portal_mouse_flush_src) {
+                        guint delay = (guint)(c->portal_mouse_min_iv_ms - el);
+                        if (delay < 1u) delay = 1u;
+                        c->portal_mouse_flush_src = g_timeout_add(delay, on_portal_mouse_flush_timer, c);
+                    }
+                    return;
+                }
+            }
+        }
+        if (c->portal_mouse_flush_src) {
+            g_source_remove(c->portal_mouse_flush_src);
+            c->portal_mouse_flush_src = 0;
+        }
+        if (c->pending_portal_motion) {
+            rdx += c->pending_portal_rdx;
+            rdy += c->pending_portal_rdy;
+            c->pending_portal_motion = false;
+            c->pending_portal_rdx    = 0.0;
+            c->pending_portal_rdy    = 0.0;
+        }
+        if (try_dispatch_direct_motion_mt(c, mot_x, mot_y, rdx, rdy)) {
+            c->last_portal_motion_ms = now_ms();
+        } else {
             if (!throttle_win98) {
                 c->pending_mouse = false;
                 if (c->mouse_flush_src) {
@@ -11965,7 +12221,10 @@ static void flush_x11_motion_batches_mt(compositor_t *c,
             }
         }
     } else if (*io_wl_dx != 0.0 || *io_wl_dy != 0.0) {
-        if (c->wl_ptr_focus_surf && c->wl_ptr_focus_surf->owner) {
+        if (c->pending_portal_motion) {
+            c->pending_portal_rdx += *io_wl_dx;
+            c->pending_portal_rdy += *io_wl_dy;
+        } else if (c->wl_ptr_focus_surf && c->wl_ptr_focus_surf->owner) {
             wl_seat_send_rel_motion_client_mt(c, c->wl_ptr_focus_surf->owner,
                                               *io_wl_dx, *io_wl_dy, true);
         }
@@ -12563,6 +12822,13 @@ static gboolean on_x11_fd(gint fd, GIOCondition cond, gpointer user_data) {
             }
             c->has_focus               = false;
             c->host_mouse_btns         = 0u;
+            c->pending_mouse           = false;
+            if (c->mouse_flush_src) {
+                g_source_remove(c->mouse_flush_src);
+                c->mouse_flush_src = 0;
+            }
+            cancel_pending_portal_motion_mt(c);
+            cancel_pending_fps_rel_mt(c);
             c->host_alt_super_mask     = 0u;
             __atomic_store_n(&c->sys_combo_escape_slot, -1, __ATOMIC_RELEASE);
             c->sys_combo_escape_rel_ms = 0ULL;
@@ -12836,8 +13102,10 @@ static bool init_x11_window(compositor_t *c) {
                 std_cur_n);
     }
 
-    /* Configure Win98 desktop mouse coalescing rate unconditionally (works with or without XI2) */
-    c->guest_mouse_min_iv_ms = 8ULL;
+    /* Configure Win98/Portal/FPS mouse coalescing rates unconditionally (works with or without XI2) */
+    c->guest_mouse_min_iv_ms  = 8ULL;
+    c->portal_mouse_min_iv_ms = 4ULL;    /* 250 Hz default */
+    c->fps_mouse_min_iv_us    = 1000ULL; /* 1000 Hz (1 ms lossless batch) default */
     {
         const char *ghz = getenv("WIN98_GUEST_MOUSE_HZ");
         if (ghz && ghz[0]) {
@@ -12845,6 +13113,29 @@ static bool init_x11_window(compositor_t *c) {
             if (hz >= 30 && hz <= 1000) {
                 uint64_t iv = (uint64_t)(1000 / hz);
                 c->guest_mouse_min_iv_ms = (iv < 1ULL) ? 1ULL : iv;
+            }
+        }
+        const char *phz = getenv("WIN98_PORTAL_MOUSE_HZ");
+        if (phz && phz[0]) {
+            if (strcmp(phz, "raw") == 0 || strcmp(phz, "0") == 0) {
+                c->portal_mouse_min_iv_ms = 0ULL;
+            } else {
+                int hz = atoi(phz);
+                if (hz >= 60 && hz <= 1000) {
+                    uint64_t iv = (uint64_t)(1000 / hz);
+                    c->portal_mouse_min_iv_ms = (iv < 1ULL) ? 1ULL : iv;
+                }
+            }
+        }
+        const char *fhz = getenv("WIN98_FPS_MOUSE_HZ");
+        if (fhz && fhz[0]) {
+            if (strcmp(fhz, "raw") == 0 || strcmp(fhz, "0") == 0) {
+                c->fps_mouse_min_iv_us = 0ULL;
+            } else {
+                int hz = atoi(fhz);
+                if (hz >= 125 && hz <= 4000) {
+                    c->fps_mouse_min_iv_us = (uint64_t)(1000000 / hz);
+                }
             }
         }
     }
@@ -12946,7 +13237,11 @@ static void init_stage3_shm(compositor_t *c) {
     c->s3_shm_writable = ((prot & PROT_WRITE) != 0);
     c->vmmous_shm      = c->s3_shm_writable ? (vmmous_rel_shm_t *)((uint8_t *)p + 4096u) : NULL;
     if (c->s3_shm_writable) {
-        bool locked = (flock(fd, LOCK_EX) == 0);
+        bool locked = false;
+        for (;;) {
+            if (flock(fd, LOCK_EX) == 0) { locked = true; break; }
+            if (errno != EINTR) break;
+        }
         uint32_t cur_magic = __atomic_load_n(&c->s3_shm->magic, __ATOMIC_ACQUIRE);
         uint32_t cur_ver   = __atomic_load_n(&c->s3_shm->version, __ATOMIC_ACQUIRE);
         if (cur_magic != STAGE3_SHM_MAGIC || cur_ver != STAGE3_SHM_VERSION) {
@@ -13013,9 +13308,16 @@ int main(int argc, char **argv) {
         const char *tear_env   = getenv("WIN98_ALLOW_TEARING");
         const char *ll_env     = getenv("WIN98_LATE_LATCH");
         const char *rz_env     = getenv("WIN98_REDZONE_US");
+        const char *scale_env  = getenv("WIN98_SCALE_MODE");
         if (win_env && strcmp(win_env, "1") == 0) g_comp.fullscreen = false;
         g_comp.sync_host_mode = (!sync_env || strcmp(sync_env, "0") != 0);
         g_comp.allow_tearing  = (tear_env && strcmp(tear_env, "1") == 0);
+        if (scale_env) {
+            if (strcmp(scale_env, "integer") == 0)      g_scale_mode = 1;
+            else if (strcmp(scale_env, "stretch") == 0) g_scale_mode = 2;
+            else if (strcmp(scale_env, "center") == 0)  g_scale_mode = 3;
+            else                                        g_scale_mode = 0;
+        }
         if (ll_env && strcmp(ll_env, "0") == 0) g_comp.late_latch_enabled = false;
         if (rz_env && rz_env[0]) {
             int v = atoi(rz_env);
@@ -13176,6 +13478,14 @@ shutdown:
     if (g_comp.win98_settle_timer_src) {
         g_source_remove(g_comp.win98_settle_timer_src);
         g_comp.win98_settle_timer_src = 0;
+    }
+    if (g_comp.portal_mouse_flush_src) {
+        g_source_remove(g_comp.portal_mouse_flush_src);
+        g_comp.portal_mouse_flush_src = 0;
+    }
+    if (g_comp.fps_mouse_flush_src) {
+        g_source_remove(g_comp.fps_mouse_flush_src);
+        g_comp.fps_mouse_flush_src = 0;
     }
     for (unsigned ci = 0; ci < STAGE3_MAX_CLIENTS; ci++) {
         client_cancel_cursor_hot_timer_mt(&g_comp.clients[ci]);

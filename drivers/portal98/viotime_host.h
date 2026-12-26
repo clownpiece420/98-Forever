@@ -13,6 +13,7 @@
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #if defined(__i386__) || defined(__x86_64__)
@@ -55,12 +56,23 @@ static inline int viotime_sample_pair(uint64_t *out_ns, uint64_t *out_tsc) {
 static inline void viotime_publish_shm(volatile viotime_shm_t *vt, const char *tag) {
     if (!vt) return;
 
+    /* CIRNO-9 BIOS toggle: WIN98_VTD_TSC=pit publishes a sticky disabled marker
+     * (version=1, flags=0, magic='TSC9') so subsequent helper restarts stay on PIT! */
+    const char *tsc_mode = getenv("WIN98_VTD_TSC");
+    if (tsc_mode && (strcmp(tsc_mode, "pit") == 0 || strcmp(tsc_mode, "off") == 0 || strcmp(tsc_mode, "0") == 0)) {
+        __atomic_store_n(&vt->magic, 0u, __ATOMIC_RELEASE);
+        memset((void *)vt, 0, sizeof(*vt));
+        __atomic_store_n(&vt->version, VIOTIME_SHM_VERSION, __ATOMIC_RELAXED);
+        __atomic_store_n(&vt->flags,   0u,                  __ATOMIC_RELAXED);
+        __atomic_store_n(&vt->magic,   VIOTIME_SHM_MAGIC,   __ATOMIC_RELEASE);
+        fprintf(stderr, "[%s] WIN98_VTD_TSC=%s -> TSC9 disabled (sticky); Win98 VTD stays on legacy PIT\n",
+                tag ? tag : "viotime", tsc_mode);
+        return;
+    }
+
     uint32_t cur_magic = __atomic_load_n(&vt->magic, __ATOMIC_ACQUIRE);
     uint32_t cur_ver   = __atomic_load_n(&vt->version, __ATOMIC_RELAXED);
-    uint32_t cur_flags = __atomic_load_n(&vt->flags, __ATOMIC_RELAXED);
-    if (cur_magic == VIOTIME_SHM_MAGIC && cur_ver == VIOTIME_SHM_VERSION &&
-        (cur_flags & (VIOTIME_FLAG_INVARIANT | VIOTIME_FLAG_CALIBRATED)) ==
-                     (VIOTIME_FLAG_INVARIANT | VIOTIME_FLAG_CALIBRATED)) {
+    if (cur_magic == VIOTIME_SHM_MAGIC && cur_ver == VIOTIME_SHM_VERSION) {
         return;
     }
 

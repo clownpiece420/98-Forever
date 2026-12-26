@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -22,42 +23,127 @@
 static const bios_cat_spec_t k_bios_cats[BIOS_CAT_COUNT] = {
     [BIOS_CAT_BOOT] = {
         .title       = "Boot & Virtual Media",
-        .short_title = "BOOT & POWER",
-        .desc_line1  = "Configure POST boot delay, disk persistence/snapshot mode,",
-        .desc_line2  = "host auto-poweroff, and VirtIO-SCSI CD-ROM passthrough.",
+        .short_title = "BOOT & MEDIA",
+        .desc_line1  = "Configure boot target, pre-boot ISO/Floppy media, POST delay,",
+        .desc_line2  = "disk persistence/snapshot mode, and Win98 Shut Down action.",
     },
     [BIOS_CAT_CPU_KVM] = {
         .title       = "CPU, Memory & KVM Tuning",
         .short_title = "CPU & KVM",
-        .desc_line1  = "Configure Guest RAM, 2MB Hugepages, QEMU CPU model (+invtsc),",
-        .desc_line2  = "multi-core/SMT vCPU pinning, HPET, and SCSI IOThread.",
+        .desc_line1  = "Configure Guest RAM, 2MB Hugepages, CPU model (+invtsc), SMT",
+        .desc_line2  = "or manual core pinning, VTD TSC timer, HPET, and IOThread.",
     },
     [BIOS_CAT_VIDEO] = {
         .title       = "Video & GPU Acceleration",
         .short_title = "VIDEO & GPU",
-        .desc_line1  = "Configure Kiosk/Headless mode, VirGL 3D, Stage-3 DMA-BUF,",
-        .desc_line2  = "GPU scaling (XRandR sync), and monitor refresh rate cap.",
+        .desc_line1  = "Select active GPU node, Kiosk/Headless mode, VirGL 3D, Stage-3,",
+        .desc_line2  = "XRandR sync, refresh cap, and fullscreen aspect/integer scaling.",
     },
     [BIOS_CAT_INPUT] = {
         .title       = "Input & Peripherals",
         .short_title = "INPUT & USB",
         .desc_line1  = "Configure host libinput flat/adaptive mouse curve, pointer",
-        .desc_line2  = "speed, Win98 mouse coalescing Hz, and idle USB controllers.",
+        .desc_line2  = "speed, Win98/Portal/FPS mouse coalescing, and USB controllers.",
     },
-    [BIOS_CAT_AUDIO_STORAGE] = {
-        .title       = "Audio, Storage & Debug",
-        .short_title = "AUDIO & MISC",
-        .desc_line1  = "Configure QEMU audio backend, Win98 C:\\WINDOWS\\SYSTEM FUSE",
-        .desc_line2  = "write protection, and verbose diagnostic logging.",
+    [BIOS_CAT_AUDIO] = {
+        .title       = "Audio & PipeWire",
+        .short_title = "AUDIO & PW",
+        .desc_line1  = "Configure VirtIO-Sound QEMU audio backend and PipeWire minimum",
+        .desc_line2  = "buffer quantum to eliminate crackling on low-core hosts.",
+    },
+    [BIOS_CAT_PORTAL] = {
+        .title       = "Portal & GPU Quirks",
+        .short_title = "PORTAL QUIRKS",
+        .desc_line1  = "Tune NVIDIA 550 sync shim, tearing, Steam CEF GPU, bwrap caps,",
+        .desc_line2  = "Xwayland Glamor, CSD frames, icon priority, and debug logging.",
     },
 };
 
 static const bios_item_spec_t k_bios_items[] = {
     /* ==================== 1. Boot & Virtual Media ==================== */
     {
+        .key         = "WIN98_BOOT_TARGET",
+        .label       = "Boot Target Mode",
+        .cat         = BIOS_CAT_BOOT,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 4,
+        .opts        = {
+            { "normal",  "Normal Win98SE (C:)" },
+            { "cdrom",   "Boot CD-ROM First" },
+            { "floppy",  "Boot Floppy First" },
+            { "safe-2d", "Safe Mode (2D VGA)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 3,
+        .help        = {
+            "Choose QEMU boot order",
+            "or force 2D Safe VGA.",
+            "CD-ROM/Floppy boots any",
+            "attached pre-boot disc",
+            "or floppy image first.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_BOOT_ISO",
+        .label       = "Virtual CD-ROM Image",
+        .cat         = BIOS_CAT_BOOT,
+        .kind        = BIOS_KIND_PATH_ISO,
+        .opt_count   = 0,
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "Pre-boot .iso mounted in",
+            "VirtIO-SCSI CD-ROM (D:).",
+            "Press Enter to browse",
+            "local/USB ISOs, or press",
+            "[-] / DEL to eject.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_BOOT_FLOPPY",
+        .label       = "Virtual Floppy Image",
+        .cat         = BIOS_CAT_BOOT,
+        .kind        = BIOS_KIND_PATH_FLOPPY,
+        .opt_count   = 0,
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "Pre-boot .img/.ima/.flp",
+            "mounted in Floppy (A:).",
+            "Press Enter to browse",
+            "images (e.g. patcher9x),",
+            "or [-] / DEL to eject.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_HOST_CDROM",
+        .label       = "Host Optical CD-ROM",
+        .cat         = BIOS_CAT_BOOT,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 2,
+        .opts        = {
+            { "auto", "Auto (/dev/sr0)" },
+            { "none", "Virtual Tray Only" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 1,
+        .help        = {
+            "Auto passes through a",
+            "physical /dev/sr0 drive",
+            "into VirtIO-SCSI ID 1",
+            "when no Virtual CD-ROM",
+            "ISO is mounted above.",
+            NULL,
+        },
+    },
+    {
         .key         = "WIN98_BIOS_POST_DELAY",
         .label       = "POST Boot Delay",
         .cat         = BIOS_CAT_BOOT,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 5,
         .opts        = {
             { "0",    "0s (Immediate)" },
@@ -81,10 +167,11 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_DISK_MODE",
         .label       = "Disk Persistence Mode",
         .cat         = BIOS_CAT_BOOT,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 2,
         .opts        = {
             { "persist",  "Persistent (Normal)" },
-            { "snapshot", "Ephemeral (-snapshot)" },
+            { "snapshot", "Ephemeral Snapshot" },
         },
         .default_idx = 0,
         .safe_idx    = 0,
@@ -98,42 +185,24 @@ static const bios_item_spec_t k_bios_items[] = {
         },
     },
     {
-        .key         = "WIN98_AUTO_POWEROFF",
+        .key         = "WIN98_SHUTDOWN_ACTION",
         .label       = "Win98 Shut Down Action",
         .cat         = BIOS_CAT_BOOT,
-        .opt_count   = 2,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 3,
         .opts        = {
-            { "1", "Power Off Host PC" },
-            { "0", "Keep Host Running" },
+            { "poweroff", "Power Off Host PC" },
+            { "bios",     "Return to 9-BIOS" },
+            { "stay",     "Keep Host Running" },
         },
         .default_idx = 0,
-        .safe_idx    = 1,
+        .safe_idx    = 2,
         .help        = {
-            "Controls what happens",
-            "when Win98 shuts down",
-            "cleanly via Start Menu.",
-            "Keep Host Running stays",
-            "online for SSH/service.",
-            NULL,
-        },
-    },
-    {
-        .key         = "WIN98_HOST_CDROM",
-        .label       = "Host Optical CD-ROM",
-        .cat         = BIOS_CAT_BOOT,
-        .opt_count   = 2,
-        .opts        = {
-            { "auto", "Auto (/dev/sr0)" },
-            { "none", "Virtual Tray Only" },
-        },
-        .default_idx = 0,
-        .safe_idx    = 1,
-        .help        = {
-            "Auto passes through a",
-            "physical /dev/sr0 drive",
-            "into VirtIO-SCSI ID 1.",
-            "Virtual Tray keeps tray",
-            "empty for ISO inserts.",
+            "Action after clean Win98",
+            "Start -> Shut Down.",
+            "Return to 9-BIOS jumps",
+            "straight back into CMOS",
+            "Setup without rebooting.",
             NULL,
         },
     },
@@ -143,6 +212,7 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_RAM_MB",
         .label       = "Guest RAM Allocation",
         .cat         = BIOS_CAT_CPU_KVM,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 6,
         .opts        = {
             { "512",  "512 MB (Safe)" },
@@ -167,6 +237,7 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_HUGEPAGES",
         .label       = "Guest RAM 2MB Hugepages",
         .cat         = BIOS_CAT_CPU_KVM,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 3,
         .opts        = {
             { "auto", "Auto (2M hugetlb)" },
@@ -188,11 +259,12 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_CPU_MODEL",
         .label       = "QEMU CPU Model",
         .cat         = BIOS_CAT_CPU_KVM,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 3,
         .opts        = {
             { "host",        "Host (Default)" },
             { "host-invtsc", "Host +invtsc/Cache" },
-            { "pentium3",    "Pentium III (Compat)" },
+            { "pentium3",    "Pentium III Compat" },
         },
         .default_idx = 0,
         .safe_idx    = 2,
@@ -209,19 +281,65 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_CPU_PIN",
         .label       = "vCPU Core Pinning",
         .cat         = BIOS_CAT_CPU_KVM,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 3,
+        .opts        = {
+            { "auto",   "Auto (SMT-Aware)" },
+            { "manual", "Manual Core Pin" },
+            { "off",    "Off (Linux CFS)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 2,
+        .help        = {
+            "Auto pins Win98 vCPU to",
+            "CPU0 & isolates VirGL on",
+            "other physical cores.",
+            "Manual pins vCPU to the",
+            "selected Core ID below.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_CPU_PIN_CORE",
+        .label       = "Manual vCPU Core ID",
+        .cat         = BIOS_CAT_CPU_KVM,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 16,
+        .opts        = {
+            { "0",  "CPU 0" },  { "1",  "CPU 1" },  { "2",  "CPU 2" },  { "3",  "CPU 3" },
+            { "4",  "CPU 4" },  { "5",  "CPU 5" },  { "6",  "CPU 6" },  { "7",  "CPU 7" },
+            { "8",  "CPU 8" },  { "9",  "CPU 9" },  { "10", "CPU 10" }, { "11", "CPU 11" },
+            { "12", "CPU 12" }, { "13", "CPU 13" }, { "14", "CPU 14" }, { "15", "CPU 15" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "Target logical CPU when",
+            "vCPU Core Pinning is",
+            "Manual. Pick a P-Core",
+            "with top MHz/CPPC rank.",
+            "SMT sibling is excluded.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_VTD_TSC",
+        .label       = "VTD Timer Accelerator",
+        .cat         = BIOS_CAT_CPU_KVM,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 2,
         .opts        = {
-            { "auto", "Auto (SMT-Aware)" },
-            { "off",  "Off (Linux CFS)" },
+            { "auto", "Auto (Invar. TSC)" },
+            { "pit",  "PIT Legacy (Compat)" },
         },
         .default_idx = 0,
         .safe_idx    = 1,
         .help        = {
-            "Pins Win98 vCPU to CPU0",
-            "and isolates VirGL +",
-            "compositor on other",
-            "physical cores (avoids",
-            "SMT sibling contention).",
+            "Auto accelerates Win98",
+            "QPC/VTD via 0-VMEXIT",
+            "Ring-0 RDTSC (TSC9).",
+            "PIT Legacy disables the",
+            "TSC9 IVSHMEM block.",
             NULL,
         },
     },
@@ -229,6 +347,7 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_HPET",
         .label       = "QEMU Emulated HPET",
         .cat         = BIOS_CAT_CPU_KVM,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 2,
         .opts        = {
             { "off", "Disabled (Faster)" },
@@ -249,10 +368,11 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_SCSI_IOTHREAD",
         .label       = "VirtIO-SCSI IOThread",
         .cat         = BIOS_CAT_CPU_KVM,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 2,
         .opts        = {
             { "off", "Off (Main Loop)" },
-            { "on",  "On (Dedicated Thread)" },
+            { "on",  "On (Dedicated Thr)" },
         },
         .default_idx = 0,
         .safe_idx    = 0,
@@ -271,9 +391,10 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_MODE",
         .label       = "Display Session Mode",
         .cat         = BIOS_CAT_VIDEO,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 3,
         .opts        = {
-            { "auto",     "Auto (Monitor Detect)" },
+            { "auto",     "Auto (Monitor Det)" },
             { "kiosk",    "Bare-Metal Kiosk" },
             { "headless", "Headless LAN VNC" },
         },
@@ -289,9 +410,34 @@ static const bios_item_spec_t k_bios_items[] = {
         },
     },
     {
+        .key         = "WIN98_GPU_NODE",
+        .label       = "Active DRM GPU Node",
+        .cat         = BIOS_CAT_VIDEO,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 5,
+        .opts        = {
+            { "auto",       "Auto (1st Real GPU)" },
+            { "renderD128", "/dev/dri/renderD128" },
+            { "renderD129", "/dev/dri/renderD129" },
+            { "renderD130", "/dev/dri/renderD130" },
+            { "renderD131", "/dev/dri/renderD131" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "Choose which DRM render",
+            "node runs VirGL + Stage3",
+            "on multi-GPU (iGPU+dGPU)",
+            "systems. Auto skips vgem",
+            "and picks first hw GPU.",
+            NULL,
+        },
+    },
+    {
         .key         = "WIN98_GL_MODE",
         .label       = "VirGL 3D Acceleration",
         .cat         = BIOS_CAT_VIDEO,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 4,
         .opts        = {
             { "auto", "Auto (HW -> SW)" },
@@ -314,6 +460,7 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_STAGE3",
         .label       = "Stage-3 GPU Compositor",
         .cat         = BIOS_CAT_VIDEO,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 3,
         .opts        = {
             { "auto", "Auto (Zero-Copy)" },
@@ -335,6 +482,7 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_BLOB",
         .label       = "VirtIO-GPU Blob Memfd",
         .cat         = BIOS_CAT_VIDEO,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 2,
         .opts        = {
             { "1", "Enabled (udmabuf)" },
@@ -355,6 +503,7 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_SYNC_HOST_MODE",
         .label       = "Monitor Mode Sync",
         .cat         = BIOS_CAT_VIDEO,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 2,
         .opts        = {
             { "1", "XRandR Native Sync" },
@@ -375,6 +524,7 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_MAX_HOST_HZ",
         .label       = "Monitor Max Refresh Cap",
         .cat         = BIOS_CAT_VIDEO,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 5,
         .opts        = {
             { "0",   "Uncapped (Native)" },
@@ -394,32 +544,36 @@ static const bios_item_spec_t k_bios_items[] = {
             NULL,
         },
     },
-
-    /* ==================== 4. Input & Peripherals ==================== */
     {
-        .key         = "WIN98_USB_MODE",
-        .label       = "USB Controllers (UHCI/EHCI)",
-        .cat         = BIOS_CAT_INPUT,
-        .opt_count   = 2,
+        .key         = "WIN98_SCALE_MODE",
+        .label       = "Fullscreen GPU Scaling",
+        .cat         = BIOS_CAT_VIDEO,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 4,
         .opts        = {
-            { "always", "Enabled (USB 1.1+2.0)" },
-            { "off",    "Disabled (Save CPU)" },
+            { "aspect",  "Aspect-Fit (4:3)" },
+            { "integer", "Integer Pixel-Exact" },
+            { "stretch", "Stretch Fullscreen" },
+            { "center",  "1:1 Unscaled Center" },
         },
         .default_idx = 0,
-        .safe_idx    = 1,
+        .safe_idx    = 0,
         .help        = {
-            "Controls QEMU piix3-uhci",
-            "and usb-ehci devices.",
-            "Disabled eliminates",
-            "1 kHz idle USB polling",
-            "overhead on 2-core CPUs.",
+            "How Stage-3 scales lower",
+            "Win98 modes onto your",
+            "monitor. Mouse coords",
+            "automatically track all",
+            "4 scaling modes 1:1.",
             NULL,
         },
     },
+
+    /* ==================== 4. Input & Peripherals ==================== */
     {
         .key         = "WIN98_MOUSE_ACCEL",
         .label       = "Mouse Accel Profile",
         .cat         = BIOS_CAT_INPUT,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 2,
         .opts        = {
             { "flat",     "Flat 1:1 (No Accel)" },
@@ -440,6 +594,7 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_MOUSE_SPEED",
         .label       = "Mouse Pointer Speed",
         .cat         = BIOS_CAT_INPUT,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 6,
         .opts        = {
             { "-0.50", "-0.50 (Slow)" },
@@ -464,11 +619,12 @@ static const bios_item_spec_t k_bios_items[] = {
         .key         = "WIN98_GUEST_MOUSE_HZ",
         .label       = "Win98 Mouse Coalesce",
         .cat         = BIOS_CAT_INPUT,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 3,
         .opts        = {
-            { "125", "125 Hz (8ms Default)" },
+            { "125", "125 Hz (8ms Def.)" },
             { "250", "250 Hz (4ms Snappy)" },
-            { "60",  "60 Hz (16ms Low-CPU)" },
+            { "60",  "60 Hz (16ms Eco)" },
         },
         .default_idx = 0,
         .safe_idx    = 0,
@@ -481,12 +637,78 @@ static const bios_item_spec_t k_bios_items[] = {
             NULL,
         },
     },
+    {
+        .key         = "WIN98_PORTAL_MOUSE_HZ",
+        .label       = "Portal Hover Rate",
+        .cat         = BIOS_CAT_INPUT,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 4,
+        .opts        = {
+            { "250", "250 Hz (4ms Rec.)" },
+            { "500", "500 Hz (2ms Fast)" },
+            { "125", "125 Hz (8ms Eco)" },
+            { "raw", "Raw (Uncoalesced)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 2,
+        .help        = {
+            "Coalesces hover motion",
+            "sent to Linux Portal",
+            "apps (Chromium/Steam).",
+            "Clicks & scrolls always",
+            "flush immediately!",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_FPS_MOUSE_HZ",
+        .label       = "3D FPS Raw Mouselook",
+        .cat         = BIOS_CAT_INPUT,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 2,
+        .opts        = {
+            { "1000", "1000 Hz (1ms Batch)" },
+            { "raw",  "Raw (Every Packet)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "Lossless delta batching",
+            "during locked 3D FPS aim.",
+            "1000 Hz preserves 100%",
+            "of 8kHz counts without",
+            "8kHz micro-flush tax.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_USB_MODE",
+        .label       = "USB Controllers",
+        .cat         = BIOS_CAT_INPUT,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 2,
+        .opts        = {
+            { "always", "Enabled (USB 1+2)" },
+            { "off",    "Disabled (Save CPU)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 1,
+        .help        = {
+            "Controls QEMU piix3-uhci",
+            "and usb-ehci devices.",
+            "Disabled eliminates",
+            "1 kHz idle USB polling",
+            "overhead on 2-core CPUs.",
+            NULL,
+        },
+    },
 
-    /* ==================== 5. Audio, Storage & Debug ==================== */
+    /* ==================== 5. Audio & PipeWire ==================== */
     {
         .key         = "WIN98_AUDIO_BACKEND",
         .label       = "QEMU Audio Backend",
-        .cat         = BIOS_CAT_AUDIO_STORAGE,
+        .cat         = BIOS_CAT_AUDIO,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 6,
         .opts        = {
             { "auto",     "Auto (PipeWire)" },
@@ -508,13 +730,187 @@ static const bios_item_spec_t k_bios_items[] = {
         },
     },
     {
+        .key         = "WIN98_PW_MIN_QUANTUM",
+        .label       = "PipeWire Min Quantum",
+        .cat         = BIOS_CAT_AUDIO,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 3,
+        .opts        = {
+            { "1024", "1024 (21.3ms Bal.)" },
+            { "2048", "2048 (42.7ms Safe)" },
+            { "512",  "512 (10.7ms Fast)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 1,
+        .help        = {
+            "Sets PipeWire audio",
+            "buffer quantum @ 48 kHz.",
+            "2048 eliminates audio",
+            "crackles on 2-core CPUs",
+            "under heavy 3D load.",
+            NULL,
+        },
+    },
+
+    /* ==================== 6. Portal & GPU Quirks ==================== */
+    {
+        .key         = "WIN98_NV550_SYNC",
+        .label       = "NVIDIA <555 Sync Shim",
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 3,
+        .opts        = {
+            { "auto",  "Auto (<555 Only)" },
+            { "force", "Force On" },
+            { "off",   "Disabled" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 2,
+        .help        = {
+            "Controls GL/Vulkan sync",
+            "shim for NVIDIA <=550",
+            "lacking drmSyncobj.",
+            "Off also disables the",
+            "Vulkan implicit layer.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_ALLOW_TEARING",
+        .label       = "3D FPS Present Pacing",
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 2,
+        .opts        = {
+            { "0", "Tear-Free VSync" },
+            { "1", "Immediate (Tearing)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "Controls eglSwapInterval",
+            "(1 vs 0) during locked",
+            "3D FPS gameplay in the",
+            "Stage-3 compositor.",
+            "VSync is default.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_STEAM_CEF_GPU",
+        .label       = "Steam CEF Webview GPU",
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 3,
+        .opts        = {
+            { "auto",    "Auto (SW NV<=550)" },
+            { "disable", "Force SW Webview" },
+            { "hw",      "Hardware GPU CEF" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 1,
+        .help        = {
+            "Controls -cef-disable-",
+            "gpu-compositing for",
+            "Steam Store/Library UI.",
+            "Games/Proton/DXVK stay",
+            "100% HW GPU accelerated.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_CAP_DROP",
+        .label       = "Portal Capability Drop",
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 2,
+        .opts        = {
+            { "1", "On (bwrap/Steam OK)" },
+            { "0", "Off (Keep Caps)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "Clears inherited ambient",
+            "Linux capabilities so",
+            "bwrap / Steam pressure-",
+            "vessel / Flatpak user",
+            "namespaces never fail.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_XWAYLAND_GLAMOR",
+        .label       = "Xwayland Glamor Accel",
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 2,
+        .opts        = {
+            { "hw", "Hardware (Default)" },
+            { "sw", "SW (No Glamor)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 1,
+        .help        = {
+            "Software sets XWAYLAND_",
+            "NO_GLAMOR=1 as a rescue",
+            "escape hatch for exotic",
+            "GPU drivers with broken",
+            "Xwayland EGL/Glamor.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_PORTAL_CSD",
+        .label       = "Portal Window Frames",
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 3,
+        .opts        = {
+            { "auto",       "Auto (EWMH/Motif)" },
+            { "win98",      "Force Win98 Frame" },
+            { "borderless", "Force Borderless" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "Auto honors Motif & GTK",
+            "CSD hints. Force Win98",
+            "Frame gives every app a",
+            "classic Win98 titlebar.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_ICON_PRIORITY",
+        .label       = "Icon Theme Priority",
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 2,
+        .opts        = {
+            { "user",   "User (~/.local)" },
+            { "system", "System (/usr)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "Controls icon lookup",
+            "order in portal-appsync",
+            "& portal-trayd (Free-",
+            "Desktop spec uses User",
+            "~/.local/share first).",
+            NULL,
+        },
+    },
+    {
         .key         = "WIN98_PROTECT_SYSTEM",
         .label       = "Protect C:\\WINDOWS\\SYS",
-        .cat         = BIOS_CAT_AUDIO_STORAGE,
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 2,
         .opts        = {
             { "0", "Off (Full R/W)" },
-            { "1", "Read-Only from Linux" },
+            { "1", "Read-Only (Linux)" },
         },
         .default_idx = 0,
         .safe_idx    = 1,
@@ -530,7 +926,8 @@ static const bios_item_spec_t k_bios_items[] = {
     {
         .key         = "WIN98_DEBUG",
         .label       = "Verbose Debug Logging",
-        .cat         = BIOS_CAT_AUDIO_STORAGE,
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
         .opt_count   = 2,
         .opts        = {
             { "0", "Off (Normal)" },
@@ -574,7 +971,7 @@ int bios_find_item_by_key(const char *key) {
 }
 
 int bios_find_opt_by_value(const bios_item_spec_t *item, const char *val) {
-    if (!item || !val) return -1;
+    if (!item || !val || item->kind != BIOS_KIND_ENUM) return -1;
     for (int i = 0; i < item->opt_count; i++) {
         if (strcmp(item->opts[i].value, val) == 0) return i;
     }
@@ -605,6 +1002,86 @@ bool bios_value_is_safe(const char *val) {
     return true;
 }
 
+static bool has_ci_suffix(const char *s, const char *suf) {
+    size_t sl = strlen(s), sufl = strlen(suf);
+    if (sl <= sufl) return false;
+    return strcasecmp(s + (sl - sufl), suf) == 0;
+}
+
+bool bios_path_is_valid_media(const char *path, bios_item_kind_t kind) {
+    if (!path) return false;
+    if (path[0] == '\0') return true; /* Empty string = ejected */
+    if (kind != BIOS_KIND_PATH_ISO && kind != BIOS_KIND_PATH_FLOPPY) return false;
+
+    size_t len = strlen(path);
+    if (len < 6 || len >= BIOS_MAX_VAL_LEN) return false;
+    if (path[0] != '/' || path[len - 1] == '/') return false;
+
+    /* Strict charset: no commas (QEMU -drive option injection!), no quotes/shell chars */
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/' || c == ' ')) {
+            return false;
+        }
+    }
+
+    /* Reject double slashes and any "." or ".." path segment */
+    const char *p = path;
+    while (*p) {
+        if (*p == '/') {
+            if (p[1] == '/') return false;
+            const char *seg = p + 1;
+            const char *slash = strchr(seg, '/');
+            size_t slen = slash ? (size_t)(slash - seg) : strlen(seg);
+            if (slen == 0) return false;
+            if ((slen == 1 && seg[0] == '.') || (slen == 2 && seg[0] == '.' && seg[1] == '.')) {
+                return false;
+            }
+            p = slash ? slash : seg + slen;
+        } else {
+            p++;
+        }
+    }
+
+    /* Allowed media root prefixes */
+    static const char *const k_roots[] = {
+        "/var/lib/win98-disks/",
+        "/usr/share/win98-appliance/",
+        "/var/lib/win98/",
+        "/home/",
+        "/media/",
+        "/mnt/",
+        "/run/media/",
+    };
+    bool prefix_ok = false;
+    for (size_t i = 0; i < sizeof(k_roots) / sizeof(k_roots[0]); i++) {
+        size_t rl = strlen(k_roots[i]);
+        if (strncmp(path, k_roots[i], rl) == 0 && path[rl] != '\0') {
+            prefix_ok = true;
+            break;
+        }
+    }
+    if (!prefix_ok) return false;
+
+    /* Reject hidden/dot-stem filenames like "/mnt/.iso" */
+    const char *slash_last = strrchr(path, '/');
+    if (!slash_last || slash_last[1] == '.' || slash_last[1] == '\0') return false;
+
+    /* Strict extension check */
+    if (kind == BIOS_KIND_PATH_ISO) {
+        return has_ci_suffix(path, ".iso");
+    }
+    return has_ci_suffix(path, ".img") || has_ci_suffix(path, ".ima") || has_ci_suffix(path, ".flp");
+}
+
+static bool item_value_is_valid_for_save(const bios_item_spec_t *it, const char *v) {
+    if (!it || !v) return false;
+    if (it->kind == BIOS_KIND_ENUM) {
+        return bios_value_is_safe(v);
+    }
+    return bios_path_is_valid_media(v, it->kind);
+}
+
 void bios_config_init_defaults(bios_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     for (int i = 0; i < K_NUM_ITEMS; i++) {
@@ -614,24 +1091,40 @@ void bios_config_init_defaults(bios_config_t *cfg) {
 
 void bios_config_load_optimized(bios_config_t *cfg) {
     for (int i = 0; i < K_NUM_ITEMS; i++) {
-        if (cfg->val_idx[i] != k_bios_items[i].default_idx ||
-            cfg->custom[i] || cfg->sanitized[i]) {
-            cfg->val_idx[i] = k_bios_items[i].default_idx;
-            cfg->custom[i]  = false;
-            cfg->custom_raw[i][0] = '\0';
-            cfg->dirty[i]   = true;
+        const bios_item_spec_t *it = &k_bios_items[i];
+        if (it->kind == BIOS_KIND_ENUM) {
+            if (cfg->val_idx[i] != it->default_idx || cfg->custom[i] || cfg->sanitized[i]) {
+                cfg->val_idx[i] = it->default_idx;
+                cfg->custom[i]  = false;
+                cfg->custom_raw[i][0] = '\0';
+                cfg->dirty[i]   = true;
+            }
+        } else {
+            if (cfg->custom_raw[i][0] != '\0' || cfg->sanitized[i]) {
+                cfg->custom[i]        = false;
+                cfg->custom_raw[i][0] = '\0';
+                cfg->dirty[i]         = true;
+            }
         }
     }
 }
 
 void bios_config_load_safe(bios_config_t *cfg) {
     for (int i = 0; i < K_NUM_ITEMS; i++) {
-        if (cfg->val_idx[i] != k_bios_items[i].safe_idx ||
-            cfg->custom[i] || cfg->sanitized[i]) {
-            cfg->val_idx[i] = k_bios_items[i].safe_idx;
-            cfg->custom[i]  = false;
-            cfg->custom_raw[i][0] = '\0';
-            cfg->dirty[i]   = true;
+        const bios_item_spec_t *it = &k_bios_items[i];
+        if (it->kind == BIOS_KIND_ENUM) {
+            if (cfg->val_idx[i] != it->safe_idx || cfg->custom[i] || cfg->sanitized[i]) {
+                cfg->val_idx[i] = it->safe_idx;
+                cfg->custom[i]  = false;
+                cfg->custom_raw[i][0] = '\0';
+                cfg->dirty[i]   = true;
+            }
+        } else {
+            if (cfg->custom_raw[i][0] != '\0' || cfg->sanitized[i]) {
+                cfg->custom[i]        = false;
+                cfg->custom_raw[i][0] = '\0';
+                cfg->dirty[i]         = true;
+            }
         }
     }
 }
@@ -653,7 +1146,7 @@ int bios_config_dirty_count(const bios_config_t *cfg) {
 
 void bios_config_set_idx(bios_config_t *cfg, int item_idx, int opt_idx) {
     const bios_item_spec_t *it = bios_get_item(item_idx);
-    if (!it || opt_idx < 0 || opt_idx >= it->opt_count) return;
+    if (!it || it->kind != BIOS_KIND_ENUM || opt_idx < 0 || opt_idx >= it->opt_count) return;
     if (cfg->val_idx[item_idx] != opt_idx || cfg->custom[item_idx]) {
         cfg->val_idx[item_idx] = opt_idx;
         cfg->custom[item_idx]  = false;
@@ -662,9 +1155,27 @@ void bios_config_set_idx(bios_config_t *cfg, int item_idx, int opt_idx) {
     }
 }
 
+bool bios_config_set_path(bios_config_t *cfg, int item_idx, const char *path) {
+    const bios_item_spec_t *it = bios_get_item(item_idx);
+    if (!it || it->kind == BIOS_KIND_ENUM) return false;
+    const char *p = path ? path : "";
+    if (!bios_path_is_valid_media(p, it->kind)) return false;
+    if (strcmp(cfg->custom_raw[item_idx], p) != 0) {
+        snprintf(cfg->custom_raw[item_idx], sizeof(cfg->custom_raw[item_idx]), "%s", p);
+        cfg->custom[item_idx] = (p[0] != '\0');
+        cfg->dirty[item_idx]  = true;
+    }
+    return true;
+}
+
 void bios_config_cycle(bios_config_t *cfg, int item_idx, int delta) {
     const bios_item_spec_t *it = bios_get_item(item_idx);
-    if (!it || it->opt_count <= 0) return;
+    if (!it) return;
+    if (it->kind != BIOS_KIND_ENUM) {
+        if (delta < 0) (void)bios_config_set_path(cfg, item_idx, "");
+        return;
+    }
+    if (it->opt_count <= 0) return;
     int cur = cfg->val_idx[item_idx];
     int next = (cur + delta) % it->opt_count;
     if (next < 0) next += it->opt_count;
@@ -674,6 +1185,7 @@ void bios_config_cycle(bios_config_t *cfg, int item_idx, int delta) {
 const char *bios_config_get_value(const bios_config_t *cfg, int item_idx) {
     const bios_item_spec_t *it = bios_get_item(item_idx);
     if (!it) return "";
+    if (it->kind != BIOS_KIND_ENUM) return cfg->custom_raw[item_idx];
     if (cfg->custom[item_idx]) return cfg->custom_raw[item_idx];
     int oi = cfg->val_idx[item_idx];
     if (oi < 0 || oi >= it->opt_count) oi = it->default_idx;
@@ -683,6 +1195,11 @@ const char *bios_config_get_value(const bios_config_t *cfg, int item_idx) {
 const char *bios_config_get_label(const bios_config_t *cfg, int item_idx) {
     const bios_item_spec_t *it = bios_get_item(item_idx);
     if (!it) return "";
+    if (it->kind != BIOS_KIND_ENUM) {
+        if (cfg->custom_raw[item_idx][0] == '\0') return "None (Ejected)";
+        const char *slash = strrchr(cfg->custom_raw[item_idx], '/');
+        return slash ? slash + 1 : cfg->custom_raw[item_idx];
+    }
     if (cfg->custom[item_idx]) return cfg->custom_raw[item_idx];
     int oi = cfg->val_idx[item_idx];
     if (oi < 0 || oi >= it->opt_count) oi = it->default_idx;
@@ -782,10 +1299,21 @@ int bios_config_load(bios_config_t *cfg, const char *conf_path) {
     bios_config_init_defaults(cfg);
     if (!conf_path || conf_path[0] == '\0') return -EINVAL;
 
-    FILE *fp = fopen(conf_path, "r");
-    if (!fp) {
+    int fd = open(conf_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
         if (errno == ENOENT) return 0; /* Fresh/missing conf -> clean defaults */
         return -errno;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        int e = errno;
+        close(fd);
+        return -e;
     }
 
     char *line = NULL;
@@ -793,19 +1321,48 @@ int bios_config_load(bios_config_t *cfg, const char *conf_path) {
     ssize_t llen;
     char key[BIOS_MAX_KEY_LEN];
     char val[BIOS_MAX_VAL_LEN];
+    int legacy_auto_poweroff = -1; /* 0 or 1 if WIN98_AUTO_POWEROFF seen */
+
     while ((llen = getline(&line, &lcap, fp)) != -1) {
         if (llen > BIOS_MAX_CONF_LINE) {
             free(line);
             fclose(fp);
             return -E2BIG;
         }
+        if (memchr(line, '\0', (size_t)llen) != NULL) {
+            free(line);
+            fclose(fp);
+            return -EINVAL;
+        }
         parse_rc_t pr = parse_conf_line(line, key, sizeof(key), val, sizeof(val));
         if (pr == PARSE_NOT_ASSIGN) continue;
+
+        /* Backwards compatibility: track legacy WIN98_AUTO_POWEROFF if WIN98_SHUTDOWN_ACTION absent */
+        if (pr == PARSE_OK && strcmp(key, "WIN98_AUTO_POWEROFF") == 0) {
+            if (strcmp(val, "0") == 0) legacy_auto_poweroff = 0;
+            else if (strcmp(val, "1") == 0) legacy_auto_poweroff = 1;
+            continue;
+        }
+
         int idx = bios_find_item_by_key(key);
         if (idx < 0) continue; /* Unmanaged key: ignored on load, preserved on save */
 
         const bios_item_spec_t *it = &k_bios_items[idx];
         cfg->present[idx] = true;
+        if (it->kind != BIOS_KIND_ENUM) {
+            if (pr == PARSE_OK && bios_path_is_valid_media(val, it->kind)) {
+                snprintf(cfg->custom_raw[idx], sizeof(cfg->custom_raw[idx]), "%s", val);
+                cfg->custom[idx]    = (val[0] != '\0');
+                cfg->sanitized[idx] = false;
+            } else {
+                cfg->custom_raw[idx][0] = '\0';
+                cfg->custom[idx]        = false;
+                cfg->sanitized[idx]     = true;
+                cfg->load_warnings++;
+            }
+            continue;
+        }
+
         int oi = (pr == PARSE_OK) ? bios_find_opt_by_value(it, val) : -1;
         if (oi >= 0) {
             cfg->val_idx[idx]   = oi;
@@ -830,6 +1387,14 @@ int bios_config_load(bios_config_t *cfg, const char *conf_path) {
 
     free(line);
     fclose(fp);
+
+    /* Apply legacy WIN98_AUTO_POWEROFF fallback if WIN98_SHUTDOWN_ACTION was not present */
+    int sd_idx = bios_find_item_by_key("WIN98_SHUTDOWN_ACTION");
+    if (sd_idx >= 0 && !cfg->present[sd_idx] && legacy_auto_poweroff >= 0) {
+        const bios_item_spec_t *sd = &k_bios_items[sd_idx];
+        int oi = bios_find_opt_by_value(sd, legacy_auto_poweroff == 0 ? "stay" : "poweroff");
+        if (oi >= 0) cfg->val_idx[sd_idx] = oi;
+    }
     return 0;
 }
 
@@ -882,7 +1447,7 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
     for (int i = 0; i < K_NUM_ITEMS; i++) {
         if (cfg->dirty[i]) {
             const char *v = bios_config_get_value(cfg, i);
-            if (!bios_value_is_safe(v)) {
+            if (!item_value_is_valid_for_save(&k_bios_items[i], v)) {
                 if (err_buf && err_sz) {
                     snprintf(err_buf, err_sz, "Refusing unsafe value for %s", k_bios_items[i].key);
                 }
@@ -891,24 +1456,29 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
         }
     }
 
-    /* Open & flock parent directory to serialize concurrent saves cleanly (no lockfile clutter) */
-    char *path_copy = strdup(conf_path);
-    if (!path_copy) {
+    /* Open & flock parent directory with O_NOFOLLOW to serialize concurrent saves safely */
+    char *p1 = strdup(conf_path);
+    char *p2 = strdup(conf_path);
+    if (!p1 || !p2) {
+        free(p1); free(p2);
         set_err(err_buf, err_sz, "Out of memory", 0);
         return -ENOMEM;
     }
-    char *dir = dirname(path_copy);
+    char *dir  = dirname(p1);
+    char *base = basename(p2);
     char tmpl[512];
     int n = snprintf(tmpl, sizeof(tmpl), "%s/.win98-bios-conf.XXXXXX", dir);
-    int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     int dir_err = errno;
-    free(path_copy);
+    free(p1);
     if (n < 0 || (size_t)n >= sizeof(tmpl)) {
         if (dirfd >= 0) close(dirfd);
+        free(p2);
         set_err(err_buf, err_sz, "Config path too long", 0);
         return -ENAMETOOLONG;
     }
     if (dirfd < 0) {
+        free(p2);
         set_err(err_buf, err_sz, "Cannot open config directory", dir_err);
         return -dir_err;
     }
@@ -917,35 +1487,26 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
         break; /* Non-fatal if filesystem lacks flock */
     }
 
-    /* Security: lstat() target to refuse symlinks or non-regular files (directories/FIFOs) */
+    /* Security: open target via openat(O_NOFOLLOW|O_NONBLOCK) + fstat() — zero TOCTOU! */
     struct stat orig_st;
     bool have_orig_st = false;
-    if (lstat(conf_path, &orig_st) == 0) {
-        if (S_ISLNK(orig_st.st_mode)) {
+    line_vec_t raw_lines = { 0 };
+    int orig_fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (orig_fd >= 0) {
+        if (fstat(orig_fd, &orig_st) != 0 || !S_ISREG(orig_st.st_mode)) {
+            close(orig_fd);
             close(dirfd);
-            set_err(err_buf, err_sz, "Refusing symlink config target", 0);
-            return -ELOOP;
-        }
-        if (!S_ISREG(orig_st.st_mode)) {
-            close(dirfd);
+            free(p2);
             set_err(err_buf, err_sz, "Config target is not a regular file", 0);
             return -EINVAL;
         }
         have_orig_st = true;
-    } else if (errno != ENOENT) {
-        int e = errno;
-        close(dirfd);
-        set_err(err_buf, err_sz, "Cannot stat config target", e);
-        return -e;
-    }
-
-    /* Pass 1: Read all existing lines losslessly via getline() (never splits long lines!) */
-    line_vec_t raw_lines = { 0 };
-    if (have_orig_st) {
-        FILE *in = fopen(conf_path, "r");
+        FILE *in = fdopen(orig_fd, "r");
         if (!in) {
             int e = errno;
+            close(orig_fd);
             close(dirfd);
+            free(p2);
             set_err(err_buf, err_sz, "Cannot read config file", e);
             return -e;
         }
@@ -958,8 +1519,18 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
                 fclose(in);
                 line_vec_free(&raw_lines);
                 close(dirfd);
+                free(p2);
                 set_err(err_buf, err_sz, "Config line exceeds 64 KB safety limit", 0);
                 return -E2BIG;
+            }
+            if (memchr(line, '\0', (size_t)llen) != NULL) {
+                free(line);
+                fclose(in);
+                line_vec_free(&raw_lines);
+                close(dirfd);
+                free(p2);
+                set_err(err_buf, err_sz, "Config file contains illegal NUL byte", 0);
+                return -EINVAL;
             }
             while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r')) {
                 line[--llen] = '\0';
@@ -969,6 +1540,7 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
                 fclose(in);
                 line_vec_free(&raw_lines);
                 close(dirfd);
+                free(p2);
                 set_err(err_buf, err_sz, "Out of memory", 0);
                 return -ENOMEM;
             }
@@ -979,10 +1551,22 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
             fclose(in);
             line_vec_free(&raw_lines);
             close(dirfd);
+            free(p2);
             set_err(err_buf, err_sz, "Read error on config file", e);
             return -e;
         }
         fclose(in);
+    } else if (errno == ELOOP) {
+        close(dirfd);
+        free(p2);
+        set_err(err_buf, err_sz, "Refusing symlink config target", 0);
+        return -ELOOP;
+    } else if (errno != ENOENT) {
+        int e = errno;
+        close(dirfd);
+        free(p2);
+        set_err(err_buf, err_sz, "Cannot open config target", e);
+        return -e;
     }
 
     /* Record the LAST occurrence of each managed key (matching bash `source` last-wins semantics!) */
@@ -1009,6 +1593,7 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
             line_vec_free(&raw_lines);
             line_vec_free(&out);
             close(dirfd);
+            free(p2);
             set_err(err_buf, err_sz, "Out of memory", 0);
             return -ENOMEM;
         }
@@ -1023,13 +1608,14 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
                         continue;
                     }
                     if (cfg->dirty[idx]) {
-                        char repl[256];
+                        char repl[BIOS_MAX_KEY_LEN + BIOS_MAX_VAL_LEN + 16];
                         snprintf(repl, sizeof(repl), "%s=\"%s\"",
                                  k_bios_items[idx].key, bios_config_get_value(cfg, idx));
                         if (line_vec_push(&out, repl) != 0) {
                             line_vec_free(&raw_lines);
                             line_vec_free(&out);
                             close(dirfd);
+                            free(p2);
                             set_err(err_buf, err_sz, "Out of memory", 0);
                             return -ENOMEM;
                         }
@@ -1038,6 +1624,7 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
                             line_vec_free(&raw_lines);
                             line_vec_free(&out);
                             close(dirfd);
+                            free(p2);
                             set_err(err_buf, err_sz, "Out of memory", 0);
                             return -ENOMEM;
                         }
@@ -1050,6 +1637,7 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
                 line_vec_free(&raw_lines);
                 line_vec_free(&out);
                 close(dirfd);
+                free(p2);
                 set_err(err_buf, err_sz, "Out of memory", 0);
                 return -ENOMEM;
             }
@@ -1066,17 +1654,19 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
                     line_vec_push(&out, "# CIRNO-9 BIOS Tunables") != 0) {
                     line_vec_free(&out);
                     close(dirfd);
+                    free(p2);
                     set_err(err_buf, err_sz, "Out of memory", 0);
                     return -ENOMEM;
                 }
                 added_header = true;
             }
-            char line[256];
+            char line[BIOS_MAX_KEY_LEN + BIOS_MAX_VAL_LEN + 16];
             snprintf(line, sizeof(line), "%s=\"%s\"",
                      k_bios_items[i].key, bios_config_get_value(cfg, i));
             if (line_vec_push(&out, line) != 0) {
                 line_vec_free(&out);
                 close(dirfd);
+                free(p2);
                 set_err(err_buf, err_sz, "Out of memory", 0);
                 return -ENOMEM;
             }
@@ -1089,6 +1679,7 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
         int e = errno;
         line_vec_free(&out);
         close(dirfd);
+        free(p2);
         set_err(err_buf, err_sz, "Cannot write temp file", e);
         return -e;
     }
@@ -1102,6 +1693,7 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
         unlink(tmpl);
         line_vec_free(&out);
         close(dirfd);
+        free(p2);
         set_err(err_buf, err_sz, "fchmod failed", e);
         return -e;
     }
@@ -1118,6 +1710,7 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
         unlink(tmpl);
         line_vec_free(&out);
         close(dirfd);
+        free(p2);
         set_err(err_buf, err_sz, "fdopen failed", e);
         return -e;
     }
@@ -1148,20 +1741,25 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
     if (!write_ok) {
         unlink(tmpl);
         close(dirfd);
+        free(p2);
         set_err(err_buf, err_sz, "Write/fsync failed", saved_err);
         return -saved_err;
     }
 
-    if (rename(tmpl, conf_path) != 0) {
+    const char *tmp_base = strrchr(tmpl, '/');
+    tmp_base = tmp_base ? tmp_base + 1 : tmpl;
+    if (renameat(dirfd, tmp_base, dirfd, base) != 0) {
         int e = errno;
-        unlink(tmpl);
+        unlinkat(dirfd, tmp_base, 0);
         close(dirfd);
+        free(p2);
         set_err(err_buf, err_sz, "Atomic rename failed", e);
         return -e;
     }
 
     (void)fsync(dirfd);
     close(dirfd);
+    free(p2);
 
     /* Clear dirty & sanitized flags on success */
     for (int i = 0; i < K_NUM_ITEMS; i++) {
@@ -1222,7 +1820,7 @@ int bios_config_write_staged(const bios_config_t *cfg, const char *staged_path,
     for (int i = 0; i < K_NUM_ITEMS; i++) {
         if (!cfg->dirty[i]) continue;
         const char *v = bios_config_get_value(cfg, i);
-        if (!bios_value_is_safe(v)) {
+        if (!item_value_is_valid_for_save(&k_bios_items[i], v)) {
             saved_err = EINVAL;
             ok = false;
             break;
@@ -1308,10 +1906,11 @@ int bios_config_apply_staged(const char *staged_path, const char *target_conf_pa
     if (geteuid() == 0) {
         const char *sudo_uid_s = getenv("SUDO_UID");
         bool uid_ok = (st.st_uid == 0);
-        if (!uid_ok && sudo_uid_s && sudo_uid_s[0]) {
+        if (!uid_ok && sudo_uid_s && isdigit((unsigned char)sudo_uid_s[0])) {
+            errno = 0;
             char *ep = NULL;
             unsigned long suid = strtoul(sudo_uid_s, &ep, 10);
-            if (ep && *ep == '\0' && (uid_t)suid == st.st_uid) uid_ok = true;
+            if (errno == 0 && ep && *ep == '\0' && (uid_t)suid == st.st_uid) uid_ok = true;
         }
         if (!uid_ok && have_dir_st && dir_st.st_uid != 0 && st.st_uid == dir_st.st_uid) {
             uid_ok = true;
@@ -1392,6 +1991,36 @@ int bios_config_apply_staged(const char *staged_path, const char *target_conf_pa
             continue;
         }
         const bios_item_spec_t *it = &k_bios_items[idx];
+        if (it->kind != BIOS_KIND_ENUM) {
+            if (!bios_path_is_valid_media(val, it->kind)) {
+                rejected++;
+                continue;
+            }
+            if (val[0] != '\0') {
+                /* If media path exists on disk, refuse symlinks/non-regular files & canonical escapes */
+                struct stat mst;
+                if (lstat(val, &mst) == 0) {
+                    if (!S_ISREG(mst.st_mode)) {
+                        rejected++;
+                        continue;
+                    }
+                    char *canon = realpath(val, NULL);
+                    if (!canon || !bios_path_is_valid_media(canon, it->kind)) {
+                        free(canon);
+                        rejected++;
+                        continue;
+                    }
+                    free(canon);
+                }
+            }
+            snprintf(cfg.custom_raw[idx], sizeof(cfg.custom_raw[idx]), "%s", val);
+            cfg.custom[idx]    = (val[0] != '\0');
+            cfg.sanitized[idx] = false;
+            cfg.dirty[idx]     = true;
+            applied++;
+            continue;
+        }
+
         int oi = bios_find_opt_by_value(it, val);
         if (oi < 0) {
             rejected++;

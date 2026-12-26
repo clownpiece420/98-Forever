@@ -245,7 +245,8 @@ SUDOEOF
 fi
 
 # On Live ISO default, keep auto-poweroff OFF so TTY2/SSH survives Win98 shutdown
-sed -i 's/^WIN98_AUTO_POWEROFF=.*/WIN98_AUTO_POWEROFF="0"/' /etc/win98-appliance.conf
+sed -i -e 's/^WIN98_SHUTDOWN_ACTION=.*/WIN98_SHUTDOWN_ACTION="stay"/' \
+       -e 's/^WIN98_AUTO_POWEROFF=.*/WIN98_AUTO_POWEROFF="0"/' /etc/win98-appliance.conf
 
 # Verify zero missing shared libraries
 for bin in /usr/local/bin/win98-compositor /usr/local/bin/portal-hostd /usr/local/bin/win98-fuse; do

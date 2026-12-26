@@ -94,7 +94,8 @@ fi
 
 sed -i "s/^WIN98_MODE=.*/WIN98_MODE=\"${FORCE_MODE}\"/" /etc/win98-appliance.conf
 if [[ "${FORCE_MODE}" == "headless" ]]; then
-  sed -i 's/^WIN98_AUTO_POWEROFF=.*/WIN98_AUTO_POWEROFF="0"/' /etc/win98-appliance.conf
+  sed -i -e 's/^WIN98_SHUTDOWN_ACTION=.*/WIN98_SHUTDOWN_ACTION="stay"/' \
+         -e 's/^WIN98_AUTO_POWEROFF=.*/WIN98_AUTO_POWEROFF="0"/' /etc/win98-appliance.conf
 fi
 
 # Disable system-wide smbd so our localhost-only unprivileged win98-smb-bridge owns SMB1 cleanly

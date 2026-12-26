@@ -14,19 +14,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define BIOS_MAX_OPTIONS   8
+#define BIOS_MAX_OPTIONS   16
 #define BIOS_MAX_ITEMS     64
 #define BIOS_MAX_KEY_LEN   48
-#define BIOS_MAX_VAL_LEN   64
+#define BIOS_MAX_VAL_LEN   256
 
 typedef enum {
     BIOS_CAT_BOOT = 0,
     BIOS_CAT_CPU_KVM,
     BIOS_CAT_VIDEO,
     BIOS_CAT_INPUT,
-    BIOS_CAT_AUDIO_STORAGE,
+    BIOS_CAT_AUDIO,
+    BIOS_CAT_PORTAL,
     BIOS_CAT_COUNT
 } bios_cat_t;
+
+typedef enum {
+    BIOS_KIND_ENUM = 0,     /* Strict whitelisted enum options[] */
+    BIOS_KIND_PATH_ISO,     /* Optional validated local .iso path (empty = ejected) */
+    BIOS_KIND_PATH_FLOPPY,  /* Optional validated local .img/.ima/.flp path (empty = ejected) */
+} bios_item_kind_t;
 
 typedef struct {
     const char *title;        /* Main menu title */
@@ -41,20 +48,21 @@ typedef struct {
 } bios_opt_t;
 
 typedef struct {
-    const char *key;          /* Shell var name, e.g. "WIN98_RAM_MB" */
-    const char *label;        /* Submenu row label (<= 28 chars) */
-    bios_cat_t  cat;
-    int         opt_count;
-    bios_opt_t  opts[BIOS_MAX_OPTIONS];
-    int         default_idx;  /* Load Optimized Defaults */
-    int         safe_idx;     /* Load Safe (Stage-2) Defaults */
-    const char *help[6];      /* Right-pane Item Help lines (<= 24 chars each, NULL-terminated) */
+    const char      *key;          /* Shell var name, e.g. "WIN98_RAM_MB" */
+    const char      *label;        /* Submenu row label (<= 24 chars) */
+    bios_cat_t       cat;
+    bios_item_kind_t kind;
+    int              opt_count;    /* Used for BIOS_KIND_ENUM */
+    bios_opt_t       opts[BIOS_MAX_OPTIONS];
+    int              default_idx;  /* Load Optimized Defaults */
+    int              safe_idx;     /* Load Safe (Stage-2) Defaults */
+    const char      *help[6];      /* Right-pane Item Help lines (<= 24 chars each, NULL-terminated) */
 } bios_item_spec_t;
 
 typedef struct {
-    int  val_idx[BIOS_MAX_ITEMS];   /* Currently selected option index */
+    int  val_idx[BIOS_MAX_ITEMS];   /* Currently selected option index (ENUM) */
     bool present[BIOS_MAX_ITEMS];   /* Was key present in loaded config file? */
-    bool custom[BIOS_MAX_ITEMS];    /* Untouched custom value (e.g. /dev/sr1) preserved unless edited */
+    bool custom[BIOS_MAX_ITEMS];    /* Untouched custom value (e.g. /dev/sr1) or active PATH value */
     bool sanitized[BIOS_MAX_ITEMS]; /* Invalid on-disk value was sanitized to default on load */
     bool dirty[BIOS_MAX_ITEMS];     /* Modified since load or last save */
     char custom_raw[BIOS_MAX_ITEMS][BIOS_MAX_VAL_LEN];
@@ -82,6 +90,7 @@ void bios_config_load_safe(bios_config_t *cfg);
 bool bios_config_is_dirty(const bios_config_t *cfg);
 int  bios_config_dirty_count(const bios_config_t *cfg);
 void bios_config_set_idx(bios_config_t *cfg, int item_idx, int opt_idx);
+bool bios_config_set_path(bios_config_t *cfg, int item_idx, const char *path);
 void bios_config_cycle(bios_config_t *cfg, int item_idx, int delta);
 const char *bios_config_get_value(const bios_config_t *cfg, int item_idx);
 const char *bios_config_get_label(const bios_config_t *cfg, int item_idx);
@@ -102,7 +111,8 @@ int bios_config_write_staged(const bios_config_t *cfg, const char *staged_path,
 int bios_config_apply_staged(const char *staged_path, const char *target_conf_path,
                              bios_apply_result_t *res);
 
-/* Value hygiene helper (exposed for tests) */
+/* Hygiene & security validation helpers (exposed for tests & media scanner) */
 bool bios_value_is_safe(const char *val);
+bool bios_path_is_valid_media(const char *path, bios_item_kind_t kind);
 
 #endif /* CIRNO_BIOS_SCHEMA_H */

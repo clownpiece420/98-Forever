@@ -37,6 +37,10 @@ void       bios_io_close(bios_io_t *io);
 void       bios_io_present(bios_io_t *io, const bios_grid_t *grid);
 bios_key_t bios_io_poll_key(bios_io_t *io, int timeout_ms);
 
+/* Detect early-boot simpledrm -> real DRM /dev/fb0 resolution/stride mode switch
+ * and cleanly reopen/remap the framebuffer. Returns true if geometry changed. */
+bool       bios_io_check_fb_reopen(bios_io_t *io, const char *fb_dev);
+
 /* Pure escape-sequence decoder (exposed for unit tests) */
 bios_key_t bios_io_parse_seq(const uint8_t *buf, size_t len);
 

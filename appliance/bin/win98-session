@@ -19,27 +19,51 @@ CONF_FILE="${WIN98_CONF:-/etc/win98-appliance.conf}"
 load_appliance_conf() {
   [[ -f "${CONF_FILE}" ]] && source "${CONF_FILE}"
   WIN98_MODE="${WIN98_MODE:-auto}"
+  WIN98_GPU_NODE="${WIN98_GPU_NODE:-auto}"
   WIN98_GL_MODE="${WIN98_GL_MODE:-auto}"
   WIN98_STAGE3="${WIN98_STAGE3:-auto}"
   WIN98_BLOB="${WIN98_BLOB:-1}"
   WIN98_SYNC_HOST_MODE="${WIN98_SYNC_HOST_MODE:-1}"
   WIN98_MAX_HOST_HZ="${WIN98_MAX_HOST_HZ:-0}"
+  WIN98_SCALE_MODE="${WIN98_SCALE_MODE:-aspect}"
   WIN98_KIOSK_BACKEND="${WIN98_KIOSK_BACKEND:-auto}"
+  WIN98_BOOT_TARGET="${WIN98_BOOT_TARGET:-normal}"
+  WIN98_BOOT_ISO="${WIN98_BOOT_ISO:-}"
+  WIN98_BOOT_FLOPPY="${WIN98_BOOT_FLOPPY:-}"
   WIN98_DISK_MODE="${WIN98_DISK_MODE:-persist}"
   WIN98_DISK_SIZE="${WIN98_DISK_SIZE:-32G}"
   WIN98_RAM_MB="${WIN98_RAM_MB:-3072}"
   WIN98_HUGEPAGES="${WIN98_HUGEPAGES:-auto}"
   WIN98_CPU_MODEL="${WIN98_CPU_MODEL:-host}"
   WIN98_CPU_PIN="${WIN98_CPU_PIN:-auto}"
+  WIN98_CPU_PIN_CORE="${WIN98_CPU_PIN_CORE:-0}"
+  WIN98_VTD_TSC="${WIN98_VTD_TSC:-auto}"
   WIN98_HPET="${WIN98_HPET:-off}"
   WIN98_SCSI_IOTHREAD="${WIN98_SCSI_IOTHREAD:-off}"
   WIN98_USB_MODE="${WIN98_USB_MODE:-always}"
   WIN98_MOUSE_ACCEL="${WIN98_MOUSE_ACCEL:-flat}"
   WIN98_MOUSE_SPEED="${WIN98_MOUSE_SPEED:-0.00}"
   WIN98_GUEST_MOUSE_HZ="${WIN98_GUEST_MOUSE_HZ:-125}"
+  WIN98_PORTAL_MOUSE_HZ="${WIN98_PORTAL_MOUSE_HZ:-250}"
+  WIN98_FPS_MOUSE_HZ="${WIN98_FPS_MOUSE_HZ:-1000}"
   WIN98_BIOS_POST_DELAY="${WIN98_BIOS_POST_DELAY:-2}"
   WIN98_AUTO_POWEROFF="${WIN98_AUTO_POWEROFF:-1}"
+  if [[ -z "${WIN98_SHUTDOWN_ACTION:-}" ]]; then
+    if [[ "${WIN98_AUTO_POWEROFF}" == "0" ]]; then
+      WIN98_SHUTDOWN_ACTION="stay"
+    else
+      WIN98_SHUTDOWN_ACTION="poweroff"
+    fi
+  fi
   WIN98_AUDIO_BACKEND="${WIN98_AUDIO_BACKEND:-auto}"
+  WIN98_PW_MIN_QUANTUM="${WIN98_PW_MIN_QUANTUM:-1024}"
+  WIN98_NV550_SYNC="${WIN98_NV550_SYNC:-auto}"
+  WIN98_ALLOW_TEARING="${WIN98_ALLOW_TEARING:-0}"
+  WIN98_STEAM_CEF_GPU="${WIN98_STEAM_CEF_GPU:-auto}"
+  WIN98_CAP_DROP="${WIN98_CAP_DROP:-1}"
+  WIN98_XWAYLAND_GLAMOR="${WIN98_XWAYLAND_GLAMOR:-hw}"
+  WIN98_PORTAL_CSD="${WIN98_PORTAL_CSD:-auto}"
+  WIN98_ICON_PRIORITY="${WIN98_ICON_PRIORITY:-user}"
   WIN98_LAN_BIND="${WIN98_LAN_BIND:-auto}"
   WIN98_VNC_PORT="${WIN98_VNC_PORT:-5900}"
   WIN98_NOVNC_PORT="${WIN98_NOVNC_PORT:-6080}"
@@ -182,6 +206,7 @@ apply_cmdline_and_compat_overrides() {
   if [[ -d /run/live/medium ]] || grep -qw "boot=live" <<< "${CMDLINE}"; then
     LIVE_BOOT=1
     WIN98_AUTO_POWEROFF="0"
+    [[ "${WIN98_SHUTDOWN_ACTION}" == "poweroff" ]] && WIN98_SHUTDOWN_ACTION="stay"
   fi
   if grep -qw "win98.mode=headless" <<< "${CMDLINE}"; then WIN98_MODE="headless"; fi
   if grep -qw "win98.mode=kiosk"    <<< "${CMDLINE}"; then WIN98_MODE="kiosk"; fi
@@ -770,9 +795,14 @@ detect_gpu_chip() {
   echo "VirtIO-GPU VirGL"
 }
 
-# Detect primary DRM kernel driver (nvidia, nouveau, amdgpu, i915, xe, virtio_gpu, simpledrm, etc.)
+# Detect primary DRM kernel driver (honors explicit WIN98_GPU_NODE on multi-GPU systems!)
 detect_gpu_driver() {
   local card drv
+  if [[ "${WIN98_GPU_NODE:-auto}" =~ ^renderD1(28|29|30|31)$ ]] && \
+     [[ -e "/sys/class/drm/${WIN98_GPU_NODE}/device/driver" ]]; then
+    basename "$(readlink -f "/sys/class/drm/${WIN98_GPU_NODE}/device/driver")"
+    return
+  fi
   for card in /sys/class/drm/card[0-9]; do
     [[ -e "${card}/device/driver" ]] || continue
     drv="$(basename "$(readlink -f "${card}/device/driver")")"
@@ -787,9 +817,20 @@ detect_gpu_driver() {
   echo "none"
 }
 
-# Detect hardware GPU render node (prefer real GPU over vgem)
+# Detect hardware GPU render node (honors WIN98_GPU_NODE=renderD128..131, else prefers real GPU over vgem)
 detect_render_node() {
   local rn
+  if [[ "${WIN98_GPU_NODE:-auto}" =~ ^renderD1(28|29|30|31)$ ]]; then
+    rn="/dev/dri/${WIN98_GPU_NODE}"
+    if [[ -r "${rn}" && -w "${rn}" ]]; then
+      if readlink -f "/sys/class/drm/${WIN98_GPU_NODE}/device" 2>/dev/null | grep -q vgem; then
+        echo "${rn}:sw"
+      else
+        echo "${rn}:hw"
+      fi
+      return
+    fi
+  fi
   for rn in /dev/dri/renderD*; do
     [[ -e "${rn}" ]] || continue
     if ! readlink -f "/sys/class/drm/$(basename "${rn}")/device" 2>/dev/null | grep -q vgem; then
@@ -833,6 +874,15 @@ cleanup() {
   for p in "${PW_PIDS[@]:-}"; do
     [[ -n "${p}" ]] && kill "${p}" 2>/dev/null || true
   done
+  # Brief bounded settle so terminated sidecars release sockets/FUSE before exec re-launch
+  for _ in 1 2 3 4 5; do
+    local alive=0
+    for p in "${PORTAL_PID}" "${FUSE_PID}" "${SMB_PID}" "${APPSYNC_PID}"; do
+      if [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null; then alive=1; break; fi
+    done
+    [[ "${alive}" == "0" ]] && break
+    sleep 0.08
+  done
   fusermount3 -uz "${WIN98_C_MOUNT}" 2>/dev/null || true
   rm -f "${AUDIO_FIFO}" "${PORTAL_SHM}" "${QEMU_DBUS_SOCK}" "${PORTAL_DBUS_SOCK}" \
         "${BRIDGE_CTRL_SOCK}" "${COMPOSITOR_CTRL_SOCK}" "${RUN_DIR}/portal-tray.sock" \
@@ -850,14 +900,19 @@ fi
 if [[ "${WIN98_DRY_RUN}" != "1" && "${WIN98_SKIP_BIOS:-0}" != "1" && \
       "${WIN98_MODE}" != "headless" && -x /usr/local/bin/cirno-bios && -t 0 ]] && has_connected_monitor; then
   CONF_STAMP_BEFORE="$(stat -c '%Y:%i' "${CONF_FILE}" 2>/dev/null || echo none)"
+  BIOS_ENTRY_FLAG="--post"
+  if [[ "${WIN98_FORCE_BIOS_MENU:-0}" == "1" ]]; then
+    BIOS_ENTRY_FLAG="--menu"
+    unset WIN98_FORCE_BIOS_MENU
+  fi
   set +e
   if [[ -w /dev/tty ]]; then
-    WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE}" WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE}" \
-      /usr/local/bin/cirno-bios --post --conf "${CONF_FILE}" </dev/tty >/dev/tty 2>/dev/tty
+    WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE}" WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE}" WIN98_LOG_DIR="${WIN98_LOG_DIR}" \
+      /usr/local/bin/cirno-bios "${BIOS_ENTRY_FLAG}" --conf "${CONF_FILE}" </dev/tty >/dev/tty 2>/dev/tty
     BIOS_RC=$?
   else
-    WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE}" WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE}" \
-      /usr/local/bin/cirno-bios --post --conf "${CONF_FILE}"
+    WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE}" WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE}" WIN98_LOG_DIR="${WIN98_LOG_DIR}" \
+      /usr/local/bin/cirno-bios "${BIOS_ENTRY_FLAG}" --conf "${CONF_FILE}"
     BIOS_RC=$?
   fi
   set -e
@@ -927,7 +982,7 @@ fi
 
 # Determine effective VirGL GL mode (requires a real /dev/dri/renderD* node for QEMU EGL!)
 USE_VIRGL_GL=1
-if [[ "${WIN98_GL_MODE}" == "off" ]]; then
+if [[ "${WIN98_GL_MODE}" == "off" || "${WIN98_BOOT_TARGET}" == "safe-2d" ]]; then
   USE_VIRGL_GL=0
 elif [[ -z "${RENDER_NODE}" ]]; then
   # Any 2D-only / VM GPU without /dev/dri/renderD* (qxl, simpledrm, fbdev, bochs, etc.)
@@ -966,9 +1021,13 @@ fi
 if [[ "${WIN98_DRY_RUN}" == "1" ]]; then
   EFFECTIVE_MODE="${WIN98_DRY_RUN_MODE:-${EFFECTIVE_MODE}}"
   if [[ "${EFFECTIVE_MODE}" == "auto" ]]; then EFFECTIVE_MODE="kiosk"; fi
-  RENDER_NODE="${WIN98_DRY_RUN_RENDER_NODE:-/dev/dri/renderD128}"
+  if [[ "${WIN98_GPU_NODE:-auto}" =~ ^renderD1(28|29|30|31)$ ]]; then
+    RENDER_NODE="/dev/dri/${WIN98_GPU_NODE}"
+  else
+    RENDER_NODE="${WIN98_DRY_RUN_RENDER_NODE:-/dev/dri/renderD128}"
+  fi
   USE_VIRGL_GL=1
-  [[ "${WIN98_GL_MODE}" == "off" ]] && USE_VIRGL_GL=0
+  [[ "${WIN98_GL_MODE}" == "off" || "${WIN98_BOOT_TARGET}" == "safe-2d" ]] && USE_VIRGL_GL=0
   USE_STAGE3=0
   if [[ "${EFFECTIVE_MODE}" == "kiosk" && "${USE_VIRGL_GL}" == "1" && "${WIN98_STAGE3}" != "0" ]]; then
     USE_STAGE3=1
@@ -990,6 +1049,13 @@ if [[ "${WIN98_DRY_RUN}" != "1" && "${USE_STAGE3}" == "1" ]]; then
   fi
 fi
 
+# Apply CIRNO-9 BIOS PipeWire minimum buffer quantum BEFORE launching PipeWire/QEMU (512|1024|2048 @ 48 kHz)
+if [[ "${WIN98_PW_MIN_QUANTUM:-1024}" =~ ^[0-9]+$ ]] && (( 10#${WIN98_PW_MIN_QUANTUM} >= 256 && 10#${WIN98_PW_MIN_QUANTUM} <= 4096 )); then
+  PW_Q_DEC=$(( 10#${WIN98_PW_MIN_QUANTUM} ))
+  export PIPEWIRE_QUANTUM="${PW_Q_DEC}/48000"
+  export PIPEWIRE_LATENCY="${PW_Q_DEC}/48000"
+fi
+
 # Start local PipeWire if bare-metal sound hardware exists and no PipeWire socket is live yet
 if [[ "${WIN98_DRY_RUN}" != "1" && -e /dev/snd/pcmC0D0p && ! -S "${XDG_RUNTIME_DIR}/pipewire-0" ]]; then
   if command -v pipewire >/dev/null 2>&1; then
@@ -1008,6 +1074,10 @@ if [[ "${WIN98_DRY_RUN}" != "1" && -e /dev/snd/pcmC0D0p && ! -S "${XDG_RUNTIME_D
     sleep 0.4
   fi
 fi
+if [[ "${WIN98_DRY_RUN}" != "1" && -n "${PW_Q_DEC:-}" && -S "${XDG_RUNTIME_DIR}/pipewire-0" ]] && command -v pw-metadata >/dev/null 2>&1; then
+  pw-metadata -n settings 0 clock.min-quantum "${PW_Q_DEC}" >/dev/null 2>&1 || true
+  pw-metadata -n settings 0 clock.quantum "${PW_Q_DEC}" >/dev/null 2>&1 || true
+fi
 
 # Start private portal D-Bus broker + org.freedesktop.portal.OpenURI daemon (#39)
 if [[ "${WIN98_DRY_RUN}" != "1" ]] && command -v dbus-daemon >/dev/null 2>&1 && [[ -x /usr/local/bin/portal-xdg-openuri ]]; then
@@ -1018,6 +1088,7 @@ if [[ "${WIN98_DRY_RUN}" != "1" ]] && command -v dbus-daemon >/dev/null 2>&1 && 
   for _ in $(seq 1 20); do [[ -S "${PORTAL_DBUS_SOCK}" ]] && break; sleep 0.05; done
   if [[ -S "${PORTAL_DBUS_SOCK}" ]]; then
     DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" \
+    WIN98_STEAM_CEF_GPU="${WIN98_STEAM_CEF_GPU}" \
       /usr/local/bin/portal-xdg-openuri >"${WIN98_LOG_DIR}/portal-openuri.log" 2>&1 &
     OPENURI_PID=$!
     log "Started Portal OpenURI D-Bus daemon on ${PORTAL_DBUS_SOCK} (pid=${OPENURI_PID})"
@@ -1025,6 +1096,7 @@ if [[ "${WIN98_DRY_RUN}" != "1" ]] && command -v dbus-daemon >/dev/null 2>&1 && 
     # Start System Tray, Wi-Fi Picker, Notifications & Host SysMon daemon (#27, #29, #32)
     if [[ -x /usr/local/bin/portal-trayd ]]; then
       DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" WIN98_TRAY_PORT="${WIN98_TRAY_PORT}" \
+      WIN98_ICON_PRIORITY="${WIN98_ICON_PRIORITY}" \
         /usr/local/bin/portal-trayd >"${WIN98_LOG_DIR}/portal-trayd.log" 2>&1 &
       TRAYD_PID=$!
       log "Started portal-trayd on 127.0.0.1:${WIN98_TRAY_PORT} (pid=${TRAYD_PID})"
@@ -1048,6 +1120,8 @@ fi
 # Start live Linux App Auto-Discovery & Win98 Icon Sync watcher (#8)
 if [[ "${WIN98_DRY_RUN}" != "1" && -x /usr/local/bin/portal-appsync ]]; then
   WIN98_C_MOUNT="${WIN98_C_MOUNT}" WIN98_DATA_DIR="${WIN98_DATA_DIR}" \
+  WIN98_DISK_DIR="${WIN98_DISK_DIR}" WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE}" \
+  WIN98_STEAM_CEF_GPU="${WIN98_STEAM_CEF_GPU}" WIN98_ICON_PRIORITY="${WIN98_ICON_PRIORITY}" \
     /usr/local/bin/portal-appsync --watch >"${WIN98_LOG_DIR}/portal-appsync.log" 2>&1 &
   APPSYNC_PID=$!
   log "Started portal-appsync watcher (pid=${APPSYNC_PID})"
@@ -1062,6 +1136,13 @@ if [[ "${WIN98_DRY_RUN}" != "1" && -x /usr/local/bin/portal-hostd ]]; then
   NICE_CMD=""
   nice -n -5 true 2>/dev/null && NICE_CMD="nice -n -5"
   WIN98_RENDER_NODE="${RENDER_NODE:-/dev/dri/renderD128}" \
+  WIN98_VTD_TSC="${WIN98_VTD_TSC}" \
+  WIN98_NV550_SYNC="${WIN98_NV550_SYNC}" \
+  WIN98_STEAM_CEF_GPU="${WIN98_STEAM_CEF_GPU}" \
+  WIN98_CAP_DROP="${WIN98_CAP_DROP}" \
+  WIN98_XWAYLAND_GLAMOR="${WIN98_XWAYLAND_GLAMOR}" \
+  WIN98_PORTAL_CSD="${WIN98_PORTAL_CSD}" \
+  WIN98_ICON_PRIORITY="${WIN98_ICON_PRIORITY}" \
   PORTAL_COMPOSITOR_SOCK="${COMP_ENV}" PORTAL_SHM_PATH="${PORTAL_SHM}" PORTAL_SHARED_DIR="${WIN98_SHARED_DIR}" \
     ${NICE_CMD} /usr/local/bin/portal-hostd "${WIN98_PORTAL_PORT}" >"${WIN98_LOG_DIR}/portal-hostd.log" 2>&1 &
   PORTAL_PID=$!
@@ -1116,10 +1197,12 @@ if [[ "${AUDIO_DRV}" == "webaudio" ]]; then
   fi
 fi
 
-# Validate & cap guest RAM safely (even MB so 2 MB hugepages stay aligned on odd-RAM hosts)
+# Validate & cap guest RAM safely (base-10 so leading zeros never fail; even MB for 2M hugepages)
 if ! [[ "${WIN98_RAM_MB}" =~ ^[0-9]+$ ]]; then
   log "WARN: Invalid WIN98_RAM_MB='${WIN98_RAM_MB}' -> resetting to 3072 MB"
   WIN98_RAM_MB=3072
+else
+  WIN98_RAM_MB=$(( 10#${WIN98_RAM_MB} ))
 fi
 if (( WIN98_RAM_MB < 512 )); then WIN98_RAM_MB=512; fi
 if (( WIN98_RAM_MB > 3072 )); then WIN98_RAM_MB=3072; fi
@@ -1151,6 +1234,34 @@ USERNET_OPTS="user,id=vnet0"
 if [[ -n "${SMB_PID}" ]] && command -v socat >/dev/null 2>&1; then
   USERNET_OPTS+=",guestfwd=tcp:10.0.2.4:139-cmd:socat STDIO TCP:127.0.0.1:${WIN98_SMB_PORT},guestfwd=tcp:10.0.2.4:445-cmd:socat STDIO TCP:127.0.0.1:${WIN98_SMB_PORT}"
 fi
+
+# Strictly validate BIOS virtual ISO/Floppy paths (no commas/colons/traversal/symlinks/outside-root escape)
+validate_media_path() {
+  local p="$1" kind="$2"
+  [[ -n "${p}" && "${p}" == /* && ! "${p}" =~ [,:] && "${p}" != *".."* && "${p}" != *"//"* ]] || return 1
+  local low="${p,,}"
+  if [[ "${kind}" == "iso" ]]; then
+    [[ "${low}" == *.iso ]] || return 1
+  else
+    [[ "${low}" == *.img || "${low}" == *.ima || "${low}" == *.flp ]] || return 1
+  fi
+  local check_p="${p}"
+  if [[ -e "${p}" || -L "${p}" ]]; then
+    [[ ! -L "${p}" && -f "${p}" ]] || return 1
+    check_p="$(realpath -e -- "${p}" 2>/dev/null)" || return 1
+    [[ ! -L "${check_p}" && -f "${check_p}" ]] || return 1
+  elif [[ "${WIN98_DRY_RUN}" != "1" ]]; then
+    return 1
+  fi
+  case "${check_p}" in
+    /var/lib/win98-disks/*|/usr/share/win98-appliance/*|/var/lib/win98/*|/home/*|/media/*|/mnt/*|/run/media/*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
 
 build_qemu_args() {
   local want_gl="$1"
@@ -1195,11 +1306,55 @@ build_qemu_args() {
     )
   fi
 
+  # Pre-resolve validated virtual CD-ROM & Floppy media so bootindex matches actual attached drives
+  local host_cd=""
+  if validate_media_path "${WIN98_BOOT_ISO:-}" "iso"; then
+    host_cd="${WIN98_BOOT_ISO}"
+  elif [[ "${WIN98_HOST_CDROM}" == "auto" ]]; then
+    for cand in /dev/sr[0-9]*; do
+      if [[ -b "${cand}" && -r "${cand}" ]]; then
+        host_cd="${cand}"
+        break
+      fi
+    done
+  elif [[ "${WIN98_HOST_CDROM}" != "none" && -b "${WIN98_HOST_CDROM}" && -r "${WIN98_HOST_CDROM}" ]]; then
+    host_cd="${WIN98_HOST_CDROM}"
+  fi
+
+  local boot_floppy=""
+  if validate_media_path "${WIN98_BOOT_FLOPPY:-}" "floppy"; then
+    boot_floppy="${WIN98_BOOT_FLOPPY}"
+  fi
+
+  local boot_order="order=c"
+  local hd_boot_opt=",bootindex=1"
+  local cd_boot_opt=""
+  local flp_boot_args=()
+  case "${WIN98_BOOT_TARGET:-normal}" in
+    cdrom)
+      boot_order="order=dc,menu=on"
+      if [[ -n "${host_cd}" ]]; then
+        cd_boot_opt=",bootindex=1"
+        hd_boot_opt=",bootindex=2"
+      fi
+      ;;
+    floppy)
+      boot_order="order=ac,menu=on"
+      if [[ -n "${boot_floppy}" ]]; then
+        # SeaBIOS strictly prioritizes fw_cfg/bootorder over -boot order=ac whenever any
+        # device has bootindex=N -> assign isa-fdc.bootindexA=1 so Floppy A: genuinely boots first!
+        flp_boot_args=(-global "isa-fdc.bootindexA=1")
+        hd_boot_opt=",bootindex=2"
+      fi
+      ;;
+  esac
+
   QEMU_ARGS+=(
     -cpu "${CPU_MODEL}"
     "${KVM_ARGS[@]}"
     -rtc base=localtime
-    -boot order=c
+    -boot "${boot_order}"
+    "${flp_boot_args[@]}"
     -no-reboot
     -chardev "file,id=dbg,path=${WIN98_LOG_DIR}/debugcon.log"
     -device isa-debugcon,iobase=0xe9,chardev=dbg
@@ -1241,31 +1396,21 @@ build_qemu_args() {
   QEMU_ARGS+=(
     -device "virtio-scsi-pci,id=vscsi0,addr=0x4,disable-legacy=off,disable-modern=off,virtqueue_size=256${scsi_iothread_opt}"
     -drive "file=${WIN98_DISK_IMAGE},if=none,id=osdisk0,format=qcow2"
-    -device scsi-hd,bus=vscsi0.0,scsi-id=0,drive=osdisk0,bootindex=1
+    -device "scsi-hd,bus=vscsi0.0,scsi-id=0,drive=osdisk0${hd_boot_opt}"
   )
-  # VirtIO-SCSI CD-ROM drive (scsi-id=1): passes through real host /dev/sr0 if readable,
-  # otherwise attaches an empty virtual tray for live 'win98-ctl cd-insert <iso|/dev/sr0>'!
-  local host_cd=""
-  if [[ "${WIN98_HOST_CDROM}" == "auto" ]]; then
-    for cand in /dev/sr[0-9]*; do
-      if [[ -b "${cand}" && -r "${cand}" ]]; then
-        host_cd="${cand}"
-        break
-      fi
-    done
-  elif [[ "${WIN98_HOST_CDROM}" != "none" && -b "${WIN98_HOST_CDROM}" && -r "${WIN98_HOST_CDROM}" ]]; then
-    host_cd="${WIN98_HOST_CDROM}"
-  fi
   if [[ -n "${host_cd}" ]]; then
     QEMU_ARGS+=(
       -drive "file=${host_cd},format=raw,if=none,id=hostcd0,media=cdrom,readonly=on"
-      -device scsi-cd,bus=vscsi0.0,scsi-id=1,id=cdrom0,drive=hostcd0
+      -device "scsi-cd,bus=vscsi0.0,scsi-id=1,id=cdrom0,drive=hostcd0${cd_boot_opt}"
     )
   else
     QEMU_ARGS+=(
       -drive "if=none,id=hostcd0,media=cdrom,readonly=on"
-      -device scsi-cd,bus=vscsi0.0,scsi-id=1,id=cdrom0,drive=hostcd0
+      -device "scsi-cd,bus=vscsi0.0,scsi-id=1,id=cdrom0,drive=hostcd0${cd_boot_opt}"
     )
+  fi
+  if [[ -n "${boot_floppy}" ]]; then
+    QEMU_ARGS+=(-drive "file=${boot_floppy},format=raw,if=floppy,readonly=on")
   fi
   QEMU_ARGS+=(
     -netdev "${USERNET_OPTS}"
@@ -1392,11 +1537,16 @@ QPID=\$!
 __GL_MaxFramesAllowed=1 \
 __GL_YIELD=USLEEP \
 WIN98_RENDER_NODE="${RENDER_NODE:-/dev/dri/renderD128}" \
+WIN98_VTD_TSC="${WIN98_VTD_TSC}" \
 WIN98_SYNC_HOST_MODE="${WIN98_SYNC_HOST_MODE}" \
 WIN98_MAX_HOST_HZ="${WIN98_MAX_HOST_HZ}" \
+WIN98_SCALE_MODE="${WIN98_SCALE_MODE}" \
+WIN98_ALLOW_TEARING="${WIN98_ALLOW_TEARING}" \
 WIN98_MOUSE_ACCEL="${WIN98_MOUSE_ACCEL}" \
 WIN98_MOUSE_SPEED="${WIN98_MOUSE_SPEED}" \
 WIN98_GUEST_MOUSE_HZ="${WIN98_GUEST_MOUSE_HZ}" \
+WIN98_PORTAL_MOUSE_HZ="${WIN98_PORTAL_MOUSE_HZ}" \
+WIN98_FPS_MOUSE_HZ="${WIN98_FPS_MOUSE_HZ}" \
 PORTAL_SHM_PATH="${PORTAL_SHM}" \
   ${NICE_CMD:-} /usr/local/bin/win98-compositor \
     --dbus-addr "unix:path=${QEMU_DBUS_SOCK}" \
@@ -1543,24 +1693,35 @@ PYQMP
   QMP_WATCH_PID=$!
 }
 
-# Pin Win98 vCPU -> CPU 0 and QEMU/VirGL + win98-compositor -> remaining physical cores.
-# Prevents Linux CFS wake_affine from colliding VirGL on Core 0 with Win98's vCPU!
+# Pin Win98 vCPU -> target CPU (0 in auto, WIN98_CPU_PIN_CORE in manual) and
+# QEMU/VirGL + win98-compositor -> remaining physical cores (excluding vCPU's SMT sibling!).
 start_cpu_pinner() {
   [[ -n "${CPU_PIN_PID}" ]] && kill "${CPU_PIN_PID}" 2>/dev/null || true
   CPU_PIN_PID=""
   [[ "${WIN98_CPU_PIN:-auto}" == "0" || "${WIN98_CPU_PIN:-auto}" == "off" ]] && return 0
   command -v python3 >/dev/null 2>&1 || return 0
-  python3 - "${RUN_DIR}/qmp.sock" "${WIN98_LOG_DIR}/session.log" <<'PYPIN' >/dev/null 2>&1 &
+  python3 - "${RUN_DIR}/qmp.sock" "${WIN98_LOG_DIR}/session.log" "${WIN98_CPU_PIN:-auto}" "${WIN98_CPU_PIN_CORE:-0}" <<'PYPIN' >/dev/null 2>&1 &
 import glob, json, os, socket, sys, time
-sock_path, log_path = sys.argv[1], sys.argv[2]
-ncpu = os.cpu_count() or 1
-if ncpu < 2:
+sock_path, log_path, pin_mode, pin_core_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+try:
+    allowed = sorted(os.sched_getaffinity(0))
+except Exception:
+    allowed = list(range(os.cpu_count() or 1))
+if len(allowed) < 2:
     raise SystemExit(0)
 
-# Exclude CPU 0 and its SMT sibling(s) from host/VirGL pool when >2 logical CPUs exist
-sibs = {0}
+target_cpu = allowed[0]
+if pin_mode == "manual":
+    try:
+        req = int(pin_core_s)
+        target_cpu = req if req in allowed else allowed[0]
+    except Exception:
+        target_cpu = allowed[0]
+
+# Exclude target_cpu and its SMT sibling(s) from host/VirGL pool when >2 logical CPUs exist
+sibs = {target_cpu}
 try:
-    raw = open("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").read().strip()
+    raw = open(f"/sys/devices/system/cpu/cpu{target_cpu}/topology/thread_siblings_list").read().strip()
     for part in raw.split(","):
         if "-" in part:
             a, b = map(int, part.split("-"))
@@ -1569,9 +1730,9 @@ try:
             sibs.add(int(part))
 except Exception:
     pass
-host_cpus = set(range(ncpu)) - sibs
+host_cpus = set(allowed) - sibs
 if not host_cpus:
-    host_cpus = set(range(1, ncpu))
+    host_cpus = set(allowed) - {target_cpu}
 
 vcpu_tids = set()
 for _ in range(400):
@@ -1622,7 +1783,7 @@ def pin_all():
         for tpath in glob.glob(f"/proc/{qemu_pid}/task/*"):
             try:
                 tid = int(os.path.basename(tpath))
-                os.sched_setaffinity(tid, {0} if tid in vcpu_tids else host_cpus)
+                os.sched_setaffinity(tid, {target_cpu} if tid in vcpu_tids else host_cpus)
                 if tid in vcpu_tids: pinned_vcpu += 1
                 else: pinned_host += 1
             except Exception:
@@ -1647,7 +1808,7 @@ def pin_all():
 pv, ph = pin_all()
 try:
     with open(log_path, "a") as lf:
-        lf.write(f"[win98-session] {time.strftime('%H:%M:%S')} CPU pinning ACTIVE: Win98 vCPU {sorted(vcpu_tids)} -> cpu [0], QEMU/VirGL+compositor ({ph} threads) -> cpus {sorted(host_cpus)}\n")
+        lf.write(f"[win98-session] {time.strftime('%H:%M:%S')} CPU pinning ACTIVE ({pin_mode}): Win98 vCPU {sorted(vcpu_tids)} -> cpu [{target_cpu}], QEMU/VirGL+compositor ({ph} threads) -> cpus {sorted(host_cpus)}\n")
 except Exception:
     pass
 # Second pass after 3s to catch lazy GL/gdbus worker threads
@@ -1722,7 +1883,10 @@ if [[ -n "${QMP_WATCH_PID}" ]]; then
   done
   kill "${QMP_WATCH_PID}" 2>/dev/null || true
   QMP_WATCH_PID=""
-CPU_PIN_PID=""
+fi
+if [[ -n "${CPU_PIN_PID}" ]]; then
+  kill "${CPU_PIN_PID}" 2>/dev/null || true
+  CPU_PIN_PID=""
 fi
 [[ -r "${RUN_DIR}/qemu-exit-reason" ]] && EXIT_REASON="$(head -n 1 "${RUN_DIR}/qemu-exit-reason" 2>/dev/null || true)"
 
@@ -1756,10 +1920,21 @@ if [[ "${QEMU_RC}" -eq 0 && ( "${EXIT_REASON}" == "guest-reset" || "${EXIT_REASO
   exec /usr/local/bin/win98-session
 fi
 
-# Win98 Start -> Shut Down: power off physical Linux host cleanly (never on host SIGTERM/QMP quit)
-if [[ "${QEMU_RC}" -eq 0 && "${WIN98_AUTO_POWEROFF}" == "1" && $(( $(date +%s) - T_START )) -ge 8 \
+# Win98 Start -> Shut Down: honor CIRNO-9 BIOS WIN98_SHUTDOWN_ACTION (poweroff | bios | stay)
+if [[ "${QEMU_RC}" -eq 0 && $(( $(date +%s) - T_START )) -ge 8 \
       && "${EXIT_REASON}" != "host-signal" && "${EXIT_REASON}" != "host-qmp-quit" && "${EXIT_REASON}" != "host-ui" ]]; then
-  log "Windows 98 SE shut down (${EXIT_REASON:-guest-shutdown}) -> powering off Debian micro-host..."
-  sudo -n /bin/systemctl poweroff 2>/dev/null || sudo -n /usr/bin/systemctl poweroff 2>/dev/null || systemctl poweroff 2>/dev/null || true
+  if [[ "${WIN98_SHUTDOWN_ACTION}" == "bios" ]]; then
+    if [[ "${WIN98_MODE}" != "headless" && "${WIN98_SKIP_BIOS:-0}" != "1" && -x /usr/local/bin/cirno-bios && -t 0 ]] && has_connected_monitor; then
+      log "Windows 98 SE shut down (${EXIT_REASON:-guest-shutdown}) -> returning to CIRNO-9 BIOS Setup..."
+      cleanup
+      trap - EXIT INT TERM
+      WIN98_FORCE_BIOS_MENU=1 exec /usr/local/bin/win98-session
+    else
+      log "Windows 98 SE shut down (${EXIT_REASON:-guest-shutdown}) -> non-interactive/headless session; staying online instead of looping BIOS."
+    fi
+  elif [[ "${WIN98_SHUTDOWN_ACTION}" == "poweroff" ]]; then
+    log "Windows 98 SE shut down (${EXIT_REASON:-guest-shutdown}) -> powering off Debian micro-host..."
+    sudo -n /bin/systemctl poweroff 2>/dev/null || sudo -n /usr/bin/systemctl poweroff 2>/dev/null || systemctl poweroff 2>/dev/null || true
+  fi
 fi
 exit "${QEMU_RC}"

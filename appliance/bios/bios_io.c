@@ -154,11 +154,13 @@ static int try_open_fb(bios_io_t *io, const char *fb_dev) {
         return -e;
     }
 
-    io->vga_buf = calloc(1, sizeof(*io->vga_buf));
     if (!io->vga_buf) {
-        munmap(map, map_len);
-        close(fd);
-        return -ENOMEM;
+        io->vga_buf = calloc(1, sizeof(*io->vga_buf));
+        if (!io->vga_buf) {
+            munmap(map, map_len);
+            close(fd);
+            return -ENOMEM;
+        }
     }
 
     io->fb_fd                  = fd;
@@ -174,6 +176,56 @@ static int try_open_fb(bios_io_t *io, const char *fb_dev) {
     io->fb_target.b_off        = (int)vinfo.blue.offset;
     io->active_mode            = BIO_MODE_FB;
     return 0;
+}
+
+static void release_fb_mapping(bios_io_t *io, bool clear_fb) {
+    if (io->fb_map && io->fb_map != MAP_FAILED) {
+        if (clear_fb) memset(io->fb_map, 0, io->fb_map_len);
+        munmap(io->fb_map, io->fb_map_len);
+        io->fb_map     = NULL;
+        io->fb_map_len = 0;
+    }
+    if (io->fb_fd >= 0) {
+        close(io->fb_fd);
+        io->fb_fd = -1;
+    }
+    io->fb_target.base = NULL;
+}
+
+bool bios_io_check_fb_reopen(bios_io_t *io, const char *fb_dev) {
+    if (!io || io->active_mode != BIO_MODE_FB) return false;
+
+    bool had_map = (io->fb_map != NULL);
+    bool need_reopen = (io->fb_fd < 0 || !had_map);
+    if (!need_reopen) {
+        struct fb_var_screeninfo vinfo;
+        struct fb_fix_screeninfo finfo;
+        if (ioctl(io->fb_fd, FBIOGET_VSCREENINFO, &vinfo) != 0 ||
+            ioctl(io->fb_fd, FBIOGET_FSCREENINFO, &finfo) != 0) {
+            need_reopen = true;
+        } else if ((int)vinfo.xres != io->fb_target.width ||
+                   (int)vinfo.yres != io->fb_target.height ||
+                   (int)finfo.line_length != io->fb_target.stride_bytes ||
+                   (int)vinfo.bits_per_pixel != io->fb_target.bpp ||
+                   (int)vinfo.red.offset != io->fb_target.r_off ||
+                   (int)vinfo.green.offset != io->fb_target.g_off ||
+                   (int)vinfo.blue.offset != io->fb_target.b_off) {
+            need_reopen = true;
+        }
+    }
+    if (!need_reopen) return false;
+
+    release_fb_mapping(io, false);
+    if (try_open_fb(io, fb_dev) == 0) {
+        return true;
+    }
+    /* Transitioned from active /dev/fb0 -> unavailable during DRM handoff: clear VT & force ANSI repaint */
+    if (had_map && io->tty_out_fd >= 0) {
+        const char *clr = "\x1b[2J\x1b[H";
+        write_all_fd(io->tty_out_fd, clr, strlen(clr));
+        return true;
+    }
+    return false;
 }
 
 int bios_io_open(bios_io_t *io, bios_io_mode_t req_mode, const char *fb_dev) {
@@ -223,16 +275,7 @@ int bios_io_open(bios_io_t *io, bios_io_mode_t req_mode, const char *fb_dev) {
 
 void bios_io_close(bios_io_t *io) {
     if (!io) return;
-    if (io->fb_map && io->fb_map != MAP_FAILED) {
-        /* Clear framebuffer cleanly so shell or Xorg startup never sees stale BIOS pixels */
-        memset(io->fb_map, 0, io->fb_map_len);
-        munmap(io->fb_map, io->fb_map_len);
-        io->fb_map = NULL;
-    }
-    if (io->fb_fd >= 0) {
-        close(io->fb_fd);
-        io->fb_fd = -1;
-    }
+    release_fb_mapping(io, true);
     free(io->vga_buf);
     io->vga_buf = NULL;
 
@@ -350,6 +393,9 @@ bios_key_t bios_io_parse_seq(const uint8_t *buf, size_t len) {
         case '\r':
         case '\n': return BKEY_ENTER;
         case ' ':  return BKEY_SPACE;
+        case '\t': return BKEY_TAB;
+        case 0x7Fu:
+        case '\b': return BKEY_BACKSPACE;
         case '+':
         case '=':  return BKEY_PLUS;
         case '-':
@@ -360,9 +406,25 @@ bios_key_t bios_io_parse_seq(const uint8_t *buf, size_t len) {
         case 'N':  return BKEY_N;
         case 'q':
         case 'Q':  return BKEY_Q;
+        case 'c':
+        case 'C':  return BKEY_C;
+        case 'r':
+        case 'R':  return BKEY_R;
+        case 'd':
+        case 'D':  return BKEY_D;
+        case 'g':
+        case 'G':  return BKEY_G;
+        case 'k':
+        case 'K':  return BKEY_K;
+        case 'l':
+        case 'L':  return BKEY_L;
+        case '1':  return BKEY_1;
+        case '2':  return BKEY_2;
+        case '3':  return BKEY_3;
+        case '4':  return BKEY_4;
         default:
-            /* Printable ASCII / Tab / Backspace -> BKEY_OTHER so POST "Press any key" works */
-            if ((b0 >= 0x20u && b0 <= 0x7Eu) || b0 == '\t' || b0 == 0x7Fu) {
+            /* Printable ASCII -> BKEY_OTHER so POST "Press any key" works */
+            if (b0 >= 0x20u && b0 <= 0x7Eu) {
                 return BKEY_OTHER;
             }
             return BKEY_NONE;
@@ -376,6 +438,8 @@ bios_key_t bios_io_parse_seq(const uint8_t *buf, size_t len) {
         case 'B': return BKEY_DOWN;
         case 'C': return BKEY_RIGHT;
         case 'D': return BKEY_LEFT;
+        case 'H': return BKEY_HOME;
+        case 'F': return BKEY_END;
         case 'Q': return BKEY_F2;
         default:  return BKEY_NONE;
         }
@@ -387,6 +451,8 @@ bios_key_t bios_io_parse_seq(const uint8_t *buf, size_t len) {
             case 'B': return BKEY_DOWN;
             case 'C': return BKEY_RIGHT;
             case 'D': return BKEY_LEFT;
+            case 'H': return BKEY_HOME;
+            case 'F': return BKEY_END;
             default:  return BKEY_NONE;
             }
         }
@@ -409,7 +475,11 @@ bios_key_t bios_io_parse_seq(const uint8_t *buf, size_t len) {
                 }
             }
             switch (num) {
+            case 1:
+            case 7:  return BKEY_HOME;
             case 3:  return BKEY_DEL;
+            case 4:
+            case 8:  return BKEY_END;
             case 5:  return BKEY_PGUP;
             case 6:  return BKEY_PGDN;
             case 12: return BKEY_F2;
@@ -466,19 +536,15 @@ bios_key_t bios_io_poll_key(bios_io_t *io, int timeout_ms) {
             total++;
 
             if (total == 2 && buf[1] != '[' && buf[1] != 'O') {
-                /* Alt+<char> or lone ESC followed by unrelated byte */
                 break;
             }
             if (total == 3 && buf[1] == 'O') {
-                /* SS3 sequence complete (e.g. ESC O Q = F2, ESC O A = Up) */
                 break;
             }
             if (total == 4 && buf[1] == '[' && buf[2] == '[') {
-                /* Linux console F1..F5 complete (ESC [ [ B..E) */
                 break;
             }
             if (total >= 3 && buf[1] == '[' && !(total == 3 && buf[2] == '[')) {
-                /* Standard ECMA-48 CSI final byte (0x40..0x7E, including A..Z and '~') */
                 if (buf[total - 1] >= 0x40u && buf[total - 1] <= 0x7Eu) {
                     break;
                 }

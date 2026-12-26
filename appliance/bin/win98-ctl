@@ -116,7 +116,10 @@ case "${cmd}" in
       echo "ERROR: /usr/local/bin/cirno-bios is not installed." >&2
       exit 1
     fi
-    exec /usr/local/bin/cirno-bios --tui --conf "${CONF}" "$@"
+    WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE}" \
+    WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE}" \
+    WIN98_LOG_DIR="${LOG_DIR}" \
+      exec /usr/local/bin/cirno-bios --tui --conf "${CONF}" "$@"
     ;;
 
   diag)
@@ -433,10 +436,16 @@ PY
     SVC_HOME="$(getent passwd "${SVC_USER}" 2>/dev/null | cut -d: -f6)"
     SYNC_DATA_DIR="${WIN98_DATA_DIR:-${SVC_HOME:-/var/lib/win98}}"
     SYNC_C_MNT="${WIN98_C_MOUNT:-/mnt/win98/C}"
+    SYNC_CEF_GPU="$(read_conf_var WIN98_STEAM_CEF_GPU auto)"
+    SYNC_ICON_PRIO="$(read_conf_var WIN98_ICON_PRIORITY user)"
     if [[ "$(id -un)" == "${SVC_USER}" ]]; then
-      WIN98_DATA_DIR="${SYNC_DATA_DIR}" WIN98_C_MOUNT="${SYNC_C_MNT}" /usr/local/bin/portal-appsync "$@"
+      WIN98_DATA_DIR="${SYNC_DATA_DIR}" WIN98_C_MOUNT="${SYNC_C_MNT}" \
+      WIN98_STEAM_CEF_GPU="${SYNC_CEF_GPU}" WIN98_ICON_PRIORITY="${SYNC_ICON_PRIO}" \
+        /usr/local/bin/portal-appsync "$@"
     else
-      sudo -u "${SVC_USER}" WIN98_DATA_DIR="${SYNC_DATA_DIR}" WIN98_C_MOUNT="${SYNC_C_MNT}" /usr/local/bin/portal-appsync "$@"
+      sudo -u "${SVC_USER}" WIN98_DATA_DIR="${SYNC_DATA_DIR}" WIN98_C_MOUNT="${SYNC_C_MNT}" \
+      WIN98_STEAM_CEF_GPU="${SYNC_CEF_GPU}" WIN98_ICON_PRIORITY="${SYNC_ICON_PRIO}" \
+        /usr/local/bin/portal-appsync "$@"
     fi
     ;;
 
