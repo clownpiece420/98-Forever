@@ -305,8 +305,17 @@ static DWORD run_daemon(void) {
                 LONG  wz  = out.evts[i].wz;
 
                 if (!rel_mode) {
-                    LONG xPx = (LONG)((ax * (DWORD)cx) >> 16);
-                    LONG yPx = (LONG)((ay * (DWORD)cy) >> 16);
+                    /* QEMU ui-dbus passes max_in=w (not w-1) into qemu_input_queue_abs ->
+                     * vmmouse emits ax = floor(floor(gx * 32767 / cx) * 65535 / 32767).
+                     * Recover exact pixel index with half-step rounding, then remap to Win98's
+                     * 0..65535 absolute space via ceil(xPx * 65535 / (cx - 1)) so every pixel
+                     * 0..(cx-1) lands with 0 px error across all resolutions. */
+                    if (ax > 65535u) ax = 65535u;
+                    if (ay > 65535u) ay = 65535u;
+                    LONG xPx = (LONG)((ax * (DWORD)cx + 32767u) / 65535u);
+                    LONG yPx = (LONG)((ay * (DWORD)cy + 32767u) / 65535u);
+                    if (xPx >= cx) xPx = cx - 1;
+                    if (yPx >= cy) yPx = cy - 1;
                     int moved = (!rms.have_pos || ax != last_ax || ay != last_ay ||
                                  cx != last_cx || cy != last_cy);
                     if (moved) {
@@ -324,7 +333,11 @@ static DWORD run_daemon(void) {
                             }
                         }
                         if (out.is_sys_vm) {
-                            mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ax, ay, 0, 0);
+                            DWORD ax_win = (cx > 1) ? (((DWORD)xPx * 65535u + (DWORD)(cx - 2)) / (DWORD)(cx - 1)) : 0u;
+                            DWORD ay_win = (cy > 1) ? (((DWORD)yPx * 65535u + (DWORD)(cy - 2)) / (DWORD)(cy - 1)) : 0u;
+                            if (ax_win > 65535u) ax_win = 65535u;
+                            if (ay_win > 65535u) ay_win = 65535u;
+                            mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ax_win, ay_win, 0, 0);
                         }
                         last_ax  = ax;
                         last_ay  = ay;

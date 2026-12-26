@@ -10267,14 +10267,16 @@ static void qemu_send_mouse_move(compositor_t *c, int mx, int my) {
     compute_viewport_dims(ww, wh, (int)gw, (int)gh, &vpx, &vpy, &vpw, &vph);
 
     if (c->mouse_is_abs && vpw > 0 && vph > 0 && gw > 0 && gh > 0) {
-        double rx = (double)(mx - vpx) / (double)vpw;
-        double ry = (double)(my - vpy) / (double)vph;
+        double rx = (vpw > 1) ? ((double)(mx - vpx) / (double)(vpw - 1)) : 0.0;
+        double ry = (vph > 1) ? ((double)(my - vpy) / (double)(vph - 1)) : 0.0;
         if (rx < 0.0) rx = 0.0;
         if (rx > 1.0) rx = 1.0;
         if (ry < 0.0) ry = 0.0;
         if (ry > 1.0) ry = 1.0;
-        uint32_t gx = (uint32_t)(rx * (double)(gw - 1) + 0.5);
-        uint32_t gy = (uint32_t)(ry * (double)(gh - 1) + 0.5);
+        uint32_t gx = (uint32_t)llround(rx * (double)(gw > 1u ? (gw - 1u) : 0u));
+        uint32_t gy = (uint32_t)llround(ry * (double)(gh > 1u ? (gh - 1u) : 0u));
+        if (gx >= gw) gx = gw - 1u;
+        if (gy >= gh) gy = gh - 1u;
         dbus_call_noreply(c->bus_conn, "org.qemu.Display1.Mouse", "SetAbsPosition",
                           g_variant_new("(uu)", gx, gy));
     } else if (c->have_last_mouse) {

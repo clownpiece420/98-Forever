@@ -149,6 +149,18 @@ Section "OutputClass"
 EndSection
 EOF
 
+  # Default physical pointer devices (mice/trackballs, not touchpads) to flat 1:1
+  # tracking so high-DPI / high-polling mice don't suffer libinput adaptive accel drift.
+  cat > "${rootfs}/etc/X11/xorg.conf.d/50-win98-mouse-flat.conf" <<'EOF'
+Section "InputClass"
+    Identifier "win98-mouse-flat"
+    MatchIsPointer "on"
+    MatchDevicePath "/dev/input/event*"
+    Driver "libinput"
+    Option "AccelProfile" "flat"
+EndSection
+EOF
+
   cat > "${rootfs}/etc/polkit-1/rules.d/49-win98-poweroff.rules" <<'EOF'
 polkit.addRule(function(action, subject) {
     if ((action.id == "org.freedesktop.login1.power-off" ||
