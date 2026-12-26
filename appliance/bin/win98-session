@@ -783,12 +783,13 @@ NOVNC_PID=""
 AUDIO_BRIDGE_PID=""
 DBUS_DISPLAY_PID=""
 SETUP_CTL_PID=""
+QMP_WATCH_PID=""
 PW_PIDS=()
 
 cleanup() {
   local p
   for p in "${PORTAL_PID}" "${AUDIO_SYNC_PID}" "${APPSYNC_PID}" "${TRAYD_PID}" "${OPENURI_PID}" \
-           "${PORTAL_DBUS_PID}" "${FUSE_PID}" "${NOVNC_PID}" "${AUDIO_BRIDGE_PID}" "${DBUS_DISPLAY_PID}" "${SETUP_CTL_PID}"; do
+           "${PORTAL_DBUS_PID}" "${FUSE_PID}" "${NOVNC_PID}" "${AUDIO_BRIDGE_PID}" "${DBUS_DISPLAY_PID}" "${SETUP_CTL_PID}" "${QMP_WATCH_PID}"; do
     [[ -n "${p}" ]] && kill "${p}" 2>/dev/null || true
   done
   if [[ -n "${SMB_PID}" ]]; then
@@ -801,7 +802,8 @@ cleanup() {
   rm -f "${AUDIO_FIFO}" "${PORTAL_SHM}" "${QEMU_DBUS_SOCK}" "${PORTAL_DBUS_SOCK}" \
         "${BRIDGE_CTRL_SOCK}" "${COMPOSITOR_CTRL_SOCK}" "${RUN_DIR}/portal-tray.sock" \
         "${RUN_DIR}"/portal-slot-*.sock "${RUN_DIR}"/portal-slot-*.info \
-        "${RUN_DIR}/qmp.sock" "${RUN_DIR}/monitor.sock" "${RUN_DIR}/state.env" "${RUN_DIR}/xinitrc"
+        "${RUN_DIR}/qmp.sock" "${RUN_DIR}/qmp-events.sock" "${RUN_DIR}/qemu-exit-reason" \
+        "${RUN_DIR}/monitor.sock" "${RUN_DIR}/state.env" "${RUN_DIR}/xinitrc"
 }
 trap cleanup EXIT INT TERM
 
@@ -1083,6 +1085,7 @@ build_qemu_args() {
     -device isa-debugcon,iobase=0xe9,chardev=dbg
     -monitor "unix:${RUN_DIR}/monitor.sock,server,nowait"
     -qmp "unix:${RUN_DIR}/qmp.sock,server,nowait"
+    -qmp "unix:${RUN_DIR}/qmp-events.sock,server,nowait"
     -vga none
   )
 
@@ -1348,9 +1351,61 @@ if [[ -x /usr/local/bin/win98-setup-ctl ]]; then
   SETUP_CTL_PID=$!
 fi
 
+# Dedicated QMP lifecycle listener (distinguishes Win98 Restart vs Shut Down without blocking qmp.sock)
+start_qmp_event_watcher() {
+  [[ -n "${QMP_WATCH_PID}" ]] && kill "${QMP_WATCH_PID}" 2>/dev/null || true
+  QMP_WATCH_PID=""
+  rm -f "${RUN_DIR}/qemu-exit-reason" "${RUN_DIR}/qmp-events.sock"
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "${RUN_DIR}/qmp-events.sock" "${RUN_DIR}/qemu-exit-reason" <<'PYQMP' >/dev/null 2>&1 &
+import json, os, socket, sys, time
+sock_path, out_path = sys.argv[1], sys.argv[2]
+s = None
+for _ in range(400):
+    if os.path.exists(sock_path):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock_path)
+            break
+        except OSError:
+            try: s.close()
+            except Exception: pass
+            s = None
+    time.sleep(0.05)
+if s is None:
+    raise SystemExit(0)
+try:
+    f = s.makefile("rwb", buffering=0)
+    f.readline()
+    f.write(b'{"execute":"qmp_capabilities"}\n')
+    while True:
+        line = f.readline()
+        if not line:
+            break
+        try:
+            msg = json.loads(line.decode("utf-8", "ignore"))
+        except Exception:
+            continue
+        ev = msg.get("event")
+        if ev == "SHUTDOWN":
+            reason = (msg.get("data") or {}).get("reason") or "guest-shutdown"
+            with open(out_path, "w") as out:
+                out.write(reason + "\n")
+            break
+        elif ev == "RESET" and (msg.get("data") or {}).get("guest"):
+            with open(out_path, "w") as out:
+                out.write("guest-reset\n")
+finally:
+    try: s.close()
+    except Exception: pass
+PYQMP
+  QMP_WATCH_PID=$!
+}
+
 log "Launching Win98SE Pure-VirtIO VM (live=${LIVE_BOOT}, mode=${EFFECTIVE_MODE}/${KIOSK_BACKEND}, gpu_drv=${GPU_DRIVER}, gl=${USE_VIRGL_GL}[${RENDER_KIND}], stage3=${USE_STAGE3}, ram=${WIN98_RAM_MB}MB, audio=${AUDIO_DRV})"
 
 build_qemu_args "${USE_VIRGL_GL}" "${USE_STAGE3}"
+start_qmp_event_watcher
 
 set +e
 T_START="$(date +%s)"
@@ -1367,6 +1422,7 @@ if [[ "${EFFECTIVE_MODE}" == "kiosk" ]]; then
       rm -f "${COMPOSITOR_CTRL_SOCK}"
       T_START="$(date +%s)"
       build_qemu_args "${USE_VIRGL_GL}" 0
+      start_qmp_event_watcher
       run_kiosk_xorg
       QEMU_RC=$?
     fi
@@ -1386,6 +1442,7 @@ if [[ "${EFFECTIVE_MODE}" == "kiosk" ]]; then
     USE_STAGE3=0
     sed -i 's/^KIOSK_BACKEND=.*/KIOSK_BACKEND=xorg/; s/^USE_VIRGL_GL=.*/USE_VIRGL_GL=0/; s/^USE_STAGE3=.*/USE_STAGE3=0/' "${RUN_DIR}/state.env"
     build_qemu_args 0 0
+    start_qmp_event_watcher
     run_kiosk_xorg
     QEMU_RC=$?
     if [[ "${QEMU_RC}" -ne 0 && $(( $(date +%s) - T_END )) -lt 6 ]]; then
@@ -1398,7 +1455,19 @@ else
 fi
 set -e
 
-log "Windows 98 SE exited (rc=${QEMU_RC})"
+EXIT_REASON=""
+if [[ -n "${QMP_WATCH_PID}" ]]; then
+  for _ in $(seq 1 10); do
+    [[ -f "${RUN_DIR}/qemu-exit-reason" ]] && break
+    kill -0 "${QMP_WATCH_PID}" 2>/dev/null || break
+    sleep 0.05
+  done
+  kill "${QMP_WATCH_PID}" 2>/dev/null || true
+  QMP_WATCH_PID=""
+fi
+[[ -r "${RUN_DIR}/qemu-exit-reason" ]] && EXIT_REASON="$(head -n 1 "${RUN_DIR}/qemu-exit-reason" 2>/dev/null || true)"
+
+log "Windows 98 SE exited (rc=${QEMU_RC}, reason=${EXIT_REASON:-unknown})"
 
 # Check if guest VIRTIO98.EXE requested a safe RAM upgrade & reboot (skip host poweroff!)
 ACT_FILE=""
@@ -1420,8 +1489,18 @@ if [[ -n "${ACT_FILE}" ]]; then
   fi
 fi
 
-if [[ "${QEMU_RC}" -eq 0 && "${WIN98_AUTO_POWEROFF}" == "1" && $(( $(date +%s) - T_START )) -ge 8 ]]; then
-  log "Windows 98 SE shut down -> powering off Debian micro-host..."
-  systemctl poweroff 2>/dev/null || poweroff 2>/dev/null || true
+# Win98 Start -> Restart: reboot Windows 98 SE cleanly (picking up any updated host config/flags!)
+if [[ "${QEMU_RC}" -eq 0 && ( "${EXIT_REASON}" == "guest-reset" || "${EXIT_REASON}" == "host-qmp-system-reset" ) ]]; then
+  log "Windows 98 SE requested restart (${EXIT_REASON}) -> rebooting Win98SE cleanly..."
+  cleanup
+  trap - EXIT INT TERM
+  exec /usr/local/bin/win98-session
+fi
+
+# Win98 Start -> Shut Down: power off physical Linux host cleanly (never on host SIGTERM/QMP quit)
+if [[ "${QEMU_RC}" -eq 0 && "${WIN98_AUTO_POWEROFF}" == "1" && $(( $(date +%s) - T_START )) -ge 8 \
+      && "${EXIT_REASON}" != "host-signal" && "${EXIT_REASON}" != "host-qmp-quit" && "${EXIT_REASON}" != "host-ui" ]]; then
+  log "Windows 98 SE shut down (${EXIT_REASON:-guest-shutdown}) -> powering off Debian micro-host..."
+  sudo -n /bin/systemctl poweroff 2>/dev/null || sudo -n /usr/bin/systemctl poweroff 2>/dev/null || systemctl poweroff 2>/dev/null || true
 fi
 exit "${QEMU_RC}"
