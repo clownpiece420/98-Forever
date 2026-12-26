@@ -38,6 +38,7 @@ guest-drivers: guest-mingw guest-watcom
 
 host-daemons:
 	$(MAKE) -C drivers/portal98 host
+	$(MAKE) -C appliance/bios cirno-bios
 
 deploy-iso: guest-drivers
 	./scripts/stage-deploy.sh
@@ -61,7 +62,9 @@ check:
 	@sh -n appliance/bin/discord-portal
 	@sh -n appliance/installer/10win98-appliance
 	@echo "=== Python Syntax Check ==="
-	@python3 -B -c 'import sys; [compile(open(f, encoding="utf-8").read(), f, "exec") for f in sys.argv[1:]]' scripts/*.py tools/*.py drivers/*/*.py
+	@python3 -B -c 'import sys; [compile(open(f, encoding="utf-8").read(), f, "exec") for f in sys.argv[1:]]' scripts/*.py tools/*.py drivers/*/*.py appliance/bios/*.py
+	@echo "=== CIRNO-9 BIOS Unit & Session Tests (ASan/UBSan) ==="
+	@$(MAKE) -s -C appliance/bios test
 	@echo "=== Public Hygiene Audit ==="
 	@if grep -rnIE '10\.0\.0\.(139|246)|/home/[a-zA-Z0-9._-]+/win98-virtio-lab|win98_debug_ed25519' \
 		--exclude='TODO*.txt' --exclude='Makefile' --exclude-dir='.git' --exclude-dir='deploy' \

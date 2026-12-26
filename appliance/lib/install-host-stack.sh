@@ -56,6 +56,22 @@ win98_stage_host_sources() {
     "${lab_root}/drivers/portal98/VkLayer_win98_nv550_sync.json" \
     "${lab_root}/drivers/portal98/win98_fuse.c" \
     "${dst_dir}/"
+  mkdir -p "${dst_dir}/bios"
+  cp \
+    "${lab_root}/appliance/bios/Makefile" \
+    "${lab_root}/appliance/bios/bios_schema.h" \
+    "${lab_root}/appliance/bios/bios_config.c" \
+    "${lab_root}/appliance/bios/bios_sysinfo.h" \
+    "${lab_root}/appliance/bios/bios_sysinfo.c" \
+    "${lab_root}/appliance/bios/bios_ui.h" \
+    "${lab_root}/appliance/bios/bios_ui.c" \
+    "${lab_root}/appliance/bios/bios_vga.h" \
+    "${lab_root}/appliance/bios/bios_vga.c" \
+    "${lab_root}/appliance/bios/bios_io.h" \
+    "${lab_root}/appliance/bios/bios_io.c" \
+    "${lab_root}/appliance/bios/bios_assets.h" \
+    "${lab_root}/appliance/bios/cirno_bios_main.c" \
+    "${dst_dir}/bios/"
 }
 
 win98_install_host_scripts() {
@@ -203,13 +219,20 @@ win98_deb_depends_csv() {
 win98_build_and_install_daemons() {
   local src_dir="$1"
   local do_strip="${2:-0}"
+  local bios_dir="${3:-${src_dir}/bios}"
 
   make -C "${src_dir}" host
+  if [[ -f "${bios_dir}/Makefile" ]]; then
+    make -C "${bios_dir}" cirno-bios
+  fi
 
   mkdir -p /usr/local/bin /usr/local/lib /usr/lib/x86_64-linux-gnu /usr/share/vulkan/implicit_layer.d
   install -m 0755 "${src_dir}/win98-compositor"               /usr/local/bin/win98-compositor
   install -m 0755 "${src_dir}/portal-hostd"                   /usr/local/bin/portal-hostd
   install -m 0755 "${src_dir}/win98-fuse"                     /usr/local/bin/win98-fuse
+  if [[ -x "${bios_dir}/cirno-bios" ]]; then
+    install -m 0755 "${bios_dir}/cirno-bios"                  /usr/local/bin/cirno-bios
+  fi
   install -m 0755 "${src_dir}/libwin98_nv550_sync.so"         /usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so
   ln -sf /usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so     /usr/local/lib/libwin98_nv550_sync.so
   install -m 0755 "${src_dir}/libVkLayer_win98_nv550_sync.so" /usr/lib/x86_64-linux-gnu/libVkLayer_win98_nv550_sync.so

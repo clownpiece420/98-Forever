@@ -1,12 +1,58 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # /usr/local/bin/win98-ctl - Host Management CLI for Win98SE Pure-VirtIO Debian Appliance
 set -euo pipefail
 
 CONF="/etc/win98-appliance.conf"
-[[ -f "${CONF}" ]] && source "${CONF}"
-SVC_USER="${WIN98_USER:-win98}"
 RUN_DIR="/run/win98-appliance"
-LOG_DIR="${WIN98_LOG_DIR:-/var/log/win98-appliance}"
+
+# Handle scoped root BIOS config apply BEFORE parsing CONF (never source CONF as root!)
+if [[ "${1:-}" == "apply-bios-conf" ]]; then
+  if [[ "$(id -u)" -ne 0 ]]; then exec sudo /usr/local/bin/win98-ctl apply-bios-conf; fi
+  STAGED="${RUN_DIR}/bios-pending.conf"
+  [[ -f "${STAGED}" && ! -L "${STAGED}" ]] || { echo "ERROR: Missing staged BIOS config: ${STAGED}" >&2; exit 1; }
+  rc=0
+  /usr/local/bin/cirno-bios --apply-staged "${STAGED}" --conf "${CONF}" || rc=$?
+  rm -f "${STAGED}" 2>/dev/null || true
+  exit "${rc}"
+fi
+
+# Safely read specific KEY=VAL strings from CONF without executing shell syntax as root
+read_conf_var() {
+  local key="$1" def="$2" val=""
+  if [[ -r "${CONF}" ]]; then
+    val="$(awk -v k="${key}" '
+      /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+      {
+        line = $0
+        sub(/^[[:space:]]*(export[[:space:]]+)?/, "", line)
+        if (index(line, k "=") == 1) {
+          v = substr(line, length(k) + 2)
+          sub(/[[:space:]]+$/, "", v)
+          if (substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") {
+            v = substr(v, 2, length(v) - 2)
+          } else if (substr(v, 1, 1) == "\x27" && substr(v, length(v), 1) == "\x27") {
+            v = substr(v, 2, length(v) - 2)
+          }
+          res = v
+        }
+      }
+      END { print res }
+    ' "${CONF}" 2>/dev/null || true)"
+  fi
+  printf '%s' "${val:-${def}}"
+}
+
+SVC_USER="$(read_conf_var WIN98_USER win98)"
+LOG_DIR="$(read_conf_var WIN98_LOG_DIR /var/log/win98-appliance)"
+WIN98_DATA_DIR="$(read_conf_var WIN98_DATA_DIR /var/lib/win98)"
+WIN98_DISK_DIR="$(read_conf_var WIN98_DISK_DIR /var/lib/win98-disks)"
+WIN98_DISK_IMAGE="$(read_conf_var WIN98_DISK_IMAGE "${WIN98_DISK_DIR}/win98.qcow2")"
+WIN98_GOLDEN_IMAGE="$(read_conf_var WIN98_GOLDEN_IMAGE "${WIN98_DISK_DIR}/win98-golden.qcow2.bak")"
+WIN98_SHARED_DIR="$(read_conf_var WIN98_SHARED_DIR "${WIN98_DATA_DIR}/shared")"
+WIN98_DISK_SIZE="$(read_conf_var WIN98_DISK_SIZE 32G)"
+WIN98_C_MOUNT="$(read_conf_var WIN98_C_MOUNT /mnt/win98/C)"
+WIN98_PORTAL_PORT="$(read_conf_var WIN98_PORTAL_PORT 9898)"
+WIN98_SMB_PORT="$(read_conf_var WIN98_SMB_PORT 4139)"
 
 usage() {
   cat <<EOF
@@ -14,6 +60,7 @@ Win98SE Pure-VirtIO Debian Appliance Control (win98-ctl)
 
 Usage: win98-ctl <command> [args]
   status                 Show appliance status, GPU, audio, bridges, and URLs
+  bios                   Launch CIRNO-9 (⑨-BIOS) CMOS Setup Utility in terminal
   diag                   Dump full bare-metal GPU/NIC/audio/KVM/Win98 diagnostics
   start | stop | restart Control win98-appliance.service
   mode <kiosk|headless|auto|persist|snapshot|gl-auto|gl-sw|gl-off|stage3-on|stage3-off>
@@ -62,6 +109,14 @@ case "${cmd}" in
     else
       echo " Runtime:      (not currently running)"
     fi
+    ;;
+
+  bios)
+    if [[ ! -x /usr/local/bin/cirno-bios ]]; then
+      echo "ERROR: /usr/local/bin/cirno-bios is not installed." >&2
+      exit 1
+    fi
+    exec /usr/local/bin/cirno-bios --tui --conf "${CONF}" "$@"
     ;;
 
   diag)

@@ -99,11 +99,17 @@ if [[ "${NATIVE_BUILD}" == "1" ]]; then
   SRC_STAGE="${WORK_DIR}/src"
   win98_stage_host_sources "${LAB_ROOT}" "${SRC_STAGE}"
   make -C "${SRC_STAGE}" host
+  if [[ -f "${SRC_STAGE}/bios/Makefile" ]]; then
+    make -C "${SRC_STAGE}/bios" cirno-bios
+  fi
   mkdir -p "${PKG_ROOT}/usr/local/bin" "${PKG_ROOT}/usr/local/lib" \
            "${PKG_ROOT}/usr/lib/x86_64-linux-gnu" "${PKG_ROOT}/usr/share/vulkan/implicit_layer.d"
   install -m 0755 "${SRC_STAGE}/win98-compositor"               "${PKG_ROOT}/usr/local/bin/win98-compositor"
   install -m 0755 "${SRC_STAGE}/portal-hostd"                   "${PKG_ROOT}/usr/local/bin/portal-hostd"
   install -m 0755 "${SRC_STAGE}/win98-fuse"                     "${PKG_ROOT}/usr/local/bin/win98-fuse"
+  if [[ -x "${SRC_STAGE}/bios/cirno-bios" ]]; then
+    install -m 0755 "${SRC_STAGE}/bios/cirno-bios"              "${PKG_ROOT}/usr/local/bin/cirno-bios"
+  fi
   install -m 0755 "${SRC_STAGE}/libwin98_nv550_sync.so"         "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so"
   ln -sf /usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so       "${PKG_ROOT}/usr/local/lib/libwin98_nv550_sync.so"
   install -m 0755 "${SRC_STAGE}/libVkLayer_win98_nv550_sync.so" "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/libVkLayer_win98_nv550_sync.so"
@@ -166,6 +172,9 @@ CHROOT_EOF
   cp -a "${CHROOT_DIR}/usr/local/bin/win98-compositor"               "${PKG_ROOT}/usr/local/bin/"
   cp -a "${CHROOT_DIR}/usr/local/bin/portal-hostd"                   "${PKG_ROOT}/usr/local/bin/"
   cp -a "${CHROOT_DIR}/usr/local/bin/win98-fuse"                     "${PKG_ROOT}/usr/local/bin/"
+  if [[ -x "${CHROOT_DIR}/usr/local/bin/cirno-bios" ]]; then
+    cp -a "${CHROOT_DIR}/usr/local/bin/cirno-bios"                   "${PKG_ROOT}/usr/local/bin/"
+  fi
   cp -a "${CHROOT_DIR}/usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so" "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/"
   ln -sf /usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so            "${PKG_ROOT}/usr/local/lib/libwin98_nv550_sync.so"
   cp -a "${CHROOT_DIR}/usr/lib/x86_64-linux-gnu/libVkLayer_win98_nv550_sync.so" "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/"
@@ -287,6 +296,7 @@ ${SVC_USER} ALL=(root) NOPASSWD: \\
   /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \\
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \\
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \\
+  /usr/local/bin/win98-ctl apply-bios-conf, \\
   /bin/systemctl poweroff, \\
   /bin/systemctl reboot, \\
   /bin/systemctl restart win98-appliance.service, \\

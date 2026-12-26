@@ -942,6 +942,7 @@ typedef struct compositor {
     int32_t          vmmous_accum_dx, vmmous_accum_dy;
     uint32_t         vmmous_seq;
     uint32_t         vmmous_rel_epoch;
+    uint64_t         guest_mouse_min_iv_ms; /* Configurable Win98 mouse coalescing interval (WIN98_GUEST_MOUSE_HZ) */
 
     /* Host XKB State & 0-Hop Native Wayland Cursor Cache (Main Thread only) */
     int                xkb_ev_base;
@@ -11785,6 +11786,113 @@ static void probe_xi2_valuators_mt(compositor_t *c) {
             c->xi_rel_x_val, c->xi_rel_y_val);
 }
 
+/* Apply CIRNO-9 BIOS libinput mouse accel profile & pointer speed live to physical mice
+ * (skips laptop touchpads & virtual XTEST pointers, skips no-op writes; called ONLY on
+ * startup and XI_HierarchyChanged hotplugs — NEVER on XI_DeviceChanged!) */
+static void apply_libinput_mouse_prefs_mt(compositor_t *c) {
+    if (!c->xdpy || !c->has_xi2) return;
+    const char *accel_env = getenv("WIN98_MOUSE_ACCEL");
+    const char *speed_env = getenv("WIN98_MOUSE_SPEED");
+    if ((!accel_env || !accel_env[0]) && (!speed_env || !speed_env[0])) return;
+
+    static Atom prof_atom  = None;
+    static Atom avail_atom = None;
+    static Atom speed_atom = None;
+    static Atom float_atom = None;
+    static Atom tap_atom   = None;
+    static Atom tap_def    = None;
+    if (prof_atom  == None) prof_atom  = XInternAtom(c->xdpy, "libinput Accel Profile Enabled", True);
+    if (avail_atom == None) avail_atom = XInternAtom(c->xdpy, "libinput Accel Profiles Available", True);
+    if (speed_atom == None) speed_atom = XInternAtom(c->xdpy, "libinput Accel Speed", True);
+    if (float_atom == None) float_atom = XInternAtom(c->xdpy, "FLOAT", True);
+    if (tap_atom   == None) tap_atom   = XInternAtom(c->xdpy, "libinput Tapping Enabled", True);
+    if (tap_def    == None) tap_def    = XInternAtom(c->xdpy, "libinput Tapping Enabled Default", True);
+
+    int all_cnt = 0;
+    XIDeviceInfo *all_devs = XIQueryDevice(c->xdpy, XIAllDevices, &all_cnt);
+    if (!all_devs) return;
+
+    bool changed = false;
+    for (int i = 0; i < all_cnt; i++) {
+        if (all_devs[i].use != XISlavePointer) continue;
+        if (all_devs[i].name && strstr(all_devs[i].name, "XTEST") != NULL) continue;
+        int devid = all_devs[i].deviceid;
+
+        /* Skip touchpads (identified by libinput Tapping Enabled property) */
+        bool is_touchpad = false;
+        Atom check_atoms[2] = { tap_atom, tap_def };
+        for (int ti = 0; ti < 2 && !is_touchpad; ti++) {
+            if (check_atoms[ti] == None) continue;
+            Atom t_ret = None; int fmt = 0; unsigned long nitems = 0, after = 0;
+            unsigned char *data = NULL;
+            if (XIGetProperty(c->xdpy, devid, check_atoms[ti], 0, 4, False, AnyPropertyType,
+                              &t_ret, &fmt, &nitems, &after, &data) == Success && data) {
+                if (nitems > 0) is_touchpad = true;
+                XFree(data);
+            }
+        }
+        if (is_touchpad) continue;
+
+        if (accel_env && accel_env[0] && prof_atom != None) {
+            bool want_adaptive = (strcmp(accel_env, "adaptive") == 0);
+            bool profile_supported = true;
+            if (avail_atom != None) {
+                Atom at = None; int af = 0; unsigned long an = 0, aa = 0; unsigned char *ad = NULL;
+                if (XIGetProperty(c->xdpy, devid, avail_atom, 0, 8, False, AnyPropertyType,
+                                  &at, &af, &an, &aa, &ad) == Success && ad) {
+                    if (at == XA_INTEGER && af == 8 && an >= 2) {
+                        profile_supported = want_adaptive ? (ad[0] != 0) : (ad[1] != 0);
+                    }
+                    XFree(ad);
+                }
+            }
+            if (profile_supported) {
+                Atom t_ret = None; int fmt = 0; unsigned long nitems = 0, after = 0;
+                unsigned char *data = NULL;
+                if (XIGetProperty(c->xdpy, devid, prof_atom, 0, 8, False, AnyPropertyType,
+                                  &t_ret, &fmt, &nitems, &after, &data) == Success && data) {
+                    if (t_ret == XA_INTEGER && fmt == 8 && nitems >= 2 && nitems <= 8) {
+                        unsigned char vals[8];
+                        memset(vals, 0, sizeof(vals));
+                        vals[0] = want_adaptive ? 1u : 0u;
+                        vals[1] = want_adaptive ? 0u : 1u;
+                        if (memcmp(data, vals, nitems) != 0) {
+                            XIChangeProperty(c->xdpy, devid, prof_atom, XA_INTEGER, 8,
+                                             PropModeReplace, vals, (int)nitems);
+                            changed = true;
+                        }
+                    }
+                    XFree(data);
+                }
+            }
+        }
+
+        if (speed_env && speed_env[0] && speed_atom != None && float_atom != None) {
+            char *endp = NULL;
+            float spd = strtof(speed_env, &endp);
+            if (endp && endp != speed_env && *endp == '\0' && spd >= -1.0f && spd <= 1.0f) {
+                Atom t_ret = None; int fmt = 0; unsigned long nitems = 0, after = 0;
+                unsigned char *data = NULL;
+                if (XIGetProperty(c->xdpy, devid, speed_atom, 0, 4, False, AnyPropertyType,
+                                  &t_ret, &fmt, &nitems, &after, &data) == Success && data) {
+                    if (t_ret == float_atom && fmt == 32 && nitems >= 1) {
+                        float cur = 0.0f;
+                        memcpy(&cur, data, sizeof(cur));
+                        if (fabsf(cur - spd) > 0.001f) {
+                            XIChangeProperty(c->xdpy, devid, speed_atom, float_atom, 32,
+                                             PropModeReplace, (unsigned char *)&spd, 1);
+                            changed = true;
+                        }
+                    }
+                    XFree(data);
+                }
+            }
+        }
+    }
+    XIFreeDeviceInfo(all_devs);
+    if (changed) XFlush(c->xdpy);
+}
+
 static inline bool is_held_mouse_btn(unsigned int btn) {
     /* Exclude instantaneous X11 scroll wheel ticks (4..7) from held-button capture masks */
     return (btn >= 1u && btn < 32u && !(btn >= 4u && btn <= 7u));
@@ -11832,9 +11940,10 @@ static void flush_x11_motion_batches_mt(compositor_t *c,
                 }
                 qemu_send_mouse_move(c, mot_x, mot_y);
             } else {
-                /* Coalesce 500-1000 Hz physical mice down to ~125 Hz (8 ms) ONLY for Win98 USER.EXE
+                /* Coalesce 500-8000 Hz physical mice down to configurable Win98 desktop rate
+                 * (default ~125 Hz / 8 ms via WIN98_GUEST_MOUSE_HZ) ONLY for Win98 USER.EXE
                  * windows/desktop so Win98 stays razor-responsive without queuing stale BitBlt drags! */
-                uint64_t min_iv = 8ULL;
+                uint64_t min_iv = c->guest_mouse_min_iv_ms ? c->guest_mouse_min_iv_ms : 8ULL;
                 uint64_t el = now_ms() - c->last_mouse_send_ms;
                 if (el >= min_iv) {
                     c->pending_mouse = false;
@@ -11906,8 +12015,10 @@ static gboolean on_x11_fd(gint fd, GIOCondition cond, gpointer user_data) {
         if (c->has_xi2 && xev.core.type == GenericEvent &&
             xev.core.xcookie.extension == c->xi_opcode) {
             if (XGetEventData(c->xdpy, &xev.core.xcookie)) {
-                if (xev.core.xcookie.evtype == XI_HierarchyChanged ||
-                    xev.core.xcookie.evtype == XI_DeviceChanged) {
+                if (xev.core.xcookie.evtype == XI_HierarchyChanged) {
+                    probe_xi2_valuators_mt(c);
+                    apply_libinput_mouse_prefs_mt(c);
+                } else if (xev.core.xcookie.evtype == XI_DeviceChanged) {
                     probe_xi2_valuators_mt(c);
                 } else if (xev.core.xcookie.evtype == XI_RawMotion &&
                            (wl_get_locked_surf_mt(c) != NULL ||
@@ -12725,6 +12836,19 @@ static bool init_x11_window(compositor_t *c) {
                 std_cur_n);
     }
 
+    /* Configure Win98 desktop mouse coalescing rate unconditionally (works with or without XI2) */
+    c->guest_mouse_min_iv_ms = 8ULL;
+    {
+        const char *ghz = getenv("WIN98_GUEST_MOUSE_HZ");
+        if (ghz && ghz[0]) {
+            int hz = atoi(ghz);
+            if (hz >= 30 && hz <= 1000) {
+                uint64_t iv = (uint64_t)(1000 / hz);
+                c->guest_mouse_min_iv_ms = (iv < 1ULL) ? 1ULL : iv;
+            }
+        }
+    }
+
     /* Enable XInput2 XI_RawMotion + XI_HierarchyChanged on root window for 360-deg FPS mouselook (#44) */
     {
         int ev_base = 0, err_base = 0;
@@ -12749,9 +12873,10 @@ static bool init_x11_window(compositor_t *c) {
                 XISelectEvents(c->xdpy, root, xim, 2);
                 XFlush(c->xdpy);
                 c->has_xi2 = true;
-                fprintf(stderr, "[win98-compositor] XInput2 %d.%d XI_RawMotion ACTIVE (true 360-deg FPS mouselook ready!)\n",
-                        maj, min);
+                fprintf(stderr, "[win98-compositor] XInput2 %d.%d XI_RawMotion ACTIVE (guest_mouse_iv=%llums, 360-deg FPS mouselook ready!)\n",
+                        maj, min, (unsigned long long)c->guest_mouse_min_iv_ms);
                 probe_xi2_valuators_mt(c);
+                apply_libinput_mouse_prefs_mt(c);
             }
         }
     }

@@ -49,8 +49,8 @@ else
   apt-get update
   apt-get install -y --no-install-recommends "${WIN98_RUNTIME_PKGS[@]}" "${WIN98_BUILD_PKGS[@]}"
 
-  echo "=== [2/6] Building Stage-3 Compositor, Portal XWM, FUSE3 & NV550 Sync Layers ==="
-  win98_build_and_install_daemons "${LAB_ROOT}/drivers/portal98" 0
+  echo "=== [2/6] Building Stage-3 Compositor, Portal XWM, FUSE3, CIRNO-9 BIOS & NV550 Sync Layers ==="
+  win98_build_and_install_daemons "${LAB_ROOT}/drivers/portal98" 0 "${LAB_ROOT}/appliance/bios"
 
   echo "=== [3/6] Creating Dedicated 'win98' Appliance User & Directories ==="
   if ! id -u win98 >/dev/null 2>&1; then
@@ -74,6 +74,7 @@ win98 ALL=(root) NOPASSWD: \
   /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl apply-bios-conf, \
   /bin/systemctl poweroff, \
   /bin/systemctl reboot, \
   /bin/systemctl restart win98-appliance.service, \

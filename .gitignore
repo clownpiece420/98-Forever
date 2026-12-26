@@ -41,6 +41,8 @@
 drivers/portal98/portal-hostd
 drivers/portal98/win98-compositor
 drivers/portal98/win98-fuse
+appliance/bios/cirno-bios
+appliance/bios/test_bios
 
 # Wayland scanner generated protocol files
 drivers/portal98/*-protocol.c

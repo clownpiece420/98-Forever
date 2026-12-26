@@ -233,6 +233,7 @@ win98 ALL=(root) NOPASSWD: \
   /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \
+  /usr/local/bin/win98-ctl apply-bios-conf, \
   /bin/systemctl poweroff, \
   /bin/systemctl reboot, \
   /bin/systemctl restart win98-appliance.service, \
