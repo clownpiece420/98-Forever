@@ -691,7 +691,7 @@ typedef struct session {
     int        broker_fd;
     char       broker_sock_path[128];
     char       broker_info_path[128];
-    char       app_norm[64];
+    char       app_norm[256];
     char       browser_profile[512]; /* Chromium --user-data-dir (or Falkon --profile name) */
     int        browser_is_falkon;    /* 1 if explicitly running Falkon or fallback */
 
@@ -4426,8 +4426,91 @@ static int host_needs_nv550_sync_shim(void) {
     return 1;
 }
 
-static pid_t launch_linux_app(const session_t *s, const char *app, const char *url) {
-    const char *disp_str = s->disp_str;
+static void close_inherited_fds(void) {
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 3 || maxfd > 4096) maxfd = 1024;
+    for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
+}
+
+static void setup_child_env_common(const session_t *s) {
+    /* Drop any inherited ambient/effective capabilities (e.g. CAP_WAKE_ALARM from
+     * PAM/systemd) so bubblewrap / Steam pressure-vessel / Flatpak user namespaces
+     * never fail with "Unexpected capabilities but not setuid"! */
+#ifdef PR_CAP_AMBIENT
+    prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+#endif
+    {
+        struct __user_cap_header_struct chdr = { _LINUX_CAPABILITY_VERSION_3, 0 };
+        struct __user_cap_data_struct cdata[2];
+        memset(cdata, 0, sizeof(cdata));
+        syscall(SYS_capset, &chdr, cdata);
+    }
+    /* Guarantee valid UTF-8 locale so Qt/Chromium/Electron render CJK & Emoji cleanly (#40) */
+    if (!setlocale(LC_CTYPE, "")) {
+        setenv("LANG", "C.UTF-8", 1);
+        setenv("LC_ALL", "C.UTF-8", 1);
+    }
+    setenv("DISPLAY", s->disp_str, 1);
+    setenv("QT_QPA_PLATFORM", "xcb", 1);
+    setenv("QTWEBENGINE_DISABLE_SANDBOX", "1", 1);
+    /* Inter-app launching (#39): route xdg-open, $BROWSER & OpenURI D-Bus into portal-open! */
+    setenv("BROWSER", "/usr/local/bin/portal-open", 1);
+    setenv("XDG_CURRENT_DESKTOP", "Portal98", 1);
+    if (access("/run/win98-appliance/portal-dbus.sock", F_OK) == 0) {
+        setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/win98-appliance/portal-dbus.sock", 1);
+    }
+}
+
+static int read_portal_argfile(const char *arg, char *out, size_t cap) {
+    if (!arg || strncmp(arg, "@argfile:", 9) != 0 || !out || cap < 2) return 0;
+    const char *path = arg + 9;
+    static const char pfx[] = "/run/win98-appliance/arg-";
+    if (strncmp(path, pfx, sizeof(pfx) - 1) != 0) return 0;
+    /* Strict flat basename grammar: arg-[0-9]+-[0-9a-f]+\.txt (zero '/' or '..') */
+    const char *rest = path + (sizeof(pfx) - 1);
+    if (!rest[0] || strchr(rest, '/') != NULL || strstr(rest, "..") != NULL) return 0;
+    for (const char *q = rest; *q; q++) {
+        if (!((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') || *q == '-' || *q == '.'))
+            return 0;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+        st.st_nlink != 1 || (st.st_mode & 0077) != 0 || st.st_size < 0 || (size_t)st.st_size >= cap) {
+        close(fd);
+        return 0;
+    }
+    size_t got = 0;
+    while (got + 1 < cap) {
+        ssize_t r = read(fd, out + got, cap - 1 - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            out[0] = '\0';
+            return 0;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    unlink(path);
+    if (memchr(out, '\0', got) != NULL) { out[0] = '\0'; return 0; }
+    out[got] = '\0';
+    while (got > 0 && (out[got - 1] == '\n' || out[got - 1] == '\r')) out[--got] = '\0';
+    return 1;
+}
+
+static pid_t launch_linux_app(const session_t *s, const char *app, const char *url_in) {
+    char arg_buf[4096];
+    const char *url = url_in;
+    if (url_in && strncmp(url_in, "@argfile:", 9) == 0) {
+        if (read_portal_argfile(url_in, arg_buf, sizeof(arg_buf))) {
+            url = arg_buf;
+        } else {
+            url = "";
+        }
+    }
     int hw_gpu = s->use_stage3;
     int is_browser = is_browser_app_name(app);
     if (is_browser && s->browser_is_falkon) {
@@ -4437,32 +4520,8 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
-        /* Drop any inherited ambient/effective capabilities (e.g. CAP_WAKE_ALARM from
-         * PAM/systemd) so bubblewrap / Steam pressure-vessel / Flatpak user namespaces
-         * never fail with "Unexpected capabilities but not setuid"! */
-#ifdef PR_CAP_AMBIENT
-        prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-#endif
-        {
-            struct __user_cap_header_struct chdr = { _LINUX_CAPABILITY_VERSION_3, 0 };
-            struct __user_cap_data_struct cdata[2];
-            memset(cdata, 0, sizeof(cdata));
-            syscall(SYS_capset, &chdr, cdata);
-        }
-        /* Guarantee valid UTF-8 locale so Qt/Chromium/Electron render CJK & Emoji cleanly (#40) */
-        if (!setlocale(LC_CTYPE, "")) {
-            setenv("LANG", "C.UTF-8", 1);
-            setenv("LC_ALL", "C.UTF-8", 1);
-        }
-        setenv("DISPLAY", disp_str, 1);
-        setenv("QT_QPA_PLATFORM", "xcb", 1);
-        setenv("QTWEBENGINE_DISABLE_SANDBOX", "1", 1);
-        /* Inter-app launching (#39): route xdg-open, $BROWSER & OpenURI D-Bus into portal-open! */
-        setenv("BROWSER", "/usr/local/bin/portal-open", 1);
-        setenv("XDG_CURRENT_DESKTOP", "Portal98", 1);
-        if (access("/run/win98-appliance/portal-dbus.sock", F_OK) == 0) {
-            setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/win98-appliance/portal-dbus.sock", 1);
-        }
+        close_inherited_fds();
+        setup_child_env_common(s);
         if (hw_gpu) {
             /* Stage-3 True GPU-to-GPU Zero-Copy: FULL hardware GPU acceleration! */
             unsetenv("LIBGL_ALWAYS_SOFTWARE");
@@ -4577,12 +4636,15 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
                    (char *)NULL);
             _exit(127);
         } else if (is_browser) {
+            /* Guard against option injection: never pass a '-' flag as a browser URL! */
+            const char *safe_url = (url && url[0] && url[0] != '-') ? url : NULL;
             if (s->browser_is_falkon) {
-                const char *start_url = (url && url[0]) ? url : "https://en.wikipedia.org/wiki/Windows_98";
+                const char *start_url = safe_url ? safe_url : "https://en.wikipedia.org/wiki/Windows_98";
                 /* Drop --no-remote while keeping per-slot --profile so portal-open can open
                  * new tabs inside an existing Falkon instance AND allow multiple separate windows! */
                 execlp("falkon", "falkon",
                        "--profile", s->browser_profile,
+                       "--",
                        start_url,
                        (char *)NULL);
                 _exit(127);
@@ -4591,7 +4653,7 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
                 if (!cbin) cbin = "chromium";
                 char udd_arg[600];
                 snprintf(udd_arg, sizeof(udd_arg), "--user-data-dir=%s", s->browser_profile);
-                const char *argv[16];
+                const char *argv[18];
                 int n = 0;
                 argv[n++] = cbin;
                 argv[n++] = "--ozone-platform=x11";
@@ -4603,18 +4665,21 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
                     argv[n++] = "--disable-dev-shm-usage";
                 }
                 argv[n++] = udd_arg;
-                if (url && url[0]) {
-                    argv[n++] = url;
+                if (safe_url) {
+                    argv[n++] = "--";
+                    argv[n++] = safe_url;
                 }
                 argv[n] = NULL;
                 execvp(cbin, (char *const *)argv);
                 _exit(127);
             }
         } else if (strcmp(app, "discord") == 0) {
-            execlp("discord-portal", "discord-portal", (char *)NULL);
+            const char *safe_url = (url && url[0] && url[0] != '-') ? url : NULL;
+            if (safe_url) execlp("discord-portal", "discord-portal", "--", safe_url, (char *)NULL);
+            else execlp("discord-portal", "discord-portal", (char *)NULL);
             _exit(127);
         } else {
-            if (url && url[0]) {
+            if (url && url[0] && url[0] != '-') {
                 char cmd_arg[512];
                 snprintf(cmd_arg, sizeof(cmd_arg), "%s \"$1\"", app);
                 execlp("/bin/sh", "sh", "-c", cmd_arg, "sh", url, (char *)NULL);
@@ -5474,30 +5539,55 @@ static void dnd_handle_linux_uris(session_t *s, Atom prop) {
 }
 
 static void handle_broker_client(session_t *s, int cfd) {
-    char buf[1024];
-    ssize_t n = recv(cfd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) return;
-    buf[n] = '\0';
-    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    char buf[4096];
+    size_t got = 0;
+    while (got + 1 < sizeof(buf)) {
+        ssize_t r = recv(cfd, buf + got, sizeof(buf) - 1 - got, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+        if (memchr(buf, '\n', got) != NULL) break;
+    }
+    if (got == 0) return;
+    buf[got] = '\0';
+    while (got > 0 && (buf[got - 1] == '\n' || buf[got - 1] == '\r')) buf[--got] = '\0';
 
     if (strncmp(buf, "OPEN_URL ", 9) == 0) {
         const char *url = buf + 9;
-        if (strcmp(s->app_norm, "browser") == 0 && url[0]) {
-            pid_t pid = fork();
-            if (pid == 0) {
-                setsid();
-                setenv("DISPLAY", s->disp_str, 1);
-                setenv("QT_QPA_PLATFORM", "xcb", 1);
-                setenv("QTWEBENGINE_DISABLE_SANDBOX", "1", 1);
-                setenv("BROWSER", "/usr/local/bin/portal-open", 1);
-                setenv("XDG_CURRENT_DESKTOP", "Portal98", 1);
-                if (access("/run/win98-appliance/portal-dbus.sock", F_OK) == 0) {
-                    setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/win98-appliance/portal-dbus.sock", 1);
-                }
-                int dn = open("/dev/null", O_RDWR);
-                if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+        char arg_buf[4096];
+        if (strncmp(url, "@argfile:", 9) == 0) {
+            if (!read_portal_argfile(url, arg_buf, sizeof(arg_buf))) {
+                const char *err = "ERR\n";
+                (void)send(cfd, err, 4, MSG_NOSIGNAL);
+                return;
+            }
+            url = arg_buf;
+        }
+        if (!url[0] || url[0] == '-') {
+            const char *err = "ERR\n";
+            (void)send(cfd, err, 4, MSG_NOSIGNAL);
+            return;
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            close_inherited_fds();
+            setup_child_env_common(s);
+            if (!s->use_stage3) {
+                setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+            }
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+            if (strcmp(s->app_norm, "browser") == 0) {
                 if (s->browser_is_falkon) {
-                    execlp("falkon", "falkon", "--profile", s->browser_profile, url, (char *)NULL);
+                    execlp("falkon", "falkon", "--profile", s->browser_profile, "--", url, (char *)NULL);
                 } else {
                     const char *cbin = find_chromium_bin();
                     if (!cbin) cbin = "chromium";
@@ -5509,6 +5599,7 @@ static void handle_broker_client(session_t *s, int cfd) {
                                "--no-first-run",
                                "--no-default-browser-check",
                                udd_arg,
+                               "--",
                                url,
                                (char *)NULL);
                     } else {
@@ -5520,12 +5611,19 @@ static void handle_broker_client(session_t *s, int cfd) {
                                "--disable-gpu-compositing",
                                "--disable-dev-shm-usage",
                                udd_arg,
+                               "--",
                                url,
                                (char *)NULL);
                     }
                 }
-                _exit(127);
+            } else if (strcmp(s->app_norm, "discord") == 0) {
+                execlp("discord-portal", "discord-portal", "--", url, (char *)NULL);
+            } else if (s->app_norm[0]) {
+                char cmd_arg[512];
+                snprintf(cmd_arg, sizeof(cmd_arg), "%s \"$1\"", s->app_norm);
+                execlp("/bin/sh", "sh", "-c", cmd_arg, "sh", url, (char *)NULL);
             }
+            _exit(127);
         }
         portal_xwin_t *apw = find_primary_managed_win(s);
         wbuf_append_msg_w(&s->wb, PMSG_RAISE, apw ? apw->win_id : 0u, NULL, 0);
@@ -5596,9 +5694,12 @@ static void setup_session_broker(session_t *s, const char *app_name) {
             s->broker_fd = fd;
             FILE *f = fopen(s->broker_info_path, "w");
             if (f) {
-                fprintf(f, "app=%s\ndisp=%s\nprofile=%s\nbrowser=%s\npid=%d\n",
-                        s->app_norm, s->disp_str, s->browser_profile,
-                        s->browser_is_falkon ? "falkon" : "chromium", (int)getpid());
+                const char *btype = (strcmp(s->app_norm, "browser") == 0)
+                    ? (s->browser_is_falkon ? "falkon" : "chromium")
+                    : "";
+                fprintf(f, "app=%s\nraw_app=%s\ndisp=%s\nprofile=%s\nbrowser=%s\npid=%d\n",
+                        s->app_norm, app_name ? app_name : "", s->disp_str, s->browser_profile,
+                        btype, (int)getpid());
                 fclose(f);
                 chmod(s->broker_info_path, 0644);
             }
@@ -6152,6 +6253,12 @@ static void run_session(int client_fd, int slot) {
     int one = 1;
     setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
+    /* Bound initial header read with 5s SO_RCVTIMEO so stalled TCP clients never pin a slot */
+    {
+        struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+
     /* Read initial PMSG_HELLO (or one-shot PMSG_OPEN_URI from Win98 portal_open.exe!) */
     portal_hdr_t hdr;
     portal_hello_t hello;
@@ -6165,20 +6272,59 @@ static void run_session(int client_fd, int slot) {
         char uri_buf[2052];
         if (recv_all(client_fd, uri_buf, hdr.len) == 0) {
             uri_buf[hdr.len] = '\0';
-            fprintf(stderr, "[portal] Win98 PMSG_OPEN_URI -> '%s'\n", uri_buf);
-            pid_t opid = fork();
-            if (opid == 0) {
-                setsid();
-                int dn = open("/dev/null", O_RDWR);
-                if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
-                execl("/usr/local/bin/portal-open", "portal-open", uri_buf, (char *)NULL);
-                _exit(127);
+            /* Convert Win98 CP1252 bytes -> UTF-8 & reject CR/LF control chars */
+            size_t ulen = 0;
+            char *utf8_uri = cp1252_crlf_to_utf8_lf((const uint8_t *)uri_buf, strlen(uri_buf), &ulen);
+            const char *clean_uri = utf8_uri ? utf8_uri : uri_buf;
+            int valid = 1;
+            for (const char *q = clean_uri; *q; q++) {
+                if (*q == '\r' || *q == '\n') { valid = 0; break; }
             }
-            const char *ok = "OK\n";
-            (void)send(client_fd, ok, 3, MSG_NOSIGNAL);
+            if (valid && strncmp(clean_uri, "@app:", 5) == 0) {
+                const char *sl = clean_uri + 5;
+                size_t sn = 0;
+                while (sl[sn] && sl[sn] != '\t') {
+                    char c = sl[sn];
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                        valid = 0;
+                        break;
+                    }
+                    if (++sn > 48u) { valid = 0; break; }
+                }
+                if (sn == 0 || sl[0] == '.' || sl[sn - 1] == '.') valid = 0;
+            }
+            if (valid) {
+                fprintf(stderr, "[portal] Win98 PMSG_OPEN_URI -> '%s'\n", clean_uri);
+                pid_t opid = fork();
+                if (opid == 0) {
+                    setsid();
+                    close_inherited_fds();
+                    int dn = open("/dev/null", O_RDWR);
+                    if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
+                    execl("/usr/local/bin/portal-open", "portal-open", "--from-win98", "--", clean_uri, (char *)NULL);
+                    _exit(127);
+                }
+                const char *ok = "OK\n";
+                (void)send(client_fd, ok, 3, MSG_NOSIGNAL);
+            } else {
+                const char *err = "ERR\n";
+                (void)send(client_fd, err, 4, MSG_NOSIGNAL);
+            }
+            free(utf8_uri);
         }
         close(client_fd);
         return;
+    }
+    if (slot < 0) {
+        fprintf(stderr, "[portal-hostd] All %d display slots busy!\n", MAX_SLOTS);
+        close(client_fd);
+        return;
+    }
+    /* Clear handshake timeout for interactive session */
+    {
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     }
     if (hdr.type != PMSG_HELLO || hdr.len < sizeof(hello)) {
         fprintf(stderr, "[portal:%d] Invalid HELLO, closing.\n", s.disp_num);
@@ -6398,14 +6544,19 @@ static void run_session(int client_fd, int slot) {
 
         if (s.app_pid > 0) {
             int st = 0;
-            pid_t wp = waitpid(s.app_pid, &st, WNOHANG);
-            if (wp == s.app_pid) {
-                fprintf(stderr, "[portal:%d] App exited (status=%d), sending PMSG_APP_EXIT.\n", s.disp_num, st);
-                wbuf_append_msg(&s.wb, PMSG_APP_EXIT, NULL, 0);
-                wbuf_flush(&s.wb, s.sock);
-                s.app_pid = -1;
-                break;
+            pid_t wp;
+            int app_exited = 0;
+            /* Reap ALL exited children (including broker OPEN_URL helpers) so zero zombies leak */
+            while ((wp = waitpid(-1, &st, WNOHANG)) > 0) {
+                if (wp == s.app_pid) {
+                    fprintf(stderr, "[portal:%d] App exited (status=%d), sending PMSG_APP_EXIT.\n", s.disp_num, st);
+                    wbuf_append_msg(&s.wb, PMSG_APP_EXIT, NULL, 0);
+                    wbuf_flush(&s.wb, s.sock);
+                    s.app_pid = -1;
+                    app_exited = 1;
+                }
             }
+            if (app_exited) break;
         }
 
         if (s.dnd_drop_state == 1 && (t - s.dnd_drop_ts_ms) >= 180 && s.dnd_drop_target != None) {
@@ -6599,11 +6750,13 @@ int main(int argc, char **argv) {
     memset(slot_pids, 0, sizeof(slot_pids));
 
     while (!g_stop) {
-        /* Reap finished sessions */
-        for (int i = 0; i < MAX_SLOTS; i++) {
-            if (slot_pids[i] > 0) {
-                if (waitpid(slot_pids[i], NULL, WNOHANG) > 0) {
+        /* Reap ALL finished children (both display slots and slot-less PMSG_OPEN_URI helpers) */
+        pid_t wp;
+        while ((wp = waitpid(-1, NULL, WNOHANG)) > 0) {
+            for (int i = 0; i < MAX_SLOTS; i++) {
+                if (slot_pids[i] == wp) {
                     slot_pids[i] = 0;
+                    break;
                 }
             }
         }
@@ -6615,15 +6768,10 @@ int main(int argc, char **argv) {
         int cfd = accept(srv, NULL, NULL);
         if (cfd < 0) continue;
 
-        /* Find free display slot */
+        /* Find free display slot (-1 still allows one-shot PMSG_OPEN_URI without starvation!) */
         int slot = -1;
         for (int i = 0; i < MAX_SLOTS; i++) {
             if (slot_pids[i] == 0) { slot = i; break; }
-        }
-        if (slot < 0) {
-            fprintf(stderr, "[portal-hostd] All %d display slots busy!\n", MAX_SLOTS);
-            close(cfd);
-            continue;
         }
 
         pid_t child = fork();
@@ -6632,7 +6780,7 @@ int main(int argc, char **argv) {
             run_session(cfd, slot);
             _exit(0);
         } else if (child > 0) {
-            slot_pids[slot] = child;
+            if (slot >= 0) slot_pids[slot] = child;
             close(cfd);
         } else {
             close(cfd);

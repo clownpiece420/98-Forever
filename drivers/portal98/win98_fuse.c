@@ -82,6 +82,36 @@ static uint8_t unicode_to_cp1252(uint32_t cp) {
     return 0;
 }
 
+/* Convert general UTF-8 string (e.g. Win98 path/URL/args for SHELL_EXEC) -> Win98 CP1252
+ * preserving slashes, quotes, spaces, and punctuation cleanly. */
+static void utf8_str_to_cp1252(const char *src, char *out, size_t cap) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t o = 0;
+    if (!cap) return;
+    while (p && *p && o + 1 < cap) {
+        uint32_t cp = 0;
+        if (*p < 0x80) {
+            cp = *p++;
+        } else if ((*p & 0xE0) == 0xC0 && p[1]) {
+            cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+                 ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            p += 4;
+        } else {
+            p++;
+            cp = '?';
+        }
+        uint8_t c = unicode_to_cp1252(cp);
+        out[o++] = (char)(c ? c : '?');
+    }
+    out[o] = '\0';
+}
+
 /* Convert Linux FUSE UTF-8 path ("/WINDOWS/Desktop/foo.txt") -> Win98 CP1252 relative path.
  * When sanitize_new != 0, illegal FAT32 characters (: * ? " < > |) or non-CP1252 Unicode
  * are sanitized cleanly to '_' so Linux saves onto C:\ never fail. */
@@ -260,7 +290,8 @@ static int bridge_rpc(uint16_t op, const void *req, uint32_t req_len,
     if (write_exact(g_guest_fd, &hdr, sizeof(hdr)) < 0 ||
         (req_len > 0 && write_exact(g_guest_fd, req, req_len) < 0) ||
         read_exact(g_guest_fd, &rhdr, sizeof(rhdr)) < 0 ||
-        rhdr.magic != BRIDGE_MAGIC || rhdr.len > resp_cap) {
+        rhdr.magic != BRIDGE_MAGIC || rhdr.seq != hdr.seq ||
+        rhdr.op != hdr.op || rhdr.len > resp_cap) {
         close(g_guest_fd);
         g_guest_fd = -1;
         scache_invalidate_all();
@@ -327,14 +358,46 @@ static void *tcp_accept_thread(void *arg) {
 /* =========================================================================
  * Unix Control Socket Thread (/run/win98-appliance/win98-bridge.sock)
  * ========================================================================= */
+static void send_all_unix(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+        sent += (size_t)w;
+    }
+}
+
+static ssize_t recv_line_unix(int fd, char *buf, size_t cap) {
+    size_t got = 0;
+    while (got + 1 < cap) {
+        ssize_t r = recv(fd, buf + got, cap - 1 - got, 0);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return (got > 0) ? (ssize_t)got : -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+        if (memchr(buf, '\n', got) != NULL) break;
+    }
+    buf[got] = '\0';
+    return (ssize_t)got;
+}
+
 static void handle_ctrl_client(int cfd) {
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     char line[2048];
-    ssize_t n = recv(cfd, line, sizeof(line) - 1, 0);
+    ssize_t n = recv_line_unix(cfd, line, sizeof(line));
     if (n <= 0) return;
-    line[n] = '\0';
     while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
 
-    char reply[256];
+    char reply[2560];
     if (strcmp(line, "PING") == 0) {
         bridge_ping_resp_t pr;
         uint32_t rlen = 0;
@@ -351,7 +414,7 @@ static void handle_ctrl_client(int cfd) {
         char *tab = strchr(app, '\t');
         char *arg = "";
         if (tab) { *tab = '\0'; arg = tab + 1; }
-        uint8_t buf[1024];
+        uint8_t buf[992];
         size_t l1 = strlen(app), l2 = strlen(arg);
         if (l1 + l2 + 2 > sizeof(buf)) {
             snprintf(reply, sizeof(reply), "ERR too_long\n");
@@ -373,14 +436,18 @@ static void handle_ctrl_client(int cfd) {
             char *t2 = strchr(prm, '\t');
             if (t2) { *t2 = '\0'; wd = t2 + 1; }
         }
+        char wtgt[512], wprm[512], wwd[260];
+        utf8_str_to_cp1252(tgt, wtgt, sizeof(wtgt));
+        utf8_str_to_cp1252(prm, wprm, sizeof(wprm));
+        utf8_str_to_cp1252(wd,  wwd,  sizeof(wwd));
         uint8_t buf[1536];
-        size_t l1 = strlen(tgt), l2 = strlen(prm), l3 = strlen(wd);
+        size_t l1 = strlen(wtgt), l2 = strlen(wprm), l3 = strlen(wwd);
         if (l1 + l2 + l3 + 3 > sizeof(buf)) {
             snprintf(reply, sizeof(reply), "ERR too_long\n");
         } else {
-            memcpy(buf, tgt, l1 + 1);
-            memcpy(buf + l1 + 1, prm, l2 + 1);
-            memcpy(buf + l1 + 1 + l2 + 1, wd, l3 + 1);
+            memcpy(buf, wtgt, l1 + 1);
+            memcpy(buf + l1 + 1, wprm, l2 + 1);
+            memcpy(buf + l1 + 1 + l2 + 1, wwd, l3 + 1);
             bridge_status_resp_t sr;
             uint32_t rlen = 0;
             int rc = bridge_rpc(BOP_SHELL_EXEC, buf, (uint32_t)(l1 + l2 + l3 + 3), &sr, sizeof(sr), &rlen);
@@ -402,10 +469,82 @@ static void handle_ctrl_client(int cfd) {
         int rc = bridge_rpc(BOP_MOUNT_L, NULL, 0, &sr, sizeof(sr), &rlen);
         if (rc == 0 && rlen >= sizeof(sr) && sr.status == 0) snprintf(reply, sizeof(reply), "OK\n");
         else snprintf(reply, sizeof(reply), "ERR rc=%d st=%d\n", rc, rlen >= 4 ? sr.status : -1);
+    } else if (strncmp(line, "QUERY_ASSOC ", 12) == 0) {
+        const char *key = line + 12;
+        uint8_t rbuf[1600];
+        uint32_t rlen = 0;
+        size_t klen = strlen(key);
+        if (klen == 0 || klen > 63) {
+            snprintf(reply, sizeof(reply), "ERR bad_key\n");
+        } else {
+            memset(rbuf, 0, sizeof(rbuf));
+            int rc = bridge_rpc(BOP_QUERY_ASSOC, key, (uint32_t)(klen + 1), rbuf, sizeof(rbuf) - 1, &rlen);
+            if (rc == 0 && rlen >= sizeof(bridge_status_resp_t)) {
+                int32_t st = ((bridge_status_resp_t *)rbuf)->status;
+                if (st == BERR_OK && rlen > sizeof(bridge_status_resp_t)) {
+                    rbuf[rlen] = '\0';
+                    const char *raw = (const char *)(rbuf + sizeof(bridge_status_resp_t));
+                    char utf8_val[2400];
+                    cp1252_to_utf8(raw, strlen(raw), utf8_val, sizeof(utf8_val));
+                    snprintf(reply, sizeof(reply), "OK %s\n", utf8_val);
+                } else if (st == BERR_ENOENT) {
+                    snprintf(reply, sizeof(reply), "NONE\n");
+                } else {
+                    snprintf(reply, sizeof(reply), "ERR st=%d\n", st);
+                }
+            } else {
+                snprintf(reply, sizeof(reply), "ERR rc=%d\n", rc);
+            }
+        }
+    } else if (strncmp(line, "REG_ASSOC ", 10) == 0) {
+        const char *payload = line + 10;
+        size_t plen = strlen(payload);
+        if (plen == 0 || plen > 1536) {
+            snprintf(reply, sizeof(reply), "ERR bad_req\n");
+        } else {
+            char wpay[1540];
+            utf8_str_to_cp1252(payload, wpay, sizeof(wpay));
+            uint8_t *rbuf = malloc(BRIDGE_MAX_ASSOC_RESP + 1);
+            if (!rbuf) {
+                snprintf(reply, sizeof(reply), "ERR oom\n");
+            } else {
+                uint32_t rlen = 0;
+                int rc = bridge_rpc(BOP_REG_ASSOC, wpay, (uint32_t)(strlen(wpay) + 1),
+                                    rbuf, BRIDGE_MAX_ASSOC_RESP, &rlen);
+                if (rc == 0 && rlen >= sizeof(bridge_status_resp_t)) {
+                    int32_t st = ((bridge_status_resp_t *)rbuf)->status;
+                    if (st == BERR_OK) {
+                        rbuf[rlen] = '\0';
+                        send_all_unix(cfd, "OK\n", 3);
+                        if (rlen > sizeof(bridge_status_resp_t)) {
+                            const char *body = (const char *)(rbuf + sizeof(bridge_status_resp_t));
+                            size_t blen = strlen(body);
+                            if (blen > 0) {
+                                char *ubuf = malloc(blen * 3 + 4);
+                                if (ubuf) {
+                                    cp1252_to_utf8(body, blen, ubuf, blen * 3 + 4);
+                                    send_all_unix(cfd, ubuf, strlen(ubuf));
+                                    free(ubuf);
+                                } else {
+                                    send_all_unix(cfd, body, blen);
+                                }
+                            }
+                        }
+                        free(rbuf);
+                        return;
+                    } else {
+                        snprintf(reply, sizeof(reply), "ERR st=%d\n", st);
+                    }
+                } else {
+                    snprintf(reply, sizeof(reply), "ERR rc=%d\n", rc);
+                }
+                free(rbuf);
+            }
+        }
     } else {
         snprintf(reply, sizeof(reply), "ERR unknown_cmd\n");
     }
-    (void)send(cfd, reply, strlen(reply), MSG_NOSIGNAL);
+    send_all_unix(cfd, reply, strlen(reply));
 }
 
 static void *ctrl_sock_thread(void *arg) {

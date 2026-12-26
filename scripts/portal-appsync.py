@@ -24,10 +24,18 @@ import socket
 import struct
 import sys
 import time
+import uuid
 
 WIN98_C = os.environ.get("WIN98_C_MOUNT", "/mnt/win98/C")
 WIN98_HOME = os.environ.get("WIN98_DATA_DIR") or os.path.expanduser("~") or "/var/lib/win98"
-BRIDGE_SOCK = "/run/win98-appliance/win98-bridge.sock"
+RUN_DIR = "/run/win98-appliance"
+RUN_WRAPPERS_DIR = os.path.join(RUN_DIR, "run")
+BRIDGE_SOCK = os.path.join(RUN_DIR, "win98-bridge.sock")
+HOST_SHIM_TEMPLATE = "/usr/local/share/win98-appliance/portal_open.exe"
+HOST_PORTAL_CFG_DIR = os.path.join(WIN98_HOME, ".config", "win98-portal")
+HOST_ASSOC_BACKUP = os.path.join(HOST_PORTAL_CFG_DIR, "linux-assocs.json")
+APPS_INDEX_RUN = os.path.join(RUN_DIR, "apps-index.json")
+APPS_INDEX_CFG = os.path.join(HOST_PORTAL_CFG_DIR, "apps-index.json")
 
 DESKTOP_DIRS = [
     "/usr/share/applications",
@@ -438,6 +446,253 @@ def build_win98_lnk(target: str, args: str, workdir: str, icon_path: str, desc: 
 
 
 # =============================================================================
+# PE32 .rsrc Builder -> Stamp Real .ICO + FileDescription + App Slug into Shims
+# =============================================================================
+def _align_up(val: int, align: int) -> int:
+    return (val + align - 1) & ~(align - 1)
+
+
+def _pad4(b: bytes) -> bytes:
+    rem = len(b) & 3
+    return b if rem == 0 else b + b"\x00" * (4 - rem)
+
+
+def _ver_node(key: str, wtype: int, value: bytes = b"", value_len_override: int | None = None,
+              children: list[bytes] | None = None) -> bytes:
+    # Reserve the 6-byte header FIRST so all 4-byte padding aligns relative to node start!
+    buf = bytearray(6)
+    buf += (key + "\x00").encode("utf-16le")
+    if value:
+        rem = len(buf) & 3
+        if rem:
+            buf += b"\x00" * (4 - rem)
+        buf += value
+    if children:
+        for ch in children:
+            rem = len(buf) & 3
+            if rem:
+                buf += b"\x00" * (4 - rem)
+            buf += ch
+    vlen = value_len_override if value_len_override is not None else len(value)
+    struct.pack_into("<HHH", buf, 0, len(buf), vlen, wtype)
+    return bytes(buf)
+
+
+def _build_vs_version_info(file_desc: str, internal_name: str, orig_filename: str) -> bytes:
+    """Build spec-compliant Win32 UTF-16LE RT_VERSION (VS_VERSION_INFO) for Win98 SHELL32."""
+    fixed = struct.pack(
+        "<13I",
+        0xFEEF04BD,  # dwSignature
+        0x00010000,  # dwStrucVersion
+        0x00010000,  # dwFileVersionMS (1.0)
+        0x00000000,  # dwFileVersionLS
+        0x00010000,  # dwProductVersionMS (1.0)
+        0x00000000,  # dwProductVersionLS
+        0x0000003F,  # dwFileFlagsMask
+        0x00000000,  # dwFileFlags
+        0x00040004,  # dwFileOS (VOS__WINDOWS32)
+        0x00000001,  # dwFileType (VFT_APP)
+        0x00000000,  # dwFileSubtype
+        0x00000000,  # dwFileDateMS
+        0x00000000,  # dwFileDateLS
+    )
+    kv_pairs = [
+        ("CompanyName", "98-Forever Linux Portal"),
+        ("FileDescription", file_desc),
+        ("FileVersion", "1.0.0.0"),
+        ("InternalName", internal_name),
+        ("OriginalFilename", orig_filename),
+        ("ProductName", "98-Forever Linux Portal"),
+        ("ProductVersion", "1.0.0.0"),
+    ]
+    str_nodes = []
+    for k, v in kv_pairs:
+        v_u16 = (v + "\x00").encode("utf-16le")
+        # Win32 spec: for wType=1 (text), wValueLength is in UTF-16 WCHARs (including surrogate pairs & NUL)
+        str_nodes.append(_ver_node(k, 1, v_u16, value_len_override=len(v_u16) // 2))
+
+    str_table = _ver_node("040904B0", 1, children=str_nodes)
+    sfi = _ver_node("StringFileInfo", 1, children=[str_table])
+    trans_var = _ver_node("Translation", 0, struct.pack("<HH", 0x0409, 0x04B0), value_len_override=4)
+    vfi = _ver_node("VarFileInfo", 1, children=[trans_var])
+    return _ver_node("VS_VERSION_INFO", 0, fixed, value_len_override=len(fixed), children=[sfi, vfi])
+
+
+def _parse_ico_to_resources(ico_bytes: bytes) -> tuple[list[tuple[int, bytes]], bytes]:
+    """Convert .ICO file bytes -> ([(icon_id, dib_bytes), ...], GRPICONDIR bytes)."""
+    if len(ico_bytes) < 6:
+        return ([], b"")
+    _res, itype, count = struct.unpack_from("<HHH", ico_bytes, 0)
+    if itype != 1 or count == 0 or len(ico_bytes) < 6 + count * 16:
+        return ([], b"")
+    icons = []
+    grp = bytearray(struct.pack("<HHH", 0, 1, count))
+    for i in range(count):
+        w, h, colors, res, planes, bpp, sz, off = struct.unpack_from("<BBBBHHII", ico_bytes, 6 + i * 16)
+        if off + sz > len(ico_bytes):
+            return ([], b"")
+        nid = i + 1
+        icons.append((nid, ico_bytes[off:off + sz]))
+        grp += struct.pack("<BBBBHHIH", w, h, colors, res, planes or 1, bpp or 24, sz, nid)
+    return (icons, bytes(grp))
+
+
+def _build_rsrc_section(rsrc_rva: int, tree: dict[int, dict[int, bytes]]) -> bytes:
+    """Build 3-level Win32 PE .rsrc section: {type_id: {res_id: payload}} (lang 0x0409)."""
+    sorted_types = sorted(tree.keys())
+    num_types = len(sorted_types)
+
+    # Calculate exact directory table sizes
+    # Level 1: 1 root dir
+    off = 16 + 8 * num_types
+    type_dir_offs = {}
+    for tid in sorted_types:
+        type_dir_offs[tid] = off
+        off += 16 + 8 * len(tree[tid])
+
+    lang_dir_offs = {}
+    for tid in sorted_types:
+        for rid in sorted(tree[tid].keys()):
+            lang_dir_offs[(tid, rid)] = off
+            off += 16 + 8 * 1  # single language 0x0409
+
+    data_entry_offs = {}
+    for tid in sorted_types:
+        for rid in sorted(tree[tid].keys()):
+            data_entry_offs[(tid, rid)] = off
+            off += 16
+
+    # Align data payloads to 4 bytes
+    off = _align_up(off, 4)
+    payload_offs = {}
+    for tid in sorted_types:
+        for rid in sorted(tree[tid].keys()):
+            payload_offs[(tid, rid)] = off
+            off = _align_up(off + len(tree[tid][rid]), 4)
+
+    out = bytearray(off)
+
+    # Write Level 1 (Type directory)
+    struct.pack_into("<IIHHHH", out, 0, 0, 0, 0, 0, 0, num_types)
+    for i, tid in enumerate(sorted_types):
+        struct.pack_into("<II", out, 16 + i * 8, tid, 0x80000000 | type_dir_offs[tid])
+
+    # Write Level 2 (ID directories)
+    for tid in sorted_types:
+        rids = sorted(tree[tid].keys())
+        base = type_dir_offs[tid]
+        struct.pack_into("<IIHHHH", out, base, 0, 0, 0, 0, 0, len(rids))
+        for i, rid in enumerate(rids):
+            struct.pack_into("<II", out, base + 16 + i * 8, rid, 0x80000000 | lang_dir_offs[(tid, rid)])
+
+    # Write Level 3 (Language 0x0409 directories)
+    for tid in sorted_types:
+        for rid in sorted(tree[tid].keys()):
+            base = lang_dir_offs[(tid, rid)]
+            struct.pack_into("<IIHHHH", out, base, 0, 0, 0, 0, 0, 1)
+            struct.pack_into("<II", out, base + 16, 0x0409, data_entry_offs[(tid, rid)])
+
+    # Write IMAGE_RESOURCE_DATA_ENTRY + raw payloads
+    for tid in sorted_types:
+        for rid in sorted(tree[tid].keys()):
+            payload = tree[tid][rid]
+            poff = payload_offs[(tid, rid)]
+            struct.pack_into("<IIII", out, data_entry_offs[(tid, rid)], rsrc_rva + poff, len(payload), 0, 0)
+            out[poff:poff + len(payload)] = payload
+
+    return bytes(out)
+
+
+def stamp_shim_exe(template_pe: bytes, ico_bytes: bytes, file_desc: str,
+                   app_slug: str, orig_filename: str) -> bytes | None:
+    """Append a clean .rsrc section (Icon + FileDescription + RT_RCDATA slug) to portal_open.exe."""
+    if len(template_pe) < 0x100 or template_pe[:2] != b"MZ":
+        return None
+    e_lfanew = struct.unpack_from("<I", template_pe, 0x3C)[0]
+    if e_lfanew + 24 > len(template_pe) or template_pe[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        return None
+    _sig, _mach, nsec, _ts, _psym, _nsym, optsz, _chars = struct.unpack_from("<IHHIIIHH", template_pe, e_lfanew)
+    opt_off = e_lfanew + 24
+    if optsz < 120 or opt_off + optsz > len(template_pe):
+        return None
+    if struct.unpack_from("<H", template_pe, opt_off)[0] != 0x010B:
+        return None  # PE32 only
+    sec_align, file_align = struct.unpack_from("<II", template_pe, opt_off + 32)
+    if sec_align == 0 or file_align == 0 or (sec_align & (sec_align - 1)) or (file_align & (file_align - 1)):
+        return None
+    _size_img, size_hdr = struct.unpack_from("<II", template_pe, opt_off + 56)
+    num_rva = struct.unpack_from("<I", template_pe, opt_off + 92)[0]
+    if num_rva < 3 or size_hdr > len(template_pe):
+        return None
+    # Bail if template already has a resource directory
+    if struct.unpack_from("<I", template_pe, opt_off + 96 + 2 * 8)[0] != 0:
+        return None
+    sec_off = opt_off + optsz
+    if sec_off + (nsec + 1) * 40 > size_hdr:
+        return None  # No room in header for new section table entry
+
+    max_v_end = size_hdr
+    max_raw_end = size_hdr
+    for i in range(nsec):
+        o = sec_off + i * 40
+        _nm, vsz, vrva, rsz, rptr = struct.unpack_from("<8sIIII", template_pe, o)
+        if _nm.rstrip(b"\x00") == b".rsrc":
+            return None
+        max_v_end = max(max_v_end, vrva + max(vsz, rsz))
+        if rptr > 0 and rsz > 0:
+            max_raw_end = max(max_raw_end, rptr + rsz)
+
+    new_rva = _align_up(max_v_end, sec_align)
+    new_raw = _align_up(max_raw_end, file_align)
+
+    tree: dict[int, dict[int, bytes]] = {}
+    icons, grp_ico = _parse_ico_to_resources(ico_bytes)
+    if icons and grp_ico:
+        tree[3] = {nid: dib for nid, dib in icons}    # RT_ICON
+        tree[14] = {1: grp_ico}                       # RT_GROUP_ICON
+    tree[10] = {1: app_slug.encode("ascii", "ignore") + b"\x00"}  # RT_RCDATA (exact app slug!)
+    tree[16] = {1: _build_vs_version_info(file_desc, app_slug, orig_filename)}  # RT_VERSION
+
+    rsrc_blob = _build_rsrc_section(new_rva, tree)
+    rsrc_vsize = len(rsrc_blob)
+    rsrc_rsize = _align_up(rsrc_vsize, file_align)
+    rsrc_padded = rsrc_blob + b"\x00" * (rsrc_rsize - rsrc_vsize)
+
+    # Truncate any trailing COFF symbols past max_raw_end and pad to new_raw
+    out = bytearray(template_pe[:max_raw_end])
+    if len(out) < new_raw:
+        out += b"\x00" * (new_raw - len(out))
+
+    # Update COFF header: NumberOfSections += 1, zero symbol table pointers
+    struct.pack_into("<H", out, e_lfanew + 6, nsec + 1)
+    struct.pack_into("<II", out, e_lfanew + 12, 0, 0)
+
+    # Update Optional Header: SizeOfInitializedData, SizeOfImage, CheckSum=0, DataDirectory[2]
+    old_init_sz = struct.unpack_from("<I", out, opt_off + 8)[0]
+    struct.pack_into("<I", out, opt_off + 8, old_init_sz + rsrc_rsize)
+    new_size_img = _align_up(new_rva + rsrc_vsize, sec_align)
+    struct.pack_into("<I", out, opt_off + 56, new_size_img)
+    struct.pack_into("<I", out, opt_off + 64, 0)
+    struct.pack_into("<II", out, opt_off + 96 + 2 * 8, new_rva, rsrc_vsize)
+
+    # Append .rsrc IMAGE_SECTION_HEADER
+    new_sec_hdr = struct.pack(
+        "<8sIIIIIIHHI",
+        b".rsrc\x00\x00\x00",
+        rsrc_vsize,
+        new_rva,
+        rsrc_rsize,
+        new_raw,
+        0, 0, 0, 0,
+        0x40000040,  # IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+    )
+    hdr_pos = sec_off + nsec * 40
+    out[hdr_pos:hdr_pos + 40] = new_sec_hdr
+    out += rsrc_padded
+    return bytes(out)
+
+
+# =============================================================================
 # .desktop Parsing & Category Mapping
 # =============================================================================
 def map_category(cats_raw: str) -> str:
@@ -460,9 +715,11 @@ def map_category(cats_raw: str) -> str:
 
 
 def clean_exec(exec_line: str) -> str:
-    # Strip FreeDesktop field codes (%u, %U, %f, %F, %i, %c, %k, etc.)
-    cleaned = re.sub(r"\s+%[a-zA-Z]", "", exec_line).strip()
-    return cleaned
+    # Strip FreeDesktop field codes (including quoted "%u"/"%f" and --flag=%f), unescape %% -> %
+    s = exec_line.replace("%%", "\x00PCT\x00")
+    s = re.sub(r'(?:^|\s+)(?:--?[a-zA-Z0-9_-]+=)?["\']?%[fFuUdDnNickvm]["\']?(?=\s|$)', " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.replace("\x00PCT\x00", "%")
 
 
 def sanitize_win_filename(name: str) -> str:
@@ -470,8 +727,65 @@ def sanitize_win_filename(name: str) -> str:
     return s[:64] if s else "LinuxApp"
 
 
+def make_stable_83_slug(app_id: str, slug_hint: str, used: set[str]) -> str:
+    """Deterministic DOS 8.3-clean slug (<=8 chars [a-z0-9_]) so Win98 NEVER mangles
+    C:\\TOOLS\\APPS\\<slug>.exe into ~1 short paths, and uninstalling other apps never shifts slugs."""
+    tail = slug_hint.rsplit(".", 1)[-1] if "." in slug_hint else slug_hint
+    base = re.sub(r"[^a-z0-9]+", "", tail.lower())
+    if not base:
+        base = "app"
+    # Reserved DOS device names cannot be used as filenames
+    if base.upper() in ("CON", "PRN", "AUX", "NUL") or re.match(r"^(com|lpt)[1-9]$", base):
+        base = "a" + base
+    cand = base[:8]
+    if cand not in used:
+        used.add(cand)
+        return cand
+    # Deterministic 3-hex-char suffix derived from full app_id (independent of scan order)
+    h = hashlib.sha256(app_id.encode("utf-8")).hexdigest()
+    for off in range(0, len(h) - 3, 3):
+        cand = f"{base[:5]}{h[off:off + 3]}"
+        if cand not in used:
+            used.add(cand)
+            return cand
+    used.add(h[:8])
+    return h[:8]
+
+
+def emit_run_wrapper(slug: str, exec_cmd: str, is_terminal: bool) -> str | None:
+    """Emit a short 0755 wrapper at /run/win98-appliance/run/<slug> so portal_hello_t.app[64]
+    never truncates long/quoted/Terminal=true commands."""
+    try:
+        os.makedirs(RUN_WRAPPERS_DIR, exist_ok=True)
+        wpath = os.path.join(RUN_WRAPPERS_DIR, slug)
+        if is_terminal:
+            try:
+                toks = shlex.split(exec_cmd)
+                quoted = " ".join(shlex.quote(t) for t in toks)
+            except ValueError:
+                quoted = exec_cmd
+            body = (
+                "#!/bin/sh\n"
+                "exec xterm -fa 'DejaVu Sans Mono' -fs 11 -bg '#0d1117' -fg '#e6edf3' "
+                f"-e {quoted} \"$@\"\n"
+            )
+        else:
+            body = f"#!/bin/sh\nexec {exec_cmd} \"$@\"\n"
+        data = body.encode("utf-8")
+        if not os.path.isfile(wpath) or open(wpath, "rb").read() != data:
+            tmp = f"{wpath}.tmp.{os.getpid()}"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, wpath)
+        return wpath
+    except OSError:
+        return None
+
+
 def discover_desktop_apps() -> list[dict]:
-    seen = {}
+    seen: dict[str, dict] = {}
+    used_slugs: set[str] = set()
     for d in DESKTOP_DIRS:
         if not os.path.isdir(d):
             continue
@@ -489,53 +803,90 @@ def discover_desktop_apps() -> list[dict]:
             sec = cp["Desktop Entry"]
             if sec.get("Type", "").strip() != "Application":
                 continue
-            if sec.get("NoDisplay", "").strip().lower() == "true":
-                continue
-            if sec.get("Hidden", "").strip().lower() == "true":
+            if (sec.get("NoDisplay", "").strip().lower() == "true" or
+                    sec.get("Hidden", "").strip().lower() == "true"):
+                # Respect local ~/.local/share/applications override hiding a system .desktop!
+                prev = seen.pop(app_id, None)
+                if prev:
+                    used_slugs.discard(prev["slug"])
                 continue
             name = sec.get("Name", "").strip()
-            exec_cmd = clean_exec(sec.get("Exec", "").strip())
+            exec_raw = sec.get("Exec", "").strip()
+            exec_cmd = clean_exec(exec_raw)
             if not name or not exec_cmd:
                 continue
 
+            cats_raw = sec.get("Categories", "")
+            cats_set = {c.strip().lower() for c in cats_raw.split(";") if c.strip()}
+            mime_types = [m.strip().lower() for m in sec.get("MimeType", "").split(";") if m.strip()]
+            is_terminal = sec.get("Terminal", "").strip().lower() == "true"
+
             # Map well-known apps to optimized portal98 launch aliases
             if app_id in ("chromium", "chromium-browser"):
-                portal_arg = "browser"
+                portal_app = "browser"
                 nice_name = "Chromium Browser"
+                slug_hint = "chromium"
+                is_browser = True
             elif app_id in ("org.kde.falkon", "falkon"):
-                portal_arg = "falkon"
+                portal_app = "falkon"
                 nice_name = "Falkon Browser"
+                slug_hint = "falkon"
+                is_browser = True
             elif app_id == "discord":
-                portal_arg = '"exec discord-portal"'
+                portal_app = "exec discord-portal"
                 nice_name = "Discord"
+                slug_hint = "discord"
+                is_browser = False
             elif app_id == "steam":
                 # Avoid NVIDIA 550 Xwayland GLX child-window GOB tiling corruption in CEF webviews;
                 # Steam games / Proton / DXVK still run with 100% full native GPU hardware acceleration!
-                portal_arg = '"exec /usr/games/steam -cef-disable-gpu-compositing"'
+                portal_app = "exec /usr/games/steam -cef-disable-gpu-compositing"
                 nice_name = "Steam"
+                slug_hint = "steam"
+                is_browser = False
             elif app_id in ("debian-xterm", "xterm"):
-                portal_arg = "term"
+                portal_app = "term"
                 nice_name = "Linux Terminal"
+                slug_hint = "xterm"
+                is_browser = False
             else:
-                if sec.get("Terminal", "").strip().lower() == "true":
-                    portal_arg = f'"exec xterm -fa \'DejaVu Sans Mono\' -fs 11 -bg #0d1117 -fg #e6edf3 -e {exec_cmd}"'
-                else:
-                    portal_arg = f'"exec {exec_cmd}"'
+                portal_app = f"exec {exec_cmd}"
                 nice_name = name
+                slug_hint = app_id
+                is_browser = ("webbrowser" in cats_set) or ("x-scheme-handler/http" in mime_types)
+
+            slug = seen[app_id]["slug"] if app_id in seen else make_stable_83_slug(app_id, slug_hint, used_slugs)
+
+            # Guarantee portal_app fits cleanly in portal_hello_t.app[64] with zero nested quotes!
+            if is_terminal or len(portal_app.encode("utf-8")) > 60 or any(c in portal_app for c in ('"', "'", "\t", "\n")):
+                wpath = emit_run_wrapper(slug, exec_cmd, is_terminal=is_terminal)
+                if wpath:
+                    portal_app = f"exec {wpath}"
+
+            portal_arg = portal_app if portal_app in ("browser", "falkon", "term") else f'"{portal_app}"'
+            has_file_code = bool(re.search(r"%[fFuU]", exec_raw))
+            accepts_files = (not is_terminal) and (is_browser or has_file_code or bool(mime_types))
 
             seen[app_id] = {
                 "id": app_id,
+                "slug": slug,
                 "name": sanitize_win_filename(nice_name),
+                "display_name": nice_name[:64],
+                "portal_app": portal_app,
                 "portal_arg": portal_arg,
+                "exec_cmd": exec_cmd,
                 "icon": resolve_icon_path(sec.get("Icon", "").strip()),
-                "category": map_category(sec.get("Categories", "")),
+                "category": map_category(cats_raw),
                 "comment": sec.get("Comment", nice_name).strip()[:96],
+                "mime_types": mime_types,
+                "accepts_files": accepts_files,
+                "is_browser": is_browser,
             }
     return list(seen.values())
 
 
 # =============================================================================
-# Reconciliation into /mnt/win98/C
+# Reconciliation into /mnt/win98/C & Live Win98 HKCR Open-With Registration
 # =============================================================================
 def write_if_changed(path: str, data: bytes) -> bool:
     try:
@@ -551,17 +902,120 @@ def write_if_changed(path: str, data: bytes) -> bool:
     return True
 
 
-def notify_win98_shell() -> None:
-    if not os.path.exists(BRIDGE_SOCK):
-        return
+def write_json_atomic(path: str, obj: object) -> None:
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(2.0)
-            s.connect(BRIDGE_SOCK)
-            s.sendall(b"SH_NOTIFY\n")
-            s.recv(128)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2)
+        os.replace(tmp, path)
     except OSError:
         pass
+
+
+def send_bridge_cmd(cmd: str, timeout: float = 3.0) -> str | None:
+    if not os.path.exists(BRIDGE_SOCK):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(BRIDGE_SOCK)
+            s.sendall(cmd.encode("utf-8"))
+            chunks = []
+            while True:
+                data = s.recv(8192)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def notify_win98_shell() -> None:
+    send_bridge_cmd("SH_NOTIFY\n", timeout=2.0)
+
+
+def reg_assoc_list_apps() -> set[str] | None:
+    resp = send_bridge_cmd("REG_ASSOC LIST_APPS\n", timeout=2.0)
+    if not resp or not resp.startswith("OK\n"):
+        return None
+    body = resp[3:]
+    return {line.strip().lower() for line in body.splitlines() if line.strip()}
+
+
+def reg_assoc_app_set(slug: str, exe_win: str, ico_win: str) -> bool:
+    resp = send_bridge_cmd(f"REG_ASSOC APP_SET\t{slug}\t{exe_win}\t{ico_win}\n", timeout=2.0)
+    return bool(resp and resp.startswith("OK"))
+
+
+def reg_assoc_app_del(slug: str) -> bool:
+    resp = send_bridge_cmd(f"REG_ASSOC APP_DEL\t{slug}\n", timeout=2.0)
+    return bool(resp and resp.startswith("OK"))
+
+
+def load_host_assoc_backup() -> dict:
+    if not os.path.isfile(HOST_ASSOC_BACKUP):
+        return {}
+    try:
+        with open(HOST_ASSOC_BACKUP, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def snapshot_linux_assocs_to_host(disk_epoch: str = "") -> None:
+    """Persist user's Win98 -> Linux shim (C:\\TOOLS\\APPS\\<slug>.exe) overrides on Linux host
+    so a win98.qcow2 rollback/restore or snapshot-mode boot can replay them automatically."""
+    resp = send_bridge_cmd("REG_ASSOC LIST_LINUX_ASSOCS\n", timeout=2.0)
+    if not resp or not resp.startswith("OK\n"):
+        return
+    assocs = {}
+    for line in resp[3:].splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        ext_or_scheme, _progid, cmd = parts[0].strip().lower(), parts[1].strip(), parts[2].strip()
+        m = re.search(r"\\tools\\apps\\([a-z0-9._-]+)\.exe", cmd, re.IGNORECASE)
+        if m and ext_or_scheme:
+            assocs[ext_or_scheme] = m.group(1).lower()
+    old = load_host_assoc_backup()
+    ep = disk_epoch or old.get("disk_epoch", "")
+    new_doc = {"version": 2, "disk_epoch": ep, "assocs": assocs}
+    if new_doc != old:
+        write_json_atomic(HOST_ASSOC_BACKUP, new_doc)
+
+
+def replay_saved_linux_assocs(active_slugs: set[str], verbose: bool = True) -> int:
+    """After golden-image restore / wipe / snapshot reset, replay saved user Linux-app overrides safely."""
+    saved = load_host_assoc_backup().get("assocs", {})
+    if not isinstance(saved, dict):
+        return 0
+    restored = 0
+    for ext, slug in saved.items():
+        if slug not in active_slugs:
+            continue
+        exe_win = f"C:\\TOOLS\\APPS\\{slug}.exe"
+        resp = send_bridge_cmd(f"REG_ASSOC RESTORE_EXT\t{ext}\t{slug}\t{exe_win}\n", timeout=2.0)
+        if resp and resp.startswith("OK"):
+            restored += 1
+    if restored and verbose:
+        sys.stderr.write(f"[portal-appsync] Replayed {restored} saved Linux-app association(s) after restore.\n")
+    return restored
+
+
+def load_shim_template() -> bytes | None:
+    for cand in (HOST_SHIM_TEMPLATE, os.path.join(WIN98_C, "TOOLS", "PORTALOP.EXE")):
+        if os.path.isfile(cand):
+            try:
+                with open(cand, "rb") as f:
+                    data = f.read()
+                if len(data) >= 0x200 and data[:2] == b"MZ":
+                    return data
+            except OSError:
+                pass
+    return None
 
 
 def wait_for_win98_c(timeout_sec: float = 0.0) -> bool:
@@ -574,7 +1028,7 @@ def wait_for_win98_c(timeout_sec: float = 0.0) -> bool:
         time.sleep(0.5)
 
 
-def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
+def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False) -> bool:
     desktop_dir = os.path.join(WIN98_C, "WINDOWS", "Desktop")
     if not os.path.isdir(desktop_dir):
         if verbose:
@@ -582,28 +1036,76 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
         return False
 
     icons_dir = os.path.join(WIN98_C, "TOOLS", "ICONS")
+    apps_dir = os.path.join(WIN98_C, "TOOLS", "APPS")
     sm_root = os.path.join(WIN98_C, "WINDOWS", "Start Menu", "Programs", "Linux Apps")
     manifest_path = os.path.join(icons_dir, "appsync-manifest.json")
+    was_wiped = force or (not os.path.isfile(manifest_path)) or (not os.path.isdir(apps_dir))
     os.makedirs(icons_dir, exist_ok=True)
+    os.makedirs(apps_dir, exist_ok=True)
     os.makedirs(sm_root, exist_ok=True)
 
     old_manifest = {}
-    if os.path.isfile(manifest_path):
+    if not force and os.path.isfile(manifest_path):
         try:
             with open(manifest_path, "r", encoding="utf-8") as f:
                 old_manifest = json.load(f)
         except Exception:
             old_manifest = {}
 
+    host_backup = load_host_assoc_backup()
+    host_epoch = host_backup.get("disk_epoch", "")
+    disk_epoch = old_manifest.get("disk_epoch", "")
+    if host_epoch and disk_epoch != host_epoch:
+        # Detects golden rollback OR WIN98_DISK_MODE=snapshot even when golden disk had an older manifest!
+        was_wiped = True
+
+    # Keep C:\TOOLS\PORTALOP.EXE synced with host template when available
+    shim_tpl = load_shim_template()
+    if shim_tpl and os.path.isfile(HOST_SHIM_TEMPLATE):
+        try:
+            write_if_changed(os.path.join(WIN98_C, "TOOLS", "PORTALOP.EXE"), shim_tpl)
+        except OSError:
+            pass
+
     changed = False
+    reg_ok = True
     managed_lnks = set()
     managed_icos = set()
+    managed_shims: set[str] = set()
+    active_shim_slugs: set[str] = set()
 
-    # 1) Discover all host Linux .desktop apps -> Start Menu\Programs\Linux Apps\<Category>\
+    # Check live HKCR\Portal98App.* state (detects registry rollback even if files remained)
+    live_reg_apps = reg_assoc_list_apps()
+    if live_reg_apps is None:
+        reg_ok = False
+    elif not live_reg_apps:
+        was_wiped = True
+
+    # 1) Discover all host Linux .desktop apps -> Start Menu + native Win98 Open-With shims!
     apps = discover_desktop_apps()
+
+    # Publish apps-index.json for portal-open (fast O(1) slug / MIME / scheme lookup)
+    index_payload = {
+        "version": 1,
+        "apps": [
+            {
+                "id": a["id"],
+                "slug": a["slug"],
+                "name": a["display_name"],
+                "portal_app": a["portal_app"],
+                "exec_cmd": a["exec_cmd"],
+                "mime_types": a["mime_types"],
+                "accepts_files": a["accepts_files"],
+                "is_browser": a["is_browser"],
+            }
+            for a in apps
+        ],
+    }
+    write_json_atomic(APPS_INDEX_RUN, index_payload)
+    write_json_atomic(APPS_INDEX_CFG, index_payload)
+
     for app in apps:
-        safe_id = re.sub(r"[^a-z0-9_-]+", "_", app["id"])[:24]
-        ico_file = f"{safe_id}.ico"
+        ico_file = f"{app['slug']}.ico"
         ico_linux = os.path.join(icons_dir, ico_file)
         ico_win = f"C:\\TOOLS\\ICONS\\{ico_file}"
 
@@ -613,7 +1115,6 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
             changed = True
         managed_icos.add(ico_file)
 
-        cat_dir = os.path.join(sm_root, app["category"])
         lnk_rel = os.path.join(app["category"], app["name"] + ".lnk")
         lnk_linux = os.path.join(sm_root, lnk_rel)
         lnk_bytes = build_win98_lnk(
@@ -627,8 +1128,32 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
             changed = True
         managed_lnks.add(lnk_rel)
 
+        # Stamp native Win98 .EXE shim into C:\TOOLS\APPS\<slug>.exe & register HKCR\Portal98App.<slug>
+        if app["accepts_files"] and shim_tpl:
+            slug = app["slug"]
+            shim_file = f"{slug}.exe"
+            shim_linux = os.path.join(apps_dir, shim_file)
+            shim_win = f"C:\\TOOLS\\APPS\\{shim_file}"
+            stamped = stamp_shim_exe(
+                template_pe=shim_tpl,
+                ico_bytes=ico_bytes,
+                file_desc=f"{app['display_name']} (Linux)",
+                app_slug=slug,
+                orig_filename=shim_file,
+            )
+            if stamped:
+                shim_wrote = write_if_changed(shim_linux, stamped)
+                if shim_wrote:
+                    changed = True
+                managed_shims.add(shim_file)
+                active_shim_slugs.add(slug)
+                if live_reg_apps is not None and (force or shim_wrote or slug not in live_reg_apps):
+                    if reg_assoc_app_set(slug, shim_win, ico_win):
+                        changed = True
+                    else:
+                        reg_ok = False
+
     # 2) Upgrade core Win98 Desktop icons (replacing generic .exe icons with crisp .ICO + .LNK!)
-    # Check if existing VirGL 3D Demo exe exists on Desktop -> copy into C:\TOOLS\VIRGL3D.EXE once
     virgl_src = os.path.join(desktop_dir, "VirGL 3D Demo.exe")
     virgl_tools = os.path.join(WIN98_C, "TOOLS", "VIRGL3D.EXE")
     if os.path.isfile(virgl_src) and not os.path.isfile(virgl_tools):
@@ -669,14 +1194,12 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
             changed = True
         managed_icos.add(ico_f)
         if ico_f == "browser_desk.ico":
-            # Keep legacy falkon_desk.ico alias synced for older Win98 guests referencing it
             if write_if_changed(os.path.join(icons_dir, "falkon_desk.ico"), ico_bytes):
                 changed = True
             managed_icos.add("falkon_desk.ico")
         lnk_bytes = build_win98_lnk(tgt, arg, wd, f"C:\\TOOLS\\ICONS\\{ico_f}", desc, is_dir=is_d)
         if write_if_changed(os.path.join(desktop_dir, lnk_name), lnk_bytes):
             changed = True
-        # Remove old generic-icon stub .exe files from Desktop once new .lnk is in place
         for stub in old_stubs:
             sp = os.path.join(desktop_dir, stub)
             if os.path.isfile(sp):
@@ -695,7 +1218,7 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
         except OSError:
             pass
 
-    # 3) Remove Start Menu launchers & icons for uninstalled Linux apps
+    # 3) Remove Start Menu launchers, icons, shims & HKCR\Portal98App.* keys for uninstalled Linux apps
     for old_rel in old_manifest.get("lnks", []):
         if old_rel not in managed_lnks:
             p = os.path.join(sm_root, old_rel)
@@ -705,7 +1228,6 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
                     changed = True
                 except OSError:
                     pass
-            # Prune empty category folder
             parent = os.path.dirname(p)
             if parent != sm_root and os.path.isdir(parent):
                 try:
@@ -724,7 +1246,37 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
                 except OSError:
                     pass
 
-    new_manifest = {"lnks": sorted(managed_lnks), "icos": sorted(managed_icos)}
+    for old_shim in old_manifest.get("shims", []):
+        if old_shim not in managed_shims:
+            p = os.path.join(apps_dir, old_shim)
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                    changed = True
+                except OSError:
+                    pass
+
+    if live_reg_apps is not None:
+        for stale_slug in sorted(live_reg_apps - active_shim_slugs):
+            if reg_assoc_app_del(stale_slug):
+                changed = True
+
+    # 4) Rollback / restore healing: replay saved user Linux-app overrides, then refresh host snapshot
+    new_epoch = host_epoch or disk_epoch or uuid.uuid4().hex
+    if reg_ok and live_reg_apps is not None:
+        if was_wiped and active_shim_slugs:
+            if replay_saved_linux_assocs(active_shim_slugs, verbose=verbose) > 0:
+                changed = True
+        snapshot_linux_assocs_to_host(disk_epoch=new_epoch)
+
+    new_manifest = {
+        "version": 3,
+        "disk_epoch": new_epoch if reg_ok else "",
+        "reg_synced": reg_ok,
+        "lnks": sorted(managed_lnks),
+        "icos": sorted(managed_icos),
+        "shims": sorted(managed_shims),
+    }
     if new_manifest != old_manifest:
         write_if_changed(manifest_path, json.dumps(new_manifest, indent=2).encode("utf-8"))
 
@@ -732,11 +1284,11 @@ def sync_once(renderer: IconRenderer, verbose: bool = True) -> bool:
         notify_win98_shell()
     if verbose:
         sys.stderr.write(
-            f"[portal-appsync] Synced {len(apps)} Start Menu apps + {len(core_desktop)} Desktop launchers "
-            f"(changed={int(changed)})\n"
+            f"[portal-appsync] Synced {len(apps)} Start Menu apps, {len(managed_shims)} Open-With shims, "
+            f"{len(core_desktop)} Desktop launchers (changed={int(changed)}, reg_ok={int(reg_ok)})\n"
         )
         sys.stderr.flush()
-    return True
+    return reg_ok
 
 
 def desktop_snapshot_hash() -> str:
@@ -755,23 +1307,35 @@ def desktop_snapshot_hash() -> str:
 
 def main() -> int:
     watch = "--watch" in sys.argv
+    force = "--force" in sys.argv
     renderer = IconRenderer()
 
     if not watch:
         wait_for_win98_c(timeout_sec=10.0)
-        return 0 if sync_once(renderer, verbose=True) else 1
+        return 0 if sync_once(renderer, verbose=True, force=force) else 1
 
     last_snap = ""
     synced_once = False
+    last_assoc_snap = 0.0
     while True:
         if os.path.isdir(os.path.join(WIN98_C, "WINDOWS", "Desktop")):
             snap = desktop_snapshot_hash()
-            # Reconcile on first boot/reconnect, on .desktop change, or if golden restore wiped manifest
+            # Reconcile on first boot/reconnect, .desktop change, or if golden restore wiped manifest/shims
             manifest_ok = os.path.isfile(os.path.join(WIN98_C, "TOOLS", "ICONS", "appsync-manifest.json"))
-            if (not synced_once) or (snap != last_snap) or (not manifest_ok):
-                if sync_once(renderer, verbose=True):
+            apps_dir_ok = os.path.isdir(os.path.join(WIN98_C, "TOOLS", "APPS"))
+            if (not synced_once) or (snap != last_snap) or (not manifest_ok) or (not apps_dir_ok):
+                if sync_once(renderer, verbose=True, force=False):
                     last_snap = snap
                     synced_once = True
+                    last_assoc_snap = time.time()
+            elif time.time() - last_assoc_snap >= 30.0:
+                live = reg_assoc_list_apps()
+                if live is not None and not live:
+                    # Registry-only rollback (e.g., scanreg /restore) -> re-sync immediately!
+                    synced_once = False
+                elif live is not None:
+                    snapshot_linux_assocs_to_host()
+                last_assoc_snap = time.time()
         else:
             synced_once = False
         time.sleep(3.0)

@@ -104,6 +104,424 @@ static int s_ieq(const char *a, const char *b) {
     return (*a == *b);
 }
 
+static int s_istarts(const char *s, const char *pfx) {
+    while (*pfx) {
+        if (to_up(*s) != to_up(*pfx)) return 0;
+        s++; pfx++;
+    }
+    return 1;
+}
+
+static int s_icontains(const char *hay, const char *needle) {
+    size_t i, j;
+    if (!hay || !needle || !needle[0]) return 0;
+    for (i = 0; hay[i]; i++) {
+        for (j = 0; needle[j]; j++) {
+            if (!hay[i + j]) return 0;
+            if (to_up(hay[i + j]) != to_up(needle[j])) break;
+        }
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
+static int is_safe_slug(const char *s) {
+    size_t n = 0;
+    if (!s || !s[0]) return 0;
+    while (s[n]) {
+        char c = s[n];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+            return 0;
+        if (++n > 48u) return 0;
+    }
+    if (s[0] == '.' || s[n - 1u] == '.') return 0;
+    return 1;
+}
+
+static int is_safe_ext_or_scheme(const char *s) {
+    size_t n = 0;
+    if (!s || !s[0]) return 0;
+    while (s[n]) {
+        char c = s[n];
+        if (c == '\\' || c == '/' || c == '\t' || c == '\r' || c == '\n' ||
+            (unsigned char)c < 0x20u)
+            return 0;
+        if (++n > 63u) return 0;
+    }
+    if (s_ieq(s, ".") || s_ieq(s, "..")) return 0;
+    return 1;
+}
+
+static uint8_t g_assoc_out[BRIDGE_MAX_ASSOC_RESP];
+static char g_enum_name[256];
+static char g_assoc_progid[256];
+static char g_assoc_cmd[768];
+static char g_reg_s1[260], g_reg_s2[260], g_reg_s3[260], g_reg_s4[320];
+
+static int send_reply(SOCKET s, uint16_t op, uint32_t seq, const void *payload, uint32_t len);
+static int send_status(SOCKET s, uint16_t op, uint32_t seq, int32_t st);
+static void reg_set_sz(HKEY root, const char *subkey, const char *val_name, const char *data);
+static int reg_del_tree_simple(HKEY root, const char *subkey, int depth);
+static int reg_get_sz(HKEY root, const char *subkey, const char *val_name, char *out, DWORD cap);
+static void reg_set_bin(HKEY root, const char *subkey, const char *val_name, const BYTE *data, DWORD len);
+static int resolve_hkcr_assoc(const char *key, char *progid_out, size_t pid_cap,
+                              char *cmd_out, size_t cmd_cap);
+
+static void sanitize_wire_field(char *dst, const char *src, size_t cap) {
+    size_t i = 0;
+    if (!cap) return;
+    while (src && src[i] && i + 1 < cap) {
+        char c = src[i];
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+        dst[i] = c;
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static int is_safe_ico_path(const char *p) {
+    const char *base;
+    size_t len, i;
+    if (!p || !p[0]) return 1; /* empty icon path is allowed */
+    if (!s_istarts(p, "C:\\TOOLS\\ICONS\\")) return 0;
+    base = p + 15;
+    len = s_len(base);
+    if (len < 5 || len > 64) return 0;
+    if (!s_ieq(base + len - 4, ".ico")) return 0;
+    for (i = 0; i < len; i++) {
+        char c = base[i];
+        if (c == '\\' || c == '/' || c == '"' || c == ',' || c == ':' || (unsigned char)c < 0x20u)
+            return 0;
+        if (c == '.' && i + 1 < len && base[i + 1] == '.') return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    char tgt[512];
+    char prm[512];
+    char wd[260];
+    volatile int ok;
+} shell_exec_job_t;
+
+static DWORD WINAPI shell_exec_worker(LPVOID lp) {
+    shell_exec_job_t *j = (shell_exec_job_t *)lp;
+    SHELLEXECUTEINFOA sei;
+    m_zero(&sei, sizeof(sei));
+    sei.cbSize       = sizeof(sei);
+    sei.fMask        = SEE_MASK_FLAG_NO_UI | SEE_MASK_DOENVSUBST;
+    sei.lpVerb       = NULL; /* Honor Win98 default verb (e.g. Winamp "Play")! */
+    sei.lpFile       = j->tgt;
+    sei.lpParameters = j->prm[0] ? j->prm : NULL;
+    sei.lpDirectory  = j->wd[0]  ? j->wd  : NULL;
+    sei.nShow        = SW_SHOWNORMAL;
+    if (ShellExecuteExA(&sei)) {
+        j->ok = 1;
+    } else {
+        /* Fallback to explicit "open" verb only if NULL verb failed */
+        sei.lpVerb = "open";
+        j->ok = ShellExecuteExA(&sei) ? 1 : 0;
+    }
+    return 0;
+}
+
+/* __attribute__((noinline)) keeps handle_rpc stack frame well under Win98 4 KB guard page! */
+static __attribute__((noinline)) int handle_shell_exec_rpc(SOCKET s, const bridge_hdr_t *hdr, const uint8_t *in) {
+    const char *tgt = (hdr->len > 0) ? (const char *)in : "";
+    size_t l1 = s_len(tgt);
+    const char *prm = (l1 + 1 < hdr->len) ? (tgt + l1 + 1) : "";
+    size_t l2 = s_len(prm);
+    const char *wd  = (l1 + 1 + l2 + 1 < hdr->len) ? (prm + l2 + 1) : "";
+    shell_exec_job_t *job;
+    HANDLE hTh;
+    int ok = 0;
+
+    if (!tgt[0]) return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+    job = (shell_exec_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*job));
+    if (!job) return send_status(s, hdr->op, hdr->seq, BERR_ENOMEM);
+    s_copy(job->tgt, tgt, sizeof(job->tgt));
+    s_copy(job->prm, prm, sizeof(job->prm));
+    s_copy(job->wd,  wd,  sizeof(job->wd));
+
+    /* Run on a short-lived worker thread so slow DDE handshakes (>8s) never wedge
+     * FUSE I/O or trip win98-fuse's SO_RCVTIMEO; wait up to 1.5s for fast status. */
+    hTh = CreateThread(NULL, 65536, shell_exec_worker, job, 0, NULL);
+    if (!hTh) {
+        shell_exec_worker(job);
+        ok = job->ok;
+        HeapFree(GetProcessHeap(), 0, job);
+        return send_status(s, hdr->op, hdr->seq, ok ? BERR_OK : BERR_ENOENT);
+    }
+    if (WaitForSingleObject(hTh, 1500) == WAIT_OBJECT_0) {
+        ok = job->ok;
+        CloseHandle(hTh);
+        HeapFree(GetProcessHeap(), 0, job);
+        return send_status(s, hdr->op, hdr->seq, ok ? BERR_OK : BERR_ENOENT);
+    }
+    /* Still running (e.g., slow cold-start or DDE): detach cleanly, don't free job while worker uses it */
+    CloseHandle(hTh);
+    return send_status(s, hdr->op, hdr->seq, BERR_OK);
+}
+
+static __attribute__((noinline)) int handle_query_assoc_rpc(SOCKET s, const bridge_hdr_t *hdr, const uint8_t *in) {
+    const char *key = (hdr->len > 0) ? (const char *)in : "";
+    bridge_status_resp_t *sr = (bridge_status_resp_t *)g_assoc_out;
+    char *dst = (char *)(g_assoc_out + sizeof(*sr));
+    size_t cap = sizeof(g_assoc_out) - sizeof(*sr);
+    if (!is_safe_ext_or_scheme(key))
+        return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+    g_assoc_progid[0] = '\0';
+    g_assoc_cmd[0] = '\0';
+    if (!resolve_hkcr_assoc(key, g_assoc_progid, sizeof(g_assoc_progid),
+                            g_assoc_cmd, sizeof(g_assoc_cmd)))
+        return send_status(s, hdr->op, hdr->seq, BERR_ENOENT);
+    sanitize_wire_field(g_reg_s1, g_assoc_progid, sizeof(g_reg_s1));
+    sanitize_wire_field(g_reg_s4, g_assoc_cmd, sizeof(g_reg_s4));
+    sr->status = BERR_OK;
+    s_copy(dst, g_reg_s1, cap);
+    s_cat(dst, "\t", cap);
+    s_cat(dst, g_reg_s4, cap);
+    return send_reply(s, hdr->op, hdr->seq, g_assoc_out,
+                      (uint32_t)(sizeof(*sr) + s_len(dst) + 1u));
+}
+
+static __attribute__((noinline)) int handle_reg_assoc_rpc(SOCKET s, const bridge_hdr_t *hdr, const uint8_t *in) {
+    /* Narrowly scoped HKCR\Portal98App.* & Linux-override sync commands:
+     *   APP_SET\t<slug>\t<exe_path>\t<ico_path>
+     *   APP_DEL\t<slug>
+     *   LIST_APPS
+     *   LIST_LINUX_ASSOCS
+     *   RESTORE_EXT\t<ext_or_scheme>\t<slug>\t<exe_path>
+     */
+    const char *req = (hdr->len > 0) ? (const char *)in : "";
+    bridge_status_resp_t *sr = (bridge_status_resp_t *)g_assoc_out;
+    char *out = (char *)(g_assoc_out + sizeof(*sr));
+    size_t ocap = sizeof(g_assoc_out) - sizeof(*sr);
+    out[0] = '\0';
+
+    if (s_istarts(req, "APP_SET\t")) {
+        char slug[64], kbase[96], ksub[160];
+        const char *p = req + 8;
+        size_t i = 0;
+        static const BYTE fta_exclude[4] = { 0x01, 0x00, 0x00, 0x00 };
+        while (*p && *p != '\t' && i + 1 < sizeof(slug)) slug[i++] = *p++;
+        slug[i] = '\0';
+        if (*p != '\t' || !is_safe_slug(slug))
+            return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+        p++;
+        i = 0;
+        while (*p && *p != '\t' && i + 1 < sizeof(g_reg_s1)) g_reg_s1[i++] = *p++;
+        g_reg_s1[i] = '\0';
+        if (*p != '\t' && *p != '\0')
+            return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+        /* Construct canonical exe path from validated slug (zero traversal/quote injection!) */
+        s_copy(g_reg_s2, "C:\\TOOLS\\APPS\\", sizeof(g_reg_s2));
+        s_cat(g_reg_s2, slug, sizeof(g_reg_s2));
+        s_cat(g_reg_s2, ".exe", sizeof(g_reg_s2));
+        if (!s_ieq(g_reg_s1, g_reg_s2))
+            return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+        g_reg_s3[0] = '\0';
+        if (*p == '\t') {
+            p++;
+            i = 0;
+            while (*p && *p != '\t' && *p != '\r' && *p != '\n' && i + 1 < sizeof(g_reg_s3))
+                g_reg_s3[i++] = *p++;
+            g_reg_s3[i] = '\0';
+            if (*p != '\0' && *p != '\r' && *p != '\n')
+                return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+        }
+        if (!is_safe_ico_path(g_reg_s3))
+            return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+
+        s_copy(kbase, "Portal98App.", sizeof(kbase));
+        s_cat(kbase, slug, sizeof(kbase));
+        /* Empty default desc + FTA_Exclude keeps Folder Options -> File Types tidy
+         * while Win98 SHELL32 OpenAs_RunDLL still populates the Open With dialog! */
+        reg_set_sz(HKEY_CLASSES_ROOT, kbase, "", "");
+        reg_set_bin(HKEY_CLASSES_ROOT, kbase, "EditFlags", fta_exclude, sizeof(fta_exclude));
+        if (g_reg_s3[0]) {
+            s_copy(ksub, kbase, sizeof(ksub));
+            s_cat(ksub, "\\DefaultIcon", sizeof(ksub));
+            s_copy(g_reg_s4, g_reg_s3, sizeof(g_reg_s4));
+            s_cat(g_reg_s4, ",0", sizeof(g_reg_s4));
+            reg_set_sz(HKEY_CLASSES_ROOT, ksub, "", g_reg_s4);
+        }
+        s_copy(ksub, kbase, sizeof(ksub));
+        s_cat(ksub, "\\shell", sizeof(ksub));
+        reg_set_sz(HKEY_CLASSES_ROOT, ksub, "", "open");
+        s_copy(ksub, kbase, sizeof(ksub));
+        s_cat(ksub, "\\shell\\open\\command", sizeof(ksub));
+        s_copy(g_reg_s4, "\"", sizeof(g_reg_s4));
+        s_cat(g_reg_s4, g_reg_s2, sizeof(g_reg_s4));
+        s_cat(g_reg_s4, "\" \"%1\"", sizeof(g_reg_s4));
+        reg_set_sz(HKEY_CLASSES_ROOT, ksub, "", g_reg_s4);
+        return send_status(s, hdr->op, hdr->seq, BERR_OK);
+    } else if (s_istarts(req, "APP_DEL\t")) {
+        char slug[64], kbase[96];
+        s_copy(slug, req + 8, sizeof(slug));
+        if (!is_safe_slug(slug))
+            return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+        s_copy(kbase, "Portal98App.", sizeof(kbase));
+        s_cat(kbase, slug, sizeof(kbase));
+        reg_del_tree_simple(HKEY_CLASSES_ROOT, kbase, 0);
+        return send_status(s, hdr->op, hdr->seq, BERR_OK);
+    } else if (s_ieq(req, "LIST_APPS")) {
+        DWORD idx = 0;
+        size_t o = 0;
+        for (;;) {
+            DWORD nlen = sizeof(g_enum_name);
+            LONG rc = RegEnumKeyExA(HKEY_CLASSES_ROOT, idx++, g_enum_name, &nlen, NULL, NULL, NULL, NULL);
+            if (rc == ERROR_NO_MORE_ITEMS) break;
+            if (rc == ERROR_MORE_DATA) continue;
+            if (rc != ERROR_SUCCESS) break;
+            g_enum_name[nlen < sizeof(g_enum_name) ? nlen : sizeof(g_enum_name) - 1u] = '\0';
+            if (s_istarts(g_enum_name, "Portal98App.")) {
+                const char *sl = g_enum_name + 12;
+                size_t slen = s_len(sl);
+                if (o + slen + 2u < ocap) {
+                    m_copy(out + o, sl, slen);
+                    o += slen;
+                    out[o++] = '\n';
+                    out[o] = '\0';
+                }
+            }
+        }
+        sr->status = BERR_OK;
+        return send_reply(s, hdr->op, hdr->seq, g_assoc_out,
+                          (uint32_t)(sizeof(*sr) + o + 1u));
+    } else if (s_ieq(req, "LIST_LINUX_ASSOCS")) {
+        DWORD idx = 0;
+        size_t o = 0;
+        /* Scan all .ext keys plus URL Protocol keys for commands pointing to C:\TOOLS\APPS\ */
+        for (;;) {
+            DWORD nlen = sizeof(g_enum_name);
+            int want = 0;
+            LONG rc = RegEnumKeyExA(HKEY_CLASSES_ROOT, idx++, g_enum_name, &nlen, NULL, NULL, NULL, NULL);
+            if (rc == ERROR_NO_MORE_ITEMS) break;
+            if (rc == ERROR_MORE_DATA) continue;
+            if (rc != ERROR_SUCCESS) break;
+            g_enum_name[nlen < sizeof(g_enum_name) ? nlen : sizeof(g_enum_name) - 1u] = '\0';
+            if (g_enum_name[0] == '.' && nlen > 1u && nlen < 32u) {
+                want = 1;
+            } else if (nlen >= 2u && nlen < 32u && !s_istarts(g_enum_name, "Portal98")) {
+                HKEY hk = NULL;
+                if (RegOpenKeyExA(HKEY_CLASSES_ROOT, g_enum_name, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+                    if (RegQueryValueExA(hk, "URL Protocol", NULL, NULL, NULL, NULL) == ERROR_SUCCESS)
+                        want = 1;
+                    RegCloseKey(hk);
+                }
+            }
+            if (!want) continue;
+            g_assoc_progid[0] = '\0';
+            g_assoc_cmd[0] = '\0';
+            if (resolve_hkcr_assoc(g_enum_name, g_assoc_progid, sizeof(g_assoc_progid),
+                                   g_assoc_cmd, sizeof(g_assoc_cmd))) {
+                if (s_icontains(g_assoc_cmd, "\\TOOLS\\APPS\\")) {
+                    size_t l1, l2, l3;
+                    sanitize_wire_field(g_reg_s1, g_enum_name, sizeof(g_reg_s1));
+                    sanitize_wire_field(g_reg_s2, g_assoc_progid, sizeof(g_reg_s2));
+                    sanitize_wire_field(g_reg_s4, g_assoc_cmd, sizeof(g_reg_s4));
+                    l1 = s_len(g_reg_s1); l2 = s_len(g_reg_s2); l3 = s_len(g_reg_s4);
+                    if (o + l1 + l2 + l3 + 4u < ocap) {
+                        m_copy(out + o, g_reg_s1, l1); o += l1;
+                        out[o++] = '\t';
+                        m_copy(out + o, g_reg_s2, l2); o += l2;
+                        out[o++] = '\t';
+                        m_copy(out + o, g_reg_s4, l3); o += l3;
+                        out[o++] = '\n';
+                        out[o] = '\0';
+                    }
+                }
+            }
+        }
+        sr->status = BERR_OK;
+        return send_reply(s, hdr->op, hdr->seq, g_assoc_out,
+                          (uint32_t)(sizeof(*sr) + o + 1u));
+    } else if (s_istarts(req, "RESTORE_EXT\t")) {
+        /* RESTORE_EXT\t<ext_or_scheme>\t<slug>\t<exe_path>
+         * Only restores onto unassigned or default PORTALOP.EXE / IE entries;
+         * NEVER clobbers a user's Win98-native app (even if edited on Portal98.*)! */
+        char ext[64], slug[64];
+        const char *p = req + 12;
+        size_t i = 0;
+        int is_default_or_empty;
+        while (*p && *p != '\t' && i + 1 < sizeof(ext)) ext[i++] = *p++;
+        ext[i] = '\0';
+        if (*p != '\t' || !is_safe_ext_or_scheme(ext))
+            return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+        p++;
+        i = 0;
+        while (*p && *p != '\t' && i + 1 < sizeof(slug)) slug[i++] = *p++;
+        slug[i] = '\0';
+        if (*p != '\t' || !is_safe_slug(slug))
+            return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+        p++;
+        i = 0;
+        while (*p && *p != '\t' && *p != '\r' && *p != '\n' && i + 1 < sizeof(g_reg_s1))
+            g_reg_s1[i++] = *p++;
+        g_reg_s1[i] = '\0';
+        if (*p != '\0' && *p != '\r' && *p != '\n')
+            return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+
+        s_copy(g_reg_s2, "C:\\TOOLS\\APPS\\", sizeof(g_reg_s2));
+        s_cat(g_reg_s2, slug, sizeof(g_reg_s2));
+        s_cat(g_reg_s2, ".exe", sizeof(g_reg_s2));
+        if (!s_ieq(g_reg_s1, g_reg_s2))
+            return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+
+        g_assoc_progid[0] = '\0';
+        g_assoc_cmd[0] = '\0';
+        resolve_hkcr_assoc(ext, g_assoc_progid, sizeof(g_assoc_progid),
+                           g_assoc_cmd, sizeof(g_assoc_cmd));
+        is_default_or_empty = (!g_assoc_cmd[0]) ||
+            s_icontains(g_assoc_cmd, "PORTALOP.EXE") ||
+            s_icontains(g_assoc_cmd, "iexplore.exe");
+        if (!is_default_or_empty) {
+            return send_status(s, hdr->op, hdr->seq, BERR_EEXIST);
+        }
+
+        s_copy(g_reg_s4, "\"", sizeof(g_reg_s4));
+        s_cat(g_reg_s4, g_reg_s2, sizeof(g_reg_s4));
+        s_cat(g_reg_s4, "\" \"%1\"", sizeof(g_reg_s4));
+
+        if (ext[0] == '.') {
+            /* Create a dedicated editable ProgID (NO FTA_Exclude!) so the restored
+             * extension stays visible and editable in Folder Options -> File Types! */
+            char pid[96], ksub[160], desc[96];
+            const char *nodot = ext + 1;
+            if (!is_safe_slug(nodot)) return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+            s_copy(pid, "Portal98Ext.", sizeof(pid));
+            s_cat(pid, nodot, sizeof(pid));
+            s_copy(desc, nodot, sizeof(desc));
+            for (i = 0; desc[i]; i++) desc[i] = to_up(desc[i]);
+            s_cat(desc, " File (Linux Portal)", sizeof(desc));
+            reg_set_sz(HKEY_CLASSES_ROOT, pid, "", desc);
+            s_copy(ksub, pid, sizeof(ksub)); s_cat(ksub, "\\DefaultIcon", sizeof(ksub));
+            s_copy(g_reg_s3, g_reg_s2, sizeof(g_reg_s3)); s_cat(g_reg_s3, ",0", sizeof(g_reg_s3));
+            reg_set_sz(HKEY_CLASSES_ROOT, ksub, "", g_reg_s3);
+            s_copy(ksub, pid, sizeof(ksub)); s_cat(ksub, "\\shell", sizeof(ksub));
+            reg_set_sz(HKEY_CLASSES_ROOT, ksub, "", "open");
+            s_copy(ksub, pid, sizeof(ksub)); s_cat(ksub, "\\shell\\open\\command", sizeof(ksub));
+            reg_set_sz(HKEY_CLASSES_ROOT, ksub, "", g_reg_s4);
+            reg_set_sz(HKEY_CLASSES_ROOT, ext, "", pid);
+        } else {
+            /* Custom or http/https URL scheme */
+            char ksh[96], kcmd[96], kdde[96];
+            if (!is_safe_slug(ext)) return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+            s_copy(ksh,  ext, sizeof(ksh));  s_cat(ksh,  "\\shell", sizeof(ksh));
+            s_copy(kcmd, ext, sizeof(kcmd)); s_cat(kcmd, "\\shell\\open\\command", sizeof(kcmd));
+            s_copy(kdde, ext, sizeof(kdde)); s_cat(kdde, "\\shell\\open\\ddeexec", sizeof(kdde));
+            reg_set_sz(HKEY_CLASSES_ROOT, ext, "URL Protocol", "");
+            reg_set_sz(HKEY_CLASSES_ROOT, ksh, "", "open");
+            reg_set_sz(HKEY_CLASSES_ROOT, kcmd, "", g_reg_s4);
+            reg_del_tree_simple(HKEY_CLASSES_ROOT, kdde, 0);
+        }
+        return send_status(s, hdr->op, hdr->seq, BERR_OK);
+    }
+    return send_status(s, hdr->op, hdr->seq, BERR_EINVAL);
+}
+
 /* =========================================================================
  * Timestamp Conversion (Win32 FILETIME <-> Unix seconds)
  * ========================================================================= */
@@ -234,7 +652,7 @@ static int ensure_l_drive_mounted(void) {
  * Open Handle Table & Path Helpers for Live Win98 C:\
  * ========================================================================= */
 static HANDLE g_handles[BRIDGE_MAX_HANDLES];
-static uint8_t g_inbuf[BRIDGE_MAX_PAYLOAD];
+static uint8_t g_inbuf[BRIDGE_MAX_PAYLOAD + 1];
 static uint8_t g_outbuf[BRIDGE_MAX_PAYLOAD];
 
 static void close_all_handles(void) {
@@ -537,7 +955,7 @@ static int handle_rpc(SOCKET s, const bridge_hdr_t *hdr, const uint8_t *in) {
             h = get_handle_slot(req->fh);
             if (h == INVALID_HANDLE_VALUE) return send_status(s, hdr->op, hdr->seq, BERR_EBADF);
             cnt = req->size;
-            if (sizeof(*req) + cnt > hdr->len) cnt = hdr->len - sizeof(*req);
+            if (cnt > hdr->len - sizeof(*req)) cnt = hdr->len - sizeof(*req);
             if (SetFilePointer(h, (LONG)(req->offset & 0xFFFFFFFFULL), NULL, FILE_BEGIN) == 0xFFFFFFFFu &&
                 GetLastError() != NO_ERROR) {
                 return send_status(s, hdr->op, hdr->seq, winerr_to_berr(GetLastError()));
@@ -695,6 +1113,8 @@ static int handle_rpc(SOCKET s, const bridge_hdr_t *hdr, const uint8_t *in) {
             m_zero(&si, sizeof(si));
             m_zero(&pi, sizeof(pi));
             si.cb = sizeof(si);
+            if (alen + (arg[0] ? s_len(arg) + 3u : 0u) + 30u >= sizeof(cmd))
+                return send_status(s, hdr->op, hdr->seq, BERR_ENAMETOOLONG);
             s_copy(cmd, "C:\\TOOLS\\PORTAL98.EXE \"", sizeof(cmd));
             s_cat(cmd, app, sizeof(cmd));
             s_cat(cmd, "\"", sizeof(cmd));
@@ -711,17 +1131,8 @@ static int handle_rpc(SOCKET s, const bridge_hdr_t *hdr, const uint8_t *in) {
             return send_status(s, hdr->op, hdr->seq, BERR_OK);
         }
 
-        case BOP_SHELL_EXEC: {
-            /* Payload: target\0params\0workdir\0 */
-            const char *tgt = (hdr->len > 0) ? (const char *)in : "";
-            size_t l1 = s_len(tgt);
-            const char *prm = (l1 + 1 < hdr->len) ? (tgt + l1 + 1) : "";
-            size_t l2 = s_len(prm);
-            const char *wd  = (l1 + 1 + l2 + 1 < hdr->len) ? (prm + l2 + 1) : "";
-            HINSTANCE hi = ShellExecuteA(NULL, "open", tgt, prm[0] ? prm : NULL,
-                                         wd[0] ? wd : NULL, SW_SHOWNORMAL);
-            return send_status(s, hdr->op, hdr->seq, ((DWORD)hi > 32u) ? BERR_OK : BERR_ENOENT);
-        }
+        case BOP_SHELL_EXEC:
+            return handle_shell_exec_rpc(s, hdr, in);
 
         case BOP_SH_NOTIFY: {
             const char *rel = (hdr->len > 0) ? (const char *)in : "";
@@ -735,6 +1146,12 @@ static int handle_rpc(SOCKET s, const bridge_hdr_t *hdr, const uint8_t *in) {
             }
             return send_status(s, hdr->op, hdr->seq, BERR_OK);
         }
+
+        case BOP_QUERY_ASSOC:
+            return handle_query_assoc_rpc(s, hdr, in);
+
+        case BOP_REG_ASSOC:
+            return handle_reg_assoc_rpc(s, hdr, in);
 
         default:
             return send_status(s, hdr->op, hdr->seq, BERR_ENOSYS);
@@ -752,27 +1169,239 @@ static void reg_set_sz(HKEY root, const char *subkey, const char *val_name, cons
     }
 }
 
-static void reg_del_tree_simple(HKEY root, const char *subkey) {
+static void reg_set_bin(HKEY root, const char *subkey, const char *val_name, const BYTE *data, DWORD len) {
     HKEY hk = NULL;
+    if (RegCreateKeyExA(root, subkey, 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        RegSetValueExA(hk, val_name, 0, REG_BINARY, data, len);
+        RegCloseKey(hk);
+    }
+}
+
+/* Tri-state registry string reader:
+ *   1  = read non-empty string (expands REG_EXPAND_SZ cleanly)
+ *   0  = key/value missing or empty string
+ *  -1  = value exists and is >= cap bytes (ERROR_MORE_DATA — NEVER treat as empty!) */
+static int reg_get_sz(HKEY root, const char *subkey, const char *val_name, char *out, DWORD cap) {
+    HKEY hk = NULL;
+    DWORD ty = 0, sz;
+    LONG rc;
+    if (!out || cap < 2) return 0;
+    out[0] = '\0';
+    if (RegOpenKeyExA(root, subkey, 0, KEY_READ, &hk) != ERROR_SUCCESS) return 0;
+    sz = cap - 1u;
+    rc = RegQueryValueExA(hk, val_name, NULL, &ty, (LPBYTE)out, &sz);
+    RegCloseKey(hk);
+    if (rc == ERROR_MORE_DATA && (ty == REG_SZ || ty == REG_EXPAND_SZ)) {
+        out[0] = '\0';
+        return -1;
+    }
+    if (rc == ERROR_SUCCESS && (ty == REG_SZ || ty == REG_EXPAND_SZ) && sz > 0) {
+        if (sz >= cap) sz = cap - 1u;
+        out[sz] = '\0';
+        if (ty == REG_EXPAND_SZ && out[0] && s_icontains(out, "%")) {
+            static char exp_buf[768];
+            DWORD elen = ExpandEnvironmentStringsA(out, exp_buf, sizeof(exp_buf));
+            if (elen > 0 && elen < sizeof(exp_buf)) {
+                s_copy(out, exp_buf, cap);
+            }
+        }
+        return out[0] != '\0' ? 1 : 0;
+    }
+    out[0] = '\0';
+    return 0;
+}
+
+static void reg_set_sz_if_empty(HKEY root, const char *subkey, const char *val_name, const char *data) {
+    char cur[256];
+    if (reg_get_sz(root, subkey, val_name, cur, sizeof(cur)) == 0) {
+        reg_set_sz(root, subkey, val_name, data);
+    }
+}
+
+static int resolve_shell_cmd_under(const char *base_key, char *cmd_out, size_t cmd_cap) {
+    static char k[384], verb_list[256], verb[128];
+    s_copy(k, base_key, sizeof(k));
+    s_cat(k, "\\shell", sizeof(k));
+    if (reg_get_sz(HKEY_CLASSES_ROOT, k, "", verb_list, sizeof(verb_list)) > 0 && verb_list[0]) {
+        /* Handle single or comma-separated default verbs (e.g., Winamp "Play" or "play,open") */
+        const char *p = verb_list;
+        while (*p) {
+            size_t o = 0;
+            while (*p == ' ' || *p == '\t' || *p == ',') p++;
+            while (*p && *p != ',' && o + 1 < sizeof(verb)) verb[o++] = *p++;
+            while (o > 0 && (verb[o - 1] == ' ' || verb[o - 1] == '\t')) o--;
+            verb[o] = '\0';
+            if (verb[0] && !s_icontains(verb, "\\")) {
+                s_copy(k, base_key, sizeof(k));
+                s_cat(k, "\\shell\\", sizeof(k));
+                s_cat(k, verb, sizeof(k));
+                s_cat(k, "\\command", sizeof(k));
+                if (reg_get_sz(HKEY_CLASSES_ROOT, k, "", cmd_out, (DWORD)cmd_cap) > 0)
+                    return 1;
+            }
+        }
+    }
+    s_copy(k, base_key, sizeof(k));
+    s_cat(k, "\\shell\\open\\command", sizeof(k));
+    if (reg_get_sz(HKEY_CLASSES_ROOT, k, "", cmd_out, (DWORD)cmd_cap) > 0)
+        return 1;
+    /* Fallback: iterate verbs under <base_key>\shell skipping print/printto/find */
+    s_copy(k, base_key, sizeof(k));
+    s_cat(k, "\\shell", sizeof(k));
+    {
+        HKEY hSh = NULL;
+        if (RegOpenKeyExA(HKEY_CLASSES_ROOT, k, 0, KEY_READ, &hSh) == ERROR_SUCCESS) {
+            DWORD idx = 0;
+            for (;;) {
+                DWORD vlen = sizeof(verb);
+                LONG rc = RegEnumKeyExA(hSh, idx++, verb, &vlen, NULL, NULL, NULL, NULL);
+                if (rc == ERROR_NO_MORE_ITEMS) break;
+                if (rc == ERROR_MORE_DATA) continue;
+                if (rc != ERROR_SUCCESS) break;
+                verb[vlen < sizeof(verb) ? vlen : sizeof(verb) - 1u] = '\0';
+                if (s_ieq(verb, "print") || s_ieq(verb, "printto") || s_ieq(verb, "find"))
+                    continue;
+                s_copy(k, base_key, sizeof(k));
+                s_cat(k, "\\shell\\", sizeof(k));
+                s_cat(k, verb, sizeof(k));
+                s_cat(k, "\\command", sizeof(k));
+                if (reg_get_sz(HKEY_CLASSES_ROOT, k, "", cmd_out, (DWORD)cmd_cap) > 0) {
+                    RegCloseKey(hSh);
+                    return 1;
+                }
+            }
+            RegCloseKey(hSh);
+        }
+    }
+    return 0;
+}
+
+static int resolve_hkcr_assoc(const char *key, char *progid_out, size_t pid_cap,
+                              char *cmd_out, size_t cmd_cap) {
+    static char pid[256], curver[256], cvk[300];
+    if (progid_out && pid_cap) progid_out[0] = '\0';
+    if (cmd_out && cmd_cap) cmd_out[0] = '\0';
+    pid[0] = '\0';
+
+    /* 1) Extension -> ProgID (-> optional CurVer) -> <ProgID>\shell\<verb>\command */
+    if (key[0] == '.') {
+        if (reg_get_sz(HKEY_CLASSES_ROOT, key, "", pid, sizeof(pid)) > 0) {
+            if (progid_out) s_copy(progid_out, pid, pid_cap);
+            if (resolve_shell_cmd_under(pid, cmd_out, cmd_cap))
+                return 1;
+            /* Follow COM/Office <ProgID>\CurVer indirection once */
+            s_copy(cvk, pid, sizeof(cvk));
+            s_cat(cvk, "\\CurVer", sizeof(cvk));
+            if (reg_get_sz(HKEY_CLASSES_ROOT, cvk, "", curver, sizeof(curver)) > 0 &&
+                !s_icontains(curver, "\\")) {
+                if (progid_out) s_copy(progid_out, curver, pid_cap);
+                if (resolve_shell_cmd_under(curver, cmd_out, cmd_cap))
+                    return 1;
+            }
+        }
+        /* Direct .ext\shell\<verb>\command fallback */
+        if (resolve_shell_cmd_under(key, cmd_out, cmd_cap)) {
+            if (progid_out && !progid_out[0]) s_copy(progid_out, key, pid_cap);
+            return 1;
+        }
+        return 0;
+    }
+
+    /* 2) URL scheme: MUST carry "URL Protocol" value so arbitrary ProgIDs (exefile:) never match! */
+    {
+        HKEY hk = NULL;
+        int is_proto = 0;
+        if (RegOpenKeyExA(HKEY_CLASSES_ROOT, key, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+            if (RegQueryValueExA(hk, "URL Protocol", NULL, NULL, NULL, NULL) == ERROR_SUCCESS)
+                is_proto = 1;
+            RegCloseKey(hk);
+        }
+        if (!is_proto) return 0;
+    }
+    if (resolve_shell_cmd_under(key, cmd_out, cmd_cap)) {
+        if (progid_out && !progid_out[0]) s_copy(progid_out, key, pid_cap);
+        return 1;
+    }
+    return 0;
+}
+
+static int reg_del_tree_simple(HKEY root, const char *subkey, int depth) {
+    HKEY hk = NULL;
+    if (depth > 16) return 0;
     if (RegOpenKeyExA(root, subkey, 0, KEY_ALL_ACCESS, &hk) == ERROR_SUCCESS) {
-        char child[128];
-        DWORD clen;
+        char child[256];
+        DWORD idx = 0;
         for (;;) {
-            clen = sizeof(child);
-            if (RegEnumKeyExA(hk, 0, child, &clen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
-                break;
-            reg_del_tree_simple(hk, child);
+            DWORD clen = sizeof(child);
+            LONG rc = RegEnumKeyExA(hk, idx, child, &clen, NULL, NULL, NULL, NULL);
+            if (rc == ERROR_NO_MORE_ITEMS) break;
+            if (rc == ERROR_MORE_DATA) { idx++; continue; }
+            if (rc != ERROR_SUCCESS) break;
+            child[clen < sizeof(child) ? clen : sizeof(child) - 1u] = '\0';
+            if (!reg_del_tree_simple(hk, child, depth + 1)) {
+                idx++; /* Avoid infinite loop if a child cannot be deleted */
+            }
         }
         RegCloseKey(hk);
     }
-    RegDeleteKeyA(root, subkey);
+    return RegDeleteKeyA(root, subkey) == ERROR_SUCCESS;
+}
+
+static void seed_progid_once(const char *progid, const char *desc, const char *ico, const char *cmd) {
+    char k[160];
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, progid, "", desc);
+    s_copy(k, progid, sizeof(k)); s_cat(k, "\\DefaultIcon", sizeof(k));
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, k, "", ico);
+    s_copy(k, progid, sizeof(k)); s_cat(k, "\\shell", sizeof(k));
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, k, "", "open");
+    s_copy(k, progid, sizeof(k)); s_cat(k, "\\shell\\open\\command", sizeof(k));
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, k, "", cmd);
+}
+
+static void seed_ext_if_unassigned(const char *ext, const char *progid) {
+    char cur[256];
+    int rc = reg_get_sz(HKEY_CLASSES_ROOT, ext, "", cur, sizeof(cur));
+    /* Seed if unassigned OR migrate once from legacy single-bucket "Portal98File";
+     * NEVER clobber user changes (or oversized rc == -1 values)! */
+    if (rc == 0 || (rc > 0 && s_ieq(cur, "Portal98File"))) {
+        reg_set_sz(HKEY_CLASSES_ROOT, ext, "", progid);
+    }
+}
+
+static void seed_url_scheme_if_default(const char *scheme, const char *desc, const char *cmd) {
+    char kcmd[96], ksh[96], kdde[96];
+    s_copy(ksh, scheme, sizeof(ksh)); s_cat(ksh, "\\shell", sizeof(ksh));
+    s_copy(kcmd, scheme, sizeof(kcmd)); s_cat(kcmd, "\\shell\\open\\command", sizeof(kcmd));
+    s_copy(kdde, scheme, sizeof(kdde)); s_cat(kdde, "\\shell\\open\\ddeexec", sizeof(kdde));
+
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, scheme, "", desc);
+    reg_set_sz(HKEY_CLASSES_ROOT, scheme, "URL Protocol", "");
+    g_assoc_progid[0] = '\0';
+    g_assoc_cmd[0] = '\0';
+    if (!resolve_hkcr_assoc(scheme, g_assoc_progid, sizeof(g_assoc_progid),
+                            g_assoc_cmd, sizeof(g_assoc_cmd)) ||
+        s_icontains(g_assoc_cmd, "iexplore.exe")) {
+        reg_set_sz(HKEY_CLASSES_ROOT, ksh, "", "open");
+        reg_set_sz(HKEY_CLASSES_ROOT, kcmd, "", cmd);
+        reg_del_tree_simple(HKEY_CLASSES_ROOT, kdde, 0);
+    }
 }
 
 static void ensure_registry_setup(void) {
-    static const char *const modern_exts[] = {
-        ".pdf", ".mp4", ".mkv", ".webm", ".webp", ".svg", ".flac", ".ogg"
+    static const struct { const char *ext; const char *progid; } modern_exts[] = {
+        { ".pdf",  "Portal98.PDF"   },
+        { ".mp4",  "Portal98.Video" },
+        { ".mkv",  "Portal98.Video" },
+        { ".webm", "Portal98.Video" },
+        { ".flac", "Portal98.Audio" },
+        { ".ogg",  "Portal98.Audio" },
+        { ".opus", "Portal98.Audio" },
+        { ".webp", "Portal98.Image" },
+        { ".svg",  "Portal98.Image" },
+        { ".deb",  "Portal98.Deb"   }
     };
     const char *open_cmd = "\"C:\\TOOLS\\PORTALOP.EXE\" \"%1\"";
+    const char *def_ico  = "C:\\TOOLS\\ICONS\\browser_desk.ico,0";
     size_t i;
 
     /* 1) Auto-start win98bridge.exe early via RunServices (pre-Explorer so L:\ &
@@ -804,27 +1433,21 @@ static void ensure_registry_setup(void) {
         }
     }
 
-    /* 2) #22: Route http:// and https:// URLs seamlessly to Linux Portal */
-    reg_set_sz(HKEY_CLASSES_ROOT, "http", "", "URL:HyperText Transfer Protocol");
-    reg_set_sz(HKEY_CLASSES_ROOT, "http", "URL Protocol", "");
-    reg_set_sz(HKEY_CLASSES_ROOT, "http\\shell", "", "open");
-    reg_set_sz(HKEY_CLASSES_ROOT, "http\\shell\\open\\command", "", open_cmd);
-    reg_del_tree_simple(HKEY_CLASSES_ROOT, "http\\shell\\open\\ddeexec");
+    /* 2) #22: Seed http:// and https:// only if unassigned or stock IE (never clobber user choice!) */
+    seed_url_scheme_if_default("http",  "URL:HyperText Transfer Protocol",          open_cmd);
+    seed_url_scheme_if_default("https", "URL:HyperText Transfer Protocol (Secure)", open_cmd);
 
-    reg_set_sz(HKEY_CLASSES_ROOT, "https", "", "URL:HyperText Transfer Protocol (Secure)");
-    reg_set_sz(HKEY_CLASSES_ROOT, "https", "URL Protocol", "");
-    reg_set_sz(HKEY_CLASSES_ROOT, "https\\shell", "", "open");
-    reg_set_sz(HKEY_CLASSES_ROOT, "https\\shell\\open\\command", "", open_cmd);
-    reg_del_tree_simple(HKEY_CLASSES_ROOT, "https\\shell\\open\\ddeexec");
-
-    /* 3) #22: Modern media/document file types -> Linux Portal */
-    reg_set_sz(HKEY_CLASSES_ROOT, "Portal98File", "", "Linux Portal Modern Document/Media");
-    reg_set_sz(HKEY_CLASSES_ROOT, "Portal98File\\DefaultIcon", "", "C:\\TOOLS\\ICONS\\browser_desk.ico,0");
-    reg_set_sz(HKEY_CLASSES_ROOT, "Portal98File\\shell", "", "open");
-    reg_set_sz(HKEY_CLASSES_ROOT, "Portal98File\\shell\\open\\command", "", open_cmd);
+    /* 3) #22: Per-category ProgIDs so each media/document type can be edited independently
+     *    in Win98's native Folder Options -> File Types without being clobbered on reboot! */
+    seed_progid_once("Portal98.PDF",   "PDF Document (Linux Portal)",       def_ico, open_cmd);
+    seed_progid_once("Portal98.Video", "Modern Video File (Linux Portal)",  def_ico, open_cmd);
+    seed_progid_once("Portal98.Audio", "Modern Audio File (Linux Portal)",  def_ico, open_cmd);
+    seed_progid_once("Portal98.Image", "Modern Image File (Linux Portal)",  def_ico, open_cmd);
+    seed_progid_once("Portal98.Deb",   "Debian Linux Package",              def_ico, open_cmd);
+    seed_progid_once("Portal98File",   "Linux Portal Document/Media",       def_ico, open_cmd);
 
     for (i = 0; i < sizeof(modern_exts) / sizeof(modern_exts[0]); i++) {
-        reg_set_sz(HKEY_CLASSES_ROOT, modern_exts[i], "", "Portal98File");
+        seed_ext_if_unassigned(modern_exts[i].ext, modern_exts[i].progid);
     }
 }
 
@@ -894,7 +1517,7 @@ void __stdcall WinMainCRTStartup(void) {
             if (!recv_all(s, &hdr, sizeof(hdr))) break;
             if (hdr.magic != BRIDGE_MAGIC || hdr.len > BRIDGE_MAX_PAYLOAD) break;
             if (hdr.len > 0 && !recv_all(s, g_inbuf, hdr.len)) break;
-            if (hdr.len < BRIDGE_MAX_PAYLOAD) g_inbuf[hdr.len] = 0;
+            g_inbuf[hdr.len] = 0;
             if (!handle_rpc(s, &hdr, g_inbuf)) break;
         }
 

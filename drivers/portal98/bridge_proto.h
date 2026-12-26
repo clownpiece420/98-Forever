@@ -18,6 +18,7 @@
 #define BRIDGE_MAX_PAYLOAD      (256u * 1024u)
 #define BRIDGE_MAX_IO           65536u
 #define BRIDGE_MAX_HANDLES      64u
+#define BRIDGE_MAX_ASSOC_RESP   32768u
 #define BRIDGE_CTRL_SOCK        "/run/win98-appliance/win98-bridge.sock"
 
 /* RPC Opcodes (Host -> Guest request; Guest replies with same op & seq) */
@@ -43,6 +44,8 @@
 #define BOP_SHELL_EXEC          21u
 #define BOP_SH_NOTIFY           22u
 #define BOP_MOUNT_L             23u
+#define BOP_QUERY_ASSOC         24u  /* Query HKCR open command for .ext or URL scheme */
+#define BOP_REG_ASSOC           25u  /* Sync/list/restore HKCR\Portal98App.* Open-With entries */
 
 /* Open flags (platform-neutral wire bits matching POSIX subset) */
 #define BOPEN_RDONLY            0x0000u

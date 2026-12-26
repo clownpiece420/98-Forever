@@ -49,6 +49,12 @@ INTROSPECTION_XML = b"""
       <arg type='a{sv}' name='options' direction='in'/>
       <arg type='o' name='handle' direction='out'/>
     </method>
+    <method name='OpenDirectory'>
+      <arg type='s' name='parent_window' direction='in'/>
+      <arg type='h' name='fd' direction='in'/>
+      <arg type='a{sv}' name='options' direction='in'/>
+      <arg type='o' name='handle' direction='out'/>
+    </method>
     <property name='version' type='u' access='read'/>
   </interface>
 </node>
@@ -124,12 +130,16 @@ NODE_INFO = GIO_LIB.g_dbus_node_info_new_for_xml(INTROSPECTION_XML, None)
 IFACE_INFO = GIO_LIB.g_dbus_node_info_lookup_interface(NODE_INFO, b"org.freedesktop.portal.OpenURI")
 
 
-def spawn_portal_open(target: str) -> None:
+def spawn_portal_open(target: str, reveal: bool = False) -> None:
     if not target:
         return
+    cmd = ["/usr/local/bin/portal-open"]
+    if reveal:
+        cmd.append("--reveal")
+    cmd.extend(["--", target])
     try:
         subprocess.Popen(
-            ["/usr/local/bin/portal-open", target],
+            cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -149,8 +159,8 @@ def on_method_call(conn, sender, obj_path, iface_name, method_name, params, invo
         uri_b = GLIB_LIB.g_variant_get_string(v_uri, None)
         uri = uri_b.decode("utf-8", errors="ignore") if uri_b else ""
         GLIB_LIB.g_variant_unref(v_uri)
-        spawn_portal_open(uri)
-    elif m == "OpenFile":
+        spawn_portal_open(uri, reveal=False)
+    elif m in ("OpenFile", "OpenDirectory"):
         v_idx = GLIB_LIB.g_variant_get_child_value(params, 1)
         fd_idx = GLIB_LIB.g_variant_get_handle(v_idx)
         GLIB_LIB.g_variant_unref(v_idx)
@@ -161,7 +171,8 @@ def on_method_call(conn, sender, obj_path, iface_name, method_name, params, invo
             if fd >= 0:
                 try:
                     real = os.readlink(f"/proc/self/fd/{fd}")
-                    spawn_portal_open(real)
+                    if real.startswith("/") and not real.endswith(" (deleted)") and os.path.exists(real):
+                        spawn_portal_open(real, reveal=(m == "OpenDirectory"))
                 except OSError:
                     pass
                 os.close(fd)

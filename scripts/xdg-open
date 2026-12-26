@@ -1,0 +1,25 @@
+#!/bin/sh
+# /usr/local/bin/xdg-open - 98-Forever Unified Cross-OS File & URI Router
+#
+# Intercepts xdg-open calls from Discord, Steam, Chromium, Electron, Qt, GTK,
+# and terminal tools whenever inside an active 98-Forever session, routing them
+# through /usr/local/bin/portal-open (respecting Win98 HKCR file/URI
+# associations and browser tab reuse). Falls back cleanly to /usr/bin/xdg-open
+# outside a session, for other Linux users, or for --help/--version flags.
+case "${1:-}" in
+    ""|--help|--manual|--version|-h|-v)
+        exec /usr/bin/xdg-open "$@"
+        ;;
+    --)
+        shift
+        [ -n "${1:-}" ] || exec /usr/bin/xdg-open --help
+        ;;
+esac
+
+if [ "${XDG_CURRENT_DESKTOP:-}" = "Portal98" ] || \
+   [ "${BROWSER:-}" = "/usr/local/bin/portal-open" ] || \
+   { [ -w /run/win98-appliance/win98-bridge.sock ] && [ -f /run/win98-appliance/state.env ]; }; then
+    exec /usr/local/bin/portal-open -- "$@"
+fi
+
+exec /usr/bin/xdg-open "$@"

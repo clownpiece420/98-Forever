@@ -375,10 +375,13 @@ PY
     ;;
 
   sync-apps)
+    SVC_HOME="$(getent passwd "${SVC_USER}" 2>/dev/null | cut -d: -f6)"
+    SYNC_DATA_DIR="${WIN98_DATA_DIR:-${SVC_HOME:-/var/lib/win98}}"
+    SYNC_C_MNT="${WIN98_C_MOUNT:-/mnt/win98/C}"
     if [[ "$(id -un)" == "${SVC_USER}" ]]; then
-      WIN98_DATA_DIR="${WIN98_DATA_DIR:-${HOME}}" /usr/local/bin/portal-appsync
+      WIN98_DATA_DIR="${SYNC_DATA_DIR}" WIN98_C_MOUNT="${SYNC_C_MNT}" /usr/local/bin/portal-appsync "$@"
     else
-      sudo -u "${SVC_USER}" WIN98_DATA_DIR="${WIN98_DATA_DIR:-/var/lib/win98}" /usr/local/bin/portal-appsync
+      sudo -u "${SVC_USER}" WIN98_DATA_DIR="${SYNC_DATA_DIR}" WIN98_C_MOUNT="${SYNC_C_MNT}" /usr/local/bin/portal-appsync "$@"
     fi
     ;;
 

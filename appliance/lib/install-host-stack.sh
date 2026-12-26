@@ -63,12 +63,17 @@ win98_install_host_scripts() {
   local rootfs="$2"
   local keep_existing_conf="${3:-0}"
 
-  mkdir -p "${rootfs}/usr/local/bin" "${rootfs}/etc/fonts" "${rootfs}/etc/win98-appliance" \
+  mkdir -p "${rootfs}/usr/local/bin" "${rootfs}/usr/local/share/win98-appliance" \
+           "${rootfs}/etc/fonts" "${rootfs}/etc/win98-appliance" \
            "${rootfs}/etc/systemd/system" "${rootfs}/usr/share/doc/win98-appliance"
 
   install -m 0755 "${lab_root}/scripts/portal-open.py"               "${rootfs}/usr/local/bin/portal-open"
+  install -m 0755 "${lab_root}/scripts/xdg-open"                     "${rootfs}/usr/local/bin/xdg-open"
   install -m 0755 "${lab_root}/scripts/portal-xdg-openuri.py"        "${rootfs}/usr/local/bin/portal-xdg-openuri"
   install -m 0755 "${lab_root}/scripts/portal-appsync.py"            "${rootfs}/usr/local/bin/portal-appsync"
+  if [[ -f "${lab_root}/drivers/portal98/portal_open.exe" ]]; then
+    install -m 0644 "${lab_root}/drivers/portal98/portal_open.exe"   "${rootfs}/usr/local/share/win98-appliance/portal_open.exe"
+  fi
   install -m 0755 "${lab_root}/scripts/portal-trayd.py"              "${rootfs}/usr/local/bin/portal-trayd"
   install -m 0755 "${lab_root}/scripts/smb-bridge.sh"                "${rootfs}/usr/local/bin/win98-smb-bridge"
   install -m 0755 "${lab_root}/scripts/audio-bridge.py"              "${rootfs}/usr/local/bin/win98-audio-bridge"
