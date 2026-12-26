@@ -2,7 +2,8 @@
  * hostgpu.c - Silent Win98SE Host GPU & Monitor Metadata Sync (HOSTGPU.EXE)
  *
  * Reads real host hardware identity written by win98-session to
- * \\LINUXHOST\SHARED\.host-gpu.ini:
+ * L:\shared\.host-gpu.ini (VirtIO-9P \\VIOFS\LINUX\shared\.host-gpu.ini,
+ * with legacy SMB1 \\LINUXHOST\SHARED\.host-gpu.ini fallback):
  *   NAME=NVIDIA GeForce GTX 1080 Ti (VirtIO-GPU)
  *   CHIP=GP102
  *   DAC=Integrated RAMDAC
@@ -95,7 +96,14 @@ static void parse_meta_buf(const char *buf, host_gpu_meta_t *m) {
 }
 
 static int read_host_meta(host_gpu_meta_t *m) {
-    static const char *paths[4] = {
+    /* Prefer native VirtIO-9P (L:\ and \\VIOFS\LINUX) first; delay legacy SMB1
+     * (\\LINUXHOST) probes so Pure-VirtIO boots never stall on NetBIOS timeouts
+     * while WIN98BRG.EXE finishes mounting L:\. */
+    static const char *paths[8] = {
+        "L:\\shared\\.host-gpu.ini",
+        "\\\\VIOFS\\LINUX\\shared\\.host-gpu.ini",
+        "L:\\shared\\.host-gpu.txt",
+        "\\\\VIOFS\\LINUX\\shared\\.host-gpu.txt",
         "\\\\LINUXHOST\\SHARED\\.host-gpu.ini",
         "\\\\LINUXHOST\\SHARED\\.host-gpu.txt",
         "C:\\WINDOWS\\HOSTGPU.INI",
@@ -104,9 +112,10 @@ static int read_host_meta(host_gpu_meta_t *m) {
     char buf[1024];
     int attempt, p;
     for (attempt = 0; attempt < 24; attempt++) {
-        for (p = 0; p < 4; p++) {
+        for (p = 0; p < 8; p++) {
             HANDLE h;
-            if (p >= 2 && attempt < 16) continue; /* prefer live SMB first */
+            if (p >= 4 && p < 6 && attempt < 6) continue;  /* wait for 9P before SMB1 */
+            if (p >= 6 && attempt < 16) continue;          /* prefer live 9P/SMB first */
             h = CreateFileA(paths[p], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
             if (h != INVALID_HANDLE_VALUE) {
@@ -117,8 +126,8 @@ static int read_host_meta(host_gpu_meta_t *m) {
                     buf[nr] = '\0';
                     parse_meta_buf(buf, m);
                     if (m->name[0]) {
-                        if (p == 0) {
-                            HANDLE hc = CreateFileA(paths[2], GENERIC_WRITE, 0, NULL,
+                        if (p < 6) {
+                            HANDLE hc = CreateFileA("C:\\WINDOWS\\HOSTGPU.INI", GENERIC_WRITE, 0, NULL,
                                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
                             if (hc != INVALID_HANDLE_VALUE) {
                                 DWORD nw = 0;
@@ -297,7 +306,8 @@ static void ensure_boot_autorun(void) {
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
                       "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                       0, KEY_READ | KEY_WRITE, &hRun) == ERROR_SUCCESS) {
-        update_reg_str(hRun, "HostGpuSync", "C:\\WINDOWS\\SYSTEM\\HOSTGPU.EXE");
+        update_reg_str(hRun, "HostGPU", "C:\\WINDOWS\\SYSTEM\\HOSTGPU.EXE");
+        RegDeleteValueA(hRun, "HostGpuSync");
         RegCloseKey(hRun);
     }
 }
