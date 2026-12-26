@@ -81,7 +81,7 @@ print_connection_banner "INSTALL -> tier1-base.qcow2" "${VNC_BIND}" "${VNC_PORT}
 
 QEMU_ARGS=(
   "${QEMU_BIN}"
-  -machine pc,acpi=on,vmport=on
+  -machine pc,acpi=on,vmport=on,hpet=off
   -m "${RAM_MB}"
   -cpu "${CPU_MODEL}"
   -rtc base=localtime

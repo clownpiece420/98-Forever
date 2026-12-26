@@ -472,7 +472,7 @@ PYDOSFLP
       SETUP_ARGS=(
         "${QEMU_SETUP_BIN}"
         -name "Windows 98 SE Setup Phase ${SETUP_PHASE} (Pure-VirtIO Appliance)"
-        -machine pc,acpi=on,vmport=on
+        -machine pc,acpi=on,vmport=on,hpet=off
         -m 512
         -cpu pentium3
         -rtc base=localtime
@@ -1061,14 +1061,14 @@ build_qemu_args() {
   if [[ "${use_blob}" == "1" ]]; then
     QEMU_ARGS=(
       "${QEMU_BIN}"
-      -machine "pc,acpi=on,vmport=on,memory-backend=ram0"
+      -machine "pc,acpi=on,vmport=on,hpet=off,memory-backend=ram0"
       -m "${WIN98_RAM_MB}"
       -object "memory-backend-memfd,id=ram0,size=${WIN98_RAM_MB}M,share=on"
     )
   else
     QEMU_ARGS=(
       "${QEMU_BIN}"
-      -machine pc,acpi=on,vmport=on
+      -machine pc,acpi=on,vmport=on,hpet=off
       -m "${WIN98_RAM_MB}"
     )
   fi

@@ -287,7 +287,7 @@ echo ""
 
 QEMU_ARGS=(
   "${QEMU_BIN}"
-  -machine pc,acpi=on,vmport=on
+  -machine pc,acpi=on,vmport=on,hpet=off
   -m "${RAM_MB}"
   -cpu "${CPU_MODEL}"
   -rtc base=localtime
