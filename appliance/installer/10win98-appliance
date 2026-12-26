@@ -470,6 +470,10 @@ if [ -f /target/etc/apt/sources.list.d/99-win98-offline.list ]; then
   rm -rf /target/etc/apt/sources.list.d/99-win98-offline.list /target/tmp/win98-offline-pool
 fi
 
+if [ -f "${ASSET_DIR}/authorized_keys" ]; then
+  DO_SSH=1
+fi
+
 if [ "${DO_SSH}" = "1" ]; then
   step_info "Installing OpenSSH server"
   run_in_target apt-get install -y --no-install-recommends openssh-server || add_warn "Failed to install openssh-server"
@@ -504,6 +508,41 @@ db_get passwd/username || true
 ADMIN_USER="${RET:-}"
 if [ -n "${ADMIN_USER}" ]; then
   run_in_target usermod -aG sudo,kvm,video,render,audio,input,win98 "${ADMIN_USER}" || true
+fi
+
+# Pre-authorize baked-in SSH public key (personal/debug ISOs built with --ssh-pubkey)
+if [ -f "${ASSET_DIR}/authorized_keys" ]; then
+  step_info "Pre-authorizing baked-in SSH public key (key-only)"
+  mkdir -p /target/etc/ssh/sshd_config.d
+  cat > /target/etc/ssh/sshd_config.d/90-win98-pubkey.conf <<'SSHEOF'
+PubkeyAuthentication yes
+PermitRootLogin prohibit-password
+SSHEOF
+  chmod 644 /target/etc/ssh/sshd_config.d/90-win98-pubkey.conf
+
+  mkdir -p /target/root/.ssh
+  cat "${ASSET_DIR}/authorized_keys" >> /target/root/.ssh/authorized_keys
+  chmod 700 /target/root/.ssh
+  chmod 600 /target/root/.ssh/authorized_keys
+  run_in_target chown -R root:root /root/.ssh || true
+
+  if [ -n "${ADMIN_USER}" ] && [ -d "/target/home/${ADMIN_USER}" ]; then
+    mkdir -p "/target/home/${ADMIN_USER}/.ssh"
+    cat "${ASSET_DIR}/authorized_keys" >> "/target/home/${ADMIN_USER}/.ssh/authorized_keys"
+    chmod 700 "/target/home/${ADMIN_USER}/.ssh"
+    chmod 600 "/target/home/${ADMIN_USER}/.ssh/authorized_keys"
+    run_in_target chown -R "${ADMIN_USER}:${ADMIN_USER}" "/home/${ADMIN_USER}/.ssh" || true
+  fi
+
+  if [ -d /target/var/lib/win98 ]; then
+    chmod go-w /target/var/lib/win98 || true
+    mkdir -p /target/var/lib/win98/.ssh
+    cat "${ASSET_DIR}/authorized_keys" >> /target/var/lib/win98/.ssh/authorized_keys
+    chmod 700 /target/var/lib/win98/.ssh
+    chmod 600 /target/var/lib/win98/.ssh/authorized_keys
+    run_in_target chown -R win98:win98 /var/lib/win98/.ssh || true
+  fi
+  log_msg "Pre-authorized SSH public key for root, ${ADMIN_USER:-<none>}, and win98."
 fi
 
 step_info "Staging Windows 98 SE virtual disk (${DISK_SIZE}) & media"
@@ -655,8 +694,8 @@ GRUBEOF
   fi
 fi
 
-# If user booted the installer in debug mode (win98.debug=1), carry WIN98_DEBUG=1 into installed config
-if grep -qw "win98.debug=1" /proc/cmdline 2>/dev/null; then
+# If user booted the installer in debug mode (win98.debug=1) or ISO has debug.flag, carry WIN98_DEBUG=1 into installed config
+if grep -qw "win98.debug=1" /proc/cmdline 2>/dev/null || [ -f "${ASSET_DIR}/debug.flag" ]; then
   if [ -f /target/etc/win98-appliance.conf ]; then
     if grep -q '^WIN98_DEBUG=' /target/etc/win98-appliance.conf; then
       sed -i 's/^WIN98_DEBUG=.*/WIN98_DEBUG="1"/' /target/etc/win98-appliance.conf

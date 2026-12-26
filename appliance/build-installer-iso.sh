@@ -17,6 +17,7 @@
 #     [--deb <win98-virtio-appliance.deb>] \
 #     [--debian-iso <debian-13-amd64-netinst.iso>] \
 #     [--win98-media <win98se.iso|win98.qcow2>] \
+#     [--ssh-pubkey <file.pub>] [--debug] \
 #     [--offline] [--out <out.iso>]
 
 set -euo pipefail
@@ -31,6 +32,8 @@ CACHE_DIR="${SCRIPT_DIR}/out/cache"
 DEBIAN_ISO=""
 DEB_PKG=""
 WIN98_MEDIA=""
+SSH_PUBKEY=""
+DEBUG_MODE=0
 OFFLINE_POOL=0
 OUT_ISO="${SCRIPT_DIR}/out/win98-debian-installer.iso"
 
@@ -39,6 +42,8 @@ while [[ $# -gt 0 ]]; do
     --deb)         DEB_PKG="$2"; shift 2 ;;
     --debian-iso)  DEBIAN_ISO="$2"; shift 2 ;;
     --win98-media) WIN98_MEDIA="$2"; shift 2 ;;
+    --ssh-pubkey)  SSH_PUBKEY="$2"; shift 2 ;;
+    --debug)       DEBUG_MODE=1; shift ;;
     --offline)     OFFLINE_POOL=1; shift ;;
     --out)         OUT_ISO="$2"; shift 2 ;;
     -h|--help)
@@ -47,6 +52,8 @@ Usage: $0 [options]
   --deb <file.deb>          Prebuilt win98-virtio-appliance .deb (auto-detects appliance/out/win98-virtio-appliance_*.deb)
   --debian-iso <file.iso>   Local official Debian 13 amd64 netinst ISO (auto-downloads & SHA-256 verifies if omitted)
   --win98-media <file>      Optional personal build: embed a local win98se.iso or win98.qcow2 under /win98-media/
+  --ssh-pubkey <file.pub>   Optional personal/debug build: pre-authorize SSH public key for root, user & win98
+  --debug                   Optional debug build: pre-enable WIN98_DEBUG=1 verbose session logging on installed host
   --offline                 Also bundle Debian 13 runtime .deb dependencies into /win98-appliance/pool/ (requires sudo)
   --out <file.iso>          Output ISO path (default: appliance/out/win98-debian-installer.iso)
 EOF
@@ -66,6 +73,10 @@ if [[ -z "${DEB_PKG}" || ! -f "${DEB_PKG}" ]]; then
 fi
 if [[ -n "${WIN98_MEDIA}" && ! -f "${WIN98_MEDIA}" ]]; then
   echo "ERROR: --win98-media file not found: ${WIN98_MEDIA}" >&2
+  exit 1
+fi
+if [[ -n "${SSH_PUBKEY}" && ! -f "${SSH_PUBKEY}" ]]; then
+  echo "ERROR: --ssh-pubkey file not found: ${SSH_PUBKEY}" >&2
   exit 1
 fi
 if [[ "${OFFLINE_POOL}" == "1" && "$(id -u)" -ne 0 ]]; then
@@ -128,6 +139,19 @@ if [[ -n "${WIN98_MEDIA}" ]]; then
   mkdir -p "${STAGE}/win98-media"
   cp "${WIN98_MEDIA}" "${STAGE}/win98-media/$(basename "${WIN98_MEDIA}")"
   echo "  Embedded personal Win98 media into /win98-media/$(basename "${WIN98_MEDIA}")"
+fi
+if [[ -n "${SSH_PUBKEY}" ]]; then
+  install -m 0644 "${SSH_PUBKEY}" "${STAGE}/win98-appliance/authorized_keys"
+  echo "========================================================================" >&2
+  echo " NOTE: --ssh-pubkey BAKED INTO ISO (PERSONAL / DEBUG BUILD ONLY)" >&2
+  echo "   Key: ${SSH_PUBKEY}" >&2
+  echo "   Pre-authorizes key-only SSH login for root, created user, and win98." >&2
+  echo "   Do NOT publish this ISO as a public release!" >&2
+  echo "========================================================================" >&2
+fi
+if [[ "${DEBUG_MODE}" == "1" ]]; then
+  printf '1\n' > "${STAGE}/win98-appliance/debug.flag"
+  echo "  Enabled default WIN98_DEBUG=1 verbose session logging (/win98-appliance/debug.flag)"
 fi
 
 # Extract original Debian boot configs & md5sum.txt
