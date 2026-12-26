@@ -100,9 +100,9 @@ win98_install_host_tuning() {
            "${rootfs}/etc/polkit-1/rules.d"
 
   cat > "${rootfs}/etc/security/limits.d/99-win98-audio.conf" <<'EOF'
-win98   -   rtprio   95
-win98   -   nice    -19
-win98   -   memlock  unlimited
+@audio  -   rtprio   95
+@audio  -   nice    -19
+@audio  -   memlock  unlimited
 EOF
 
   for svc in pipewire pipewire-pulse; do
@@ -118,7 +118,7 @@ EOF
 context.properties = {
     default.clock.rate        = 48000
     default.clock.quantum     = 1024
-    default.clock.min-quantum = 256
+    default.clock.min-quantum = 1024
     default.clock.max-quantum = 2048
 }
 EOF
@@ -146,7 +146,7 @@ EOF
 polkit.addRule(function(action, subject) {
     if ((action.id == "org.freedesktop.login1.power-off" ||
          action.id == "org.freedesktop.login1.power-off-multiple-sessions") &&
-        subject.user == "win98") {
+        (subject.user == "win98" || subject.isInGroup("win98"))) {
         return polkit.Result.YES;
     }
 });
