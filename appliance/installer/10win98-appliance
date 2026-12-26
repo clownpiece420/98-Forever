@@ -489,7 +489,19 @@ if [ "${DO_NVIDIA}" = "1" ]; then
   fi
 fi
 
-step_info "Writing /etc/win98-appliance.conf"
+# Detect the Debian user created by user-setup and run the appliance directly under that account
+# (falling back to 'win98' only if no regular user was created during installation)
+db_get passwd/username || true
+ADMIN_USER="${RET:-}"
+SVC_USER="win98"
+SVC_HOME="/var/lib/win98"
+if [ -n "${ADMIN_USER}" ] && [ -d "/target/home/${ADMIN_USER}" ]; then
+  SVC_USER="${ADMIN_USER}"
+  SVC_HOME="/home/${ADMIN_USER}"
+  run_in_target usermod -aG sudo,kvm,video,render,audio,input,plugdev,netdev,cdrom,win98 "${ADMIN_USER}" || true
+fi
+
+step_info "Writing /etc/win98-appliance.conf (user=${SVC_USER})"
 CONF="/target/etc/win98-appliance.conf"
 if [ -f "${CONF}" ]; then
   sed -i \
@@ -497,17 +509,46 @@ if [ -f "${CONF}" ]; then
     -e "s/^WIN98_DISK_SIZE=.*/WIN98_DISK_SIZE=\"${DISK_SIZE}\"/" \
     -e "s/^WIN98_RAM_MB=.*/WIN98_RAM_MB=\"${RAM_MB}\"/" \
     -e "s/^WIN98_AUTO_POWEROFF=.*/WIN98_AUTO_POWEROFF=\"${DO_POWEROFF}\"/" \
+    -e "s|^WIN98_USER=.*|WIN98_USER=\"${SVC_USER}\"|" \
+    -e "s|^WIN98_DATA_DIR=.*|WIN98_DATA_DIR=\"${SVC_HOME}\"|" \
+    -e "s|^WIN98_SHARED_DIR=.*|WIN98_SHARED_DIR=\"${SVC_HOME}/shared\"|" \
     "${CONF}"
+  if ! grep -q '^WIN98_USER=' "${CONF}"; then
+    printf 'WIN98_USER="%s"\n' "${SVC_USER}" >> "${CONF}"
+  fi
   if ! grep -q '^WIN98_DISK_SIZE=' "${CONF}"; then
     printf 'WIN98_DISK_SIZE="%s"\n' "${DISK_SIZE}" >> "${CONF}"
   fi
 fi
 
-# Add standard Debian user (if created by user-setup) to win98/kvm/video groups for convenience
-db_get passwd/username || true
-ADMIN_USER="${RET:-}"
-if [ -n "${ADMIN_USER}" ]; then
-  run_in_target usermod -aG sudo,kvm,video,render,audio,input,win98 "${ADMIN_USER}" || true
+# Point win98-appliance.service & scoped sudoers directly at SVC_USER
+if [ "${SVC_USER}" != "win98" ]; then
+  SVC_UID="$(chroot /target id -u "${SVC_USER}" 2>/dev/null || echo 1000)"
+  if [ -f /target/etc/systemd/system/win98-appliance.service ]; then
+    sed -i \
+      -e "s|^User=.*|User=${SVC_USER}|g" \
+      -e "s|^Group=.*|Group=${SVC_USER}|g" \
+      -e "s|^Environment=HOME=.*|Environment=HOME=${SVC_HOME}|g" \
+      -e "s|XDG_RUNTIME_DIR=/run/user/[0-9]*|XDG_RUNTIME_DIR=/run/user/${SVC_UID}|g" \
+      /target/etc/systemd/system/win98-appliance.service
+  fi
+  mkdir -p /target/etc/sudoers.d
+  cat > /target/etc/sudoers.d/win98-appliance <<SUDOEOF
+# Strictly scoped privilege list for the Win98 appliance service account (${SVC_USER})
+${SVC_USER} ALL=(root) NOPASSWD: \\
+  /usr/local/bin/win98-ctl finish-install --no-start, \\
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9], \\
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \\
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \\
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \\
+  /bin/systemctl poweroff, \\
+  /bin/systemctl reboot, \\
+  /bin/systemctl restart win98-appliance.service, \\
+  /usr/bin/systemctl poweroff, \\
+  /usr/bin/systemctl reboot, \\
+  /usr/bin/systemctl restart win98-appliance.service
+SUDOEOF
+  chmod 440 /target/etc/sudoers.d/win98-appliance
 fi
 
 # Pre-authorize baked-in SSH public key (personal/debug ISOs built with --ssh-pubkey)
@@ -546,7 +587,9 @@ SSHEOF
 fi
 
 step_info "Staging Windows 98 SE virtual disk (${DISK_SIZE}) & media"
-mkdir -p /target/var/lib/win98-disks/isos /target/var/lib/win98/shared
+mkdir -p /target/var/lib/win98-disks/isos "/target${SVC_HOME}/shared/Downloads" \
+         "/target${SVC_HOME}/Downloads" "/target${SVC_HOME}/Documents" \
+         "/target${SVC_HOME}/Pictures" "/target${SVC_HOME}/Desktop"
 chmod 750 /target/var/lib/win98-disks
 
 STAGE_MEDIA_OK=0
@@ -643,19 +686,23 @@ if [ -n "${EXTRA_PATCH_SRC}" ]; then
   EBASE="$(basename "${EXTRA_PATCH_SRC%%\?*}")"
   [ -n "${EBASE}" ] || EBASE="win98-extra-patch.exe"
   if printf '%s' "${EXTRA_PATCH_SRC}" | grep -qE '^https?://'; then
-    run_quiet wget -O "/target/var/lib/win98/shared/${EBASE}" "${EXTRA_PATCH_SRC}" || {
-      rm -f "/target/var/lib/win98/shared/${EBASE}"
+    run_quiet wget -O "/target${SVC_HOME}/shared/${EBASE}" "${EXTRA_PATCH_SRC}" || {
+      rm -f "/target${SVC_HOME}/shared/${EBASE}"
       add_warn "Could not download extra patch URL ${EXTRA_PATCH_SRC}"
     }
   elif [ -f "${EXTRA_PATCH_SRC}" ]; then
-    cp "${EXTRA_PATCH_SRC}" "/target/var/lib/win98/shared/${EBASE}" || \
+    cp "${EXTRA_PATCH_SRC}" "/target${SVC_HOME}/shared/${EBASE}" || \
       add_warn "Could not copy extra patch file ${EXTRA_PATCH_SRC}"
   else
     add_warn "Extra patch file not found: ${EXTRA_PATCH_SRC}"
   fi
 fi
 
-run_in_target chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /var/log/win98-appliance || true
+run_in_target chown -R "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/shared" /var/lib/win98-disks /var/log/win98-appliance /mnt/win98 /mnt/win98/C || true
+run_in_target chown "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/Downloads" "${SVC_HOME}/Documents" "${SVC_HOME}/Pictures" "${SVC_HOME}/Desktop" || true
+if [ "${SVC_USER}" = "win98" ]; then
+  run_in_target chown -R win98:win98 /var/lib/win98 || true
+fi
 rm -rf "${PROBE_MNT}" "${MEDIA_MAP}" 2>/dev/null || true
 
 # Add clean GRUB debug & recovery boot entries on the installed host (works with or without separate /boot)

@@ -25,7 +25,7 @@ import urllib.parse
 RUN_DIR = "/run/win98-appliance"
 BRIDGE_SOCK = os.path.join(RUN_DIR, "win98-bridge.sock")
 WIN98_C_MNT = "/mnt/win98/C"
-WIN98_HOME = os.environ.get("WIN98_DATA_DIR", "/var/lib/win98")
+WIN98_HOME = os.environ.get("WIN98_DATA_DIR") or os.path.expanduser("~") or "/var/lib/win98"
 WIN98_SHARED = os.environ.get("PORTAL_SHARED_DIR", os.path.join(WIN98_HOME, "shared"))
 
 WIN98_NATIVE_EXTS = {

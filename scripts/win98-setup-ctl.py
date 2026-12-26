@@ -20,7 +20,7 @@ BIND_HOST = "127.0.0.1"
 BIND_PORT = int(os.environ.get("WIN98_SETUP_CTL_PORT", "9897"))
 MODE = os.environ.get("WIN98_CTL_MODE", "runtime")
 ACTIVE_RAM_MB = int(os.environ.get("WIN98_ACTIVE_RAM_MB", "512"))
-DATA_DIR = os.environ.get("WIN98_DATA_DIR", "/var/lib/win98")
+DATA_DIR = os.environ.get("WIN98_DATA_DIR") or os.path.expanduser("~") or "/var/lib/win98"
 CONF_FILE = os.environ.get("WIN98_CONF", "/etc/win98-appliance.conf")
 RUN_DIR = "/run/win98-appliance"
 

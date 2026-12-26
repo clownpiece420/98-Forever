@@ -232,45 +232,66 @@ case "$1" in
       usermod -aG kvm,video,render,audio,input,plugdev,netdev,cdrom win98 || true
     fi
 
-    WIN98_UID="$(id -u win98)"
-    mkdir -p /var/lib/win98/shared/Downloads \
-             /var/lib/win98/Downloads \
-             /var/lib/win98/Documents \
-             /var/lib/win98/Pictures \
-             /var/lib/win98/Desktop \
+    # Preserve configured appliance runtime user (e.g. desktop user created during Debian install)
+    SVC_USER="win98"
+    SVC_HOME="/var/lib/win98"
+    if [ -f /etc/win98-appliance.conf ]; then
+      CONF_USER="$(awk -F= '$1=="WIN98_USER"{gsub(/"|\x27/,"",$2); print $2; exit}' /etc/win98-appliance.conf 2>/dev/null || true)"
+      if [ -n "${CONF_USER}" ] && id -u "${CONF_USER}" >/dev/null 2>&1; then
+        SVC_USER="${CONF_USER}"
+        SVC_HOME="$(getent passwd "${SVC_USER}" | cut -d: -f6)"
+        [ -n "${SVC_HOME}" ] || SVC_HOME="/home/${SVC_USER}"
+        usermod -aG kvm,video,render,audio,input,plugdev,netdev,cdrom "${SVC_USER}" || true
+      fi
+    fi
+
+    SVC_UID="$(id -u "${SVC_USER}")"
+    mkdir -p "${SVC_HOME}/shared/Downloads" \
+             "${SVC_HOME}/Downloads" \
+             "${SVC_HOME}/Documents" \
+             "${SVC_HOME}/Pictures" \
+             "${SVC_HOME}/Desktop" \
              /var/lib/win98-disks/isos \
              /mnt/win98 \
              /var/log/win98-appliance \
              /run/win98-appliance \
              /usr/share/win98-appliance
-    chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /var/log/win98-appliance
+    chown -R "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/shared" /var/lib/win98-disks /var/log/win98-appliance
+    chown "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/Downloads" "${SVC_HOME}/Documents" "${SVC_HOME}/Pictures" "${SVC_HOME}/Desktop" 2>/dev/null || true
+    if [ "${SVC_USER}" = "win98" ]; then
+      chown -R win98:win98 /var/lib/win98
+    fi
     if ! grep -qs ' /mnt/win98/C ' /proc/mounts; then
       mkdir -p /mnt/win98/C
-      chown win98:win98 /mnt/win98 /mnt/win98/C
+      chown "${SVC_USER}:${SVC_USER}" /mnt/win98 /mnt/win98/C
     else
-      chown win98:win98 /mnt/win98 || true
+      chown "${SVC_USER}:${SVC_USER}" /mnt/win98 || true
     fi
     chmod 750 /var/lib/win98-disks
 
     if [ -f /etc/systemd/system/win98-appliance.service ]; then
-      sed -i "s|XDG_RUNTIME_DIR=/run/user/[0-9]*|XDG_RUNTIME_DIR=/run/user/${WIN98_UID}|g" \
+      sed -i \
+        -e "s|^User=.*|User=${SVC_USER}|g" \
+        -e "s|^Group=.*|Group=${SVC_USER}|g" \
+        -e "s|^Environment=HOME=.*|Environment=HOME=${SVC_HOME}|g" \
+        -e "s|XDG_RUNTIME_DIR=/run/user/[0-9]*|XDG_RUNTIME_DIR=/run/user/${SVC_UID}|g" \
         /etc/systemd/system/win98-appliance.service
     fi
 
     mkdir -p /etc/sudoers.d
-    cat > /etc/sudoers.d/win98-appliance <<'SUDOEOF'
-# Strictly scoped privilege list for the unprivileged 'win98' service account
-win98 ALL=(root) NOPASSWD: \
-  /usr/local/bin/win98-ctl finish-install --no-start, \
-  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9], \
-  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \
-  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \
-  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \
-  /bin/systemctl poweroff, \
-  /bin/systemctl reboot, \
-  /bin/systemctl restart win98-appliance.service, \
-  /usr/bin/systemctl poweroff, \
-  /usr/bin/systemctl reboot, \
+    cat > /etc/sudoers.d/win98-appliance <<SUDOEOF
+# Strictly scoped privilege list for the Win98 appliance service account (${SVC_USER})
+${SVC_USER} ALL=(root) NOPASSWD: \\
+  /usr/local/bin/win98-ctl finish-install --no-start, \\
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9], \\
+  /usr/local/bin/win98-ctl finish-install --no-start --ram [0-9][0-9][0-9][0-9], \\
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \\
+  /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \\
+  /bin/systemctl poweroff, \\
+  /bin/systemctl reboot, \\
+  /bin/systemctl restart win98-appliance.service, \\
+  /usr/bin/systemctl poweroff, \\
+  /usr/bin/systemctl reboot, \\
   /usr/bin/systemctl restart win98-appliance.service
 SUDOEOF
     chmod 440 /etc/sudoers.d/win98-appliance

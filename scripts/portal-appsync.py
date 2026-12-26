@@ -26,7 +26,7 @@ import sys
 import time
 
 WIN98_C = os.environ.get("WIN98_C_MOUNT", "/mnt/win98/C")
-WIN98_HOME = os.environ.get("WIN98_DATA_DIR", "/var/lib/win98")
+WIN98_HOME = os.environ.get("WIN98_DATA_DIR") or os.path.expanduser("~") or "/var/lib/win98"
 BRIDGE_SOCK = "/run/win98-appliance/win98-bridge.sock"
 
 DESKTOP_DIRS = [

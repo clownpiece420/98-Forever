@@ -4,6 +4,7 @@ set -euo pipefail
 
 CONF="/etc/win98-appliance.conf"
 [[ -f "${CONF}" ]] && source "${CONF}"
+SVC_USER="${WIN98_USER:-win98}"
 RUN_DIR="/run/win98-appliance"
 LOG_DIR="${WIN98_LOG_DIR:-/var/log/win98-appliance}"
 
@@ -196,7 +197,8 @@ WIN98_SETUP_ISO=${STAGED_ISO}
 WIN98_DISK_SIZE=${DISK_SIZE}
 EOF
     rm -f "${DATA_DIR}/.install-win98-pending"
-    chown -R win98:win98 "${DATA_DIR}" "$(dirname "${DISK}")"
+    chown -R "${SVC_USER}:${SVC_USER}" "$(dirname "${DISK}")"
+    [[ "${DATA_DIR}" == "/var/lib/win98" ]] && chown -R "${SVC_USER}:${SVC_USER}" "${DATA_DIR}" || chown "${SVC_USER}:${SVC_USER}" "${DATA_DIR}"
     echo "=== Starting Windows 98 SE Setup Mode (TTY1 kiosk or headless noVNC) ==="
     echo "  Disk:        ${DISK} (${DISK_SIZE}, pre-staged C:\\WIN98\\ + C:\\DRIVERS\\ + C:\\SETUP98.BAT)"
     echo "  Win98 ISO:   ${STAGED_ISO} (boot 'WITHOUT CD-ROM support' -> run C:\\SETUP98)"
@@ -295,7 +297,7 @@ PY
       chmod 444 "${GOLDEN}"
       (cd "$(dirname "${DISK}")" && qemu-img create -f qcow2 -b "$(basename "${GOLDEN}")" -F qcow2 "$(basename "${DISK}")" >/dev/null)
       chmod 644 "${DISK}"
-      chown win98:win98 "${GOLDEN}" "${DISK}"
+      chown "${SVC_USER}:${SVC_USER}" "${GOLDEN}" "${DISK}"
     fi
     if [[ "${NO_START}" == "0" ]]; then
       echo "Switched to Pure-VirtIO + Stage-3 GPU mode. Starting win98-appliance.service..."
@@ -322,7 +324,7 @@ PY
     python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
       "${TMP_P9X}/win32.zip" "${WIN98_SHARED_DIR:-/var/lib/win98/shared}/patcher9x"
     cp /usr/share/win98-appliance/patcher9x/patcher9x-boot.ima "${WIN98_SHARED_DIR:-/var/lib/win98/shared}/patcher9x/"
-    chown -R win98:win98 "${WIN98_SHARED_DIR:-/var/lib/win98/shared}/patcher9x"
+    chown -R "${SVC_USER}:${SVC_USER}" "${WIN98_SHARED_DIR:-/var/lib/win98/shared}/patcher9x"
     echo "Installed MIT JHRobotics/patcher9x v${P9X_VER} (floppy auto-mounted in Setup Mode, win32 in L:\\shared\\patcher9x\\)."
     ;;
 
@@ -339,7 +341,7 @@ PY
     [[ -f "${GOLDEN}" ]] || { echo "Golden backup not found: ${GOLDEN}" >&2; exit 1; }
     sudo systemctl stop win98-appliance.service 2>/dev/null || true
     sudo rm -f "${DISK}"
-    (cd "$(dirname "${DISK}")" && sudo -u win98 qemu-img create -f qcow2 -b "$(basename "${GOLDEN}")" -F qcow2 "$(basename "${DISK}")" >/dev/null)
+    (cd "$(dirname "${DISK}")" && sudo -u "${SVC_USER}" qemu-img create -f qcow2 -b "$(basename "${GOLDEN}")" -F qcow2 "$(basename "${DISK}")" >/dev/null)
     sudo chmod 644 "${DISK}"
     echo "Reset COW disk ${DISK} cleanly from ${GOLDEN}."
     ;;
@@ -373,10 +375,10 @@ PY
     ;;
 
   sync-apps)
-    if [[ "$(id -un)" == "win98" ]]; then
-      /usr/local/bin/portal-appsync
+    if [[ "$(id -un)" == "${SVC_USER}" ]]; then
+      WIN98_DATA_DIR="${WIN98_DATA_DIR:-${HOME}}" /usr/local/bin/portal-appsync
     else
-      sudo -u win98 /usr/local/bin/portal-appsync
+      sudo -u "${SVC_USER}" WIN98_DATA_DIR="${WIN98_DATA_DIR:-/var/lib/win98}" /usr/local/bin/portal-appsync
     fi
     ;;
 

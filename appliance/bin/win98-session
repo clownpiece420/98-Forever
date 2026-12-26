@@ -28,7 +28,8 @@ WIN98_LAN_BIND="${WIN98_LAN_BIND:-auto}"
 WIN98_VNC_PORT="${WIN98_VNC_PORT:-5900}"
 WIN98_NOVNC_PORT="${WIN98_NOVNC_PORT:-6080}"
 WIN98_AUDIO_PORT="${WIN98_AUDIO_PORT:-6081}"
-WIN98_DATA_DIR="${WIN98_DATA_DIR:-/var/lib/win98}"
+WIN98_USER="${WIN98_USER:-$(id -un)}"
+WIN98_DATA_DIR="${WIN98_DATA_DIR:-${HOME:-/var/lib/win98}}"
 WIN98_DISK_DIR="${WIN98_DISK_DIR:-/var/lib/win98-disks}"
 WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE:-${WIN98_DISK_DIR}/win98.qcow2}"
 WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE:-${WIN98_DISK_DIR}/win98-golden.qcow2.bak}"
@@ -43,6 +44,7 @@ WIN98_SMB_PORT="${WIN98_SMB_PORT:-4139}"
 WIN98_HOST_CDROM="${WIN98_HOST_CDROM:-auto}"
 WIN98_DEBUG="${WIN98_DEBUG:-0}"
 WIN98_EXTRA_QEMU_ARGS="${WIN98_EXTRA_QEMU_ARGS:-}"
+export WIN98_USER WIN98_DATA_DIR WIN98_SHARED_DIR WIN98_C_MOUNT
 
 RUN_DIR="/run/win98-appliance"
 AUDIO_FIFO="${RUN_DIR}/audio.fifo"
@@ -656,7 +658,7 @@ if [[ ! -f "${WIN98_DISK_IMAGE}" ]]; then
 
    Option B — Use an existing VirtIO-ready Win98 qcow2 disk:
      sudo cp /path/to/win98.qcow2 ${WIN98_DISK_IMAGE}
-     sudo chown win98:win98 ${WIN98_DISK_IMAGE}
+     sudo chown ${WIN98_USER}:${WIN98_USER} ${WIN98_DISK_IMAGE}
      win98-ctl restart
 
  Pre-staged open-source Pure-VirtIO guest drivers ISO (if included):
