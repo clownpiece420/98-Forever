@@ -732,6 +732,8 @@ typedef struct compositor {
     int        rr_mm_w, rr_mm_h;
     double     rr_native_hz, rr_cur_hz, rr_max_hz;
     char       rr_output_name[64];
+    guint      rr_sync_timer_src;
+    uint32_t   rr_pend_w, rr_pend_h;
 
     /* EGL + GLES3 (Display/Config chosen before XCreateWindow; Context/Surface/MakeCurrent strictly Render Thread!) */
     EGLDisplay egl_dpy;
@@ -9658,6 +9660,10 @@ static bool xrandr_sync_guest_mode_mt(compositor_t *c, uint32_t gw, uint32_t gh)
 }
 
 static void xrandr_restore_native_mt(compositor_t *c) {
+    if (c->rr_sync_timer_src) {
+        g_source_remove(c->rr_sync_timer_src);
+        c->rr_sync_timer_src = 0;
+    }
     if (!c->rr_ready || !c->xdpy || c->rr_cur_mode == c->rr_native_mode) return;
     int scr = DefaultScreen(c->xdpy);
     Window root = RootWindow(c->xdpy, scr);
@@ -9665,6 +9671,48 @@ static void xrandr_restore_native_mt(compositor_t *c) {
     if (!res) return;
     (void)xrandr_apply_mode_mt(c, res, c->rr_native_mode, c->rr_native_w, c->rr_native_h, c->rr_native_hz);
     XRRFreeScreenResources(res);
+}
+
+static void xrandr_cancel_pending_sync_mt(compositor_t *c) {
+    if (c->rr_sync_timer_src) {
+        g_source_remove(c->rr_sync_timer_src);
+        c->rr_sync_timer_src = 0;
+    }
+}
+
+static gboolean on_xrandr_sync_timer_mt(gpointer user_data) {
+    compositor_t *c = (compositor_t *)user_data;
+    c->rr_sync_timer_src = 0;
+    if (c->shutting_down) return G_SOURCE_REMOVE;
+    uint32_t pw = c->rr_pend_w;
+    uint32_t ph = c->rr_pend_h;
+    if (pw >= 640u && ph >= 480u) {
+        if (!xrandr_sync_guest_mode_mt(c, pw, ph)) {
+            broadcast_wl_output_mode(c, pw, ph);
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
+/* Debounce non-native XRandR switches by 1200 ms so transient BIOS/VGA boot modes
+ * (e.g., 0.2s SeaBIOS 640x480 -> 640x400 Win98 LOGO.SYS -> 1600x1200 desktop)
+ * never blank the monitor during the Windows 98 boot logo. */
+static void xrandr_schedule_guest_mode_mt(compositor_t *c, uint32_t w, uint32_t h) {
+    xrandr_cancel_pending_sync_mt(c);
+    if (w < 640u || h < 480u) return;
+
+    if (c->rr_ready && c->sync_host_mode && c->fullscreen) {
+        if (w == c->rr_native_w && h == c->rr_native_h) {
+            if (c->rr_cur_mode != c->rr_native_mode) {
+                if (xrandr_sync_guest_mode_mt(c, w, h)) return;
+            }
+        } else if (w != c->rr_cur_w || h != c->rr_cur_h) {
+            c->rr_pend_w = w;
+            c->rr_pend_h = h;
+            c->rr_sync_timer_src = g_timeout_add(1200, on_xrandr_sync_timer_mt, c);
+        }
+    }
+    broadcast_wl_output_mode(c, w, h);
 }
 
 /* 1-shot 20 ms settle re-snapshot on NVIDIA 550 (!has_explicit_sync): QEMU's
@@ -9805,11 +9853,7 @@ static void on_listener_method(GDBusConnection *conn, const gchar *sender,
             c->render_dirty     = true;
             pthread_cond_signal(&c->cond);
             pthread_mutex_unlock(&c->lock);
-            if (w >= 640u && h >= 480u) {
-                if (!xrandr_sync_guest_mode_mt(c, w, h)) {
-                    broadcast_wl_output_mode(c, w, h);
-                }
-            }
+            xrandr_schedule_guest_mode_mt(c, w, h);
             if (c->cursor_has_shape && (c->cursor_scaled_gw != w || c->cursor_scaled_gh != h)) {
                 rebuild_x11_cursor_mt(c);
             }
@@ -9870,11 +9914,7 @@ static void on_listener_method(GDBusConnection *conn, const gchar *sender,
             c->render_dirty     = true;
             pthread_cond_signal(&c->cond);
             pthread_mutex_unlock(&c->lock);
-            if (w >= 640u && h >= 480u) {
-                if (!xrandr_sync_guest_mode_mt(c, w, h)) {
-                    broadcast_wl_output_mode(c, w, h);
-                }
-            }
+            xrandr_schedule_guest_mode_mt(c, w, h);
             if (c->cursor_has_shape && (c->cursor_scaled_gw != w || c->cursor_scaled_gh != h)) {
                 rebuild_x11_cursor_mt(c);
             }
@@ -9900,6 +9940,7 @@ static void on_listener_method(GDBusConnection *conn, const gchar *sender,
         pending_win98_dmabuf_clear(&c->pending_w98_dmabuf);
         c->pending_w98_disable = true;
         pthread_mutex_unlock(&c->lock);
+        xrandr_cancel_pending_sync_mt(c);
         stage_pixman_rect(c, 0, 0, (int)w, (int)h, stride, data, len, true);
         if (v_data) g_variant_unref(v_data);
         g_dbus_method_invocation_return_value(inv, NULL);
@@ -9928,6 +9969,7 @@ static void on_listener_method(GDBusConnection *conn, const gchar *sender,
         c->render_dirty = true;
         pthread_cond_signal(&c->cond);
         pthread_mutex_unlock(&c->lock);
+        xrandr_cancel_pending_sync_mt(c);
         apply_active_host_cursor_mt(c);
         g_dbus_method_invocation_return_value(inv, NULL);
         return;

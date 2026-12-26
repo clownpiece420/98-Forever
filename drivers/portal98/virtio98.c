@@ -794,11 +794,58 @@ static void launch_bg(const char *exe, const char *cwd) {
 }
 
 static void set_msdos_bootdelay_zero(void) {
-    DWORD attrs = GetFileAttributesA("C:\\MSDOS.SYS");
-    if (attrs == 0xFFFFFFFFu) return;
-    SetFileAttributesA("C:\\MSDOS.SYS", FILE_ATTRIBUTE_NORMAL);
-    WritePrivateProfileStringA("Options", "BootDelay", "0", "C:\\MSDOS.SYS");
-    SetFileAttributesA("C:\\MSDOS.SYS", attrs);
+    const char *path = "C:\\MSDOS.SYS";
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == 0xFFFFFFFFu || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+
+    HANDLE hr = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (hr == INVALID_HANDLE_VALUE) return;
+    DWORD fsz = GetFileSize(hr, NULL);
+    if (fsz == 0 || fsz > 32768u) {
+        CloseHandle(hr);
+        return;
+    }
+    char *buf = (char *)VirtualAlloc(NULL, fsz + 32u, MEM_COMMIT, PAGE_READWRITE);
+    if (!buf) {
+        CloseHandle(hr);
+        return;
+    }
+    DWORD br = 0;
+    int read_ok = ReadFile(hr, buf, fsz, &br, NULL) && (br == fsz);
+    CloseHandle(hr);
+    if (!read_ok) {
+        VirtualFree(buf, 0, MEM_RELEASE);
+        return;
+    }
+    buf[fsz] = '\0';
+
+    if (!s_contains_ci(buf, "BootDelay=")) {
+        const char *pos = NULL;
+        for (DWORD i = 0; i + 9u <= fsz; i++) {
+            if (s_starts_ci(buf + i, "[Options]")) {
+                pos = buf + i;
+                while (*pos && *pos != '\n') pos++;
+                if (*pos == '\n') pos++;
+                break;
+            }
+        }
+        if (pos) {
+            const char *ins = "BootDelay=0\r\n";
+            DWORD head = (DWORD)(pos - buf);
+            SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
+            HANDLE hw = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+            if (hw != INVALID_HANDLE_VALUE) {
+                DWORD bw = 0;
+                WriteFile(hw, buf, head, &bw, NULL);
+                WriteFile(hw, ins, (DWORD)s_len(ins), &bw, NULL);
+                WriteFile(hw, pos, fsz - head, &bw, NULL);
+                SetEndOfFile(hw);
+                CloseHandle(hw);
+            }
+            SetFileAttributesA(path, attrs);
+        }
+    }
+    VirtualFree(buf, 0, MEM_RELEASE);
 }
 
 /*
@@ -926,8 +973,10 @@ static void do_install_tools(HWND hwnd) {
         CopyFileA(selfPath, "C:\\TOOLS\\VIRTIO98.EXE", FALSE);
     }
 
-    /* Register HKLM\...\Run auto-start keys */
+    /* Register HKLM\...\RunServices (pre-Explorer for L:\ & win98-fuse) & Run keys */
+    const char *runSvcKey = "Software\\Microsoft\\Windows\\CurrentVersion\\RunServices";
     const char *runKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    reg_set_sz(HKEY_LOCAL_MACHINE, runSvcKey, "Win98Bridge", "C:\\TOOLS\\WIN98BRG.EXE");
     reg_set_sz(HKEY_LOCAL_MACHINE, runKey, "Win98Bridge", "C:\\TOOLS\\WIN98BRG.EXE");
     reg_set_sz(HKEY_LOCAL_MACHINE, runKey, "Win98Tray",   "C:\\TOOLS\\TRAY98.EXE");
     reg_set_sz(HKEY_LOCAL_MACHINE, runKey, "HostGPU",     "C:\\WINDOWS\\SYSTEM\\HOSTGPU.EXE");

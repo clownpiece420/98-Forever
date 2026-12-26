@@ -239,11 +239,17 @@ case "$1" in
              /var/lib/win98/Pictures \
              /var/lib/win98/Desktop \
              /var/lib/win98-disks/isos \
-             /mnt/win98/C \
+             /mnt/win98 \
              /var/log/win98-appliance \
              /run/win98-appliance \
              /usr/share/win98-appliance
-    chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /mnt/win98/C /var/log/win98-appliance
+    chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /var/log/win98-appliance
+    if ! grep -qs ' /mnt/win98/C ' /proc/mounts; then
+      mkdir -p /mnt/win98/C
+      chown win98:win98 /mnt/win98 /mnt/win98/C
+    else
+      chown win98:win98 /mnt/win98 || true
+    fi
     chmod 750 /var/lib/win98-disks
 
     if [ -f /etc/systemd/system/win98-appliance.service ]; then

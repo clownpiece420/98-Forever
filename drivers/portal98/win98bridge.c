@@ -30,6 +30,9 @@
 #ifndef DBT_DEVICEARRIVAL
 #define DBT_DEVICEARRIVAL 0x8000
 #endif
+#ifndef DBT_DEVNODES_CHANGED
+#define DBT_DEVNODES_CHANGED 0x0007
+#endif
 #ifndef DBT_DEVTYP_VOLUME
 #define DBT_DEVTYP_VOLUME 0x00000002
 #endif
@@ -218,17 +221,10 @@ static int ensure_l_drive_mounted(void) {
     CloseHandle(hIfs);
 
     if (err == 0 || err == ERROR_ALREADY_ASSIGNED) {
-        MY_DEV_BROADCAST_VOLUME dbv;
-        DWORD res = 0;
         g_l_mounted = 1;
-        /* Notify Win98 Explorer / My Computer immediately! */
+        /* Notify Win98 Explorer / My Computer asynchronously (never stall boot!) */
         SHChangeNotify(SHCNE_DRIVEADD, SHCNF_PATH, "L:\\", NULL);
-        m_zero(&dbv, sizeof(dbv));
-        dbv.dbcv_size       = sizeof(dbv);
-        dbv.dbcv_devicetype = DBT_DEVTYP_VOLUME;
-        dbv.dbcv_unitmask   = (1u << ('L' - 'A'));
-        SendMessageTimeoutA(HWND_BROADCAST, WM_DEVICECHANGE, DBT_DEVICEARRIVAL,
-                            (LPARAM)&dbv, SMTO_ABORTIFHUNG, 500, &res);
+        PostMessageA(HWND_BROADCAST, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0);
         return 1;
     }
     return 0;
@@ -779,7 +775,12 @@ static void ensure_registry_setup(void) {
     const char *open_cmd = "\"C:\\TOOLS\\PORTALOP.EXE\" \"%1\"";
     size_t i;
 
-    /* 1) Auto-start win98bridge.exe & tray98.exe on every Win98 SE boot */
+    /* 1) Auto-start win98bridge.exe early via RunServices (pre-Explorer so L:\ &
+     *    win98-fuse are live BEFORE desktop appears!) + Run fallback, and tray98 via Run */
+    reg_set_sz(HKEY_LOCAL_MACHINE,
+               "Software\\Microsoft\\Windows\\CurrentVersion\\RunServices",
+               "Win98Bridge",
+               "C:\\TOOLS\\WIN98BRG.EXE");
     reg_set_sz(HKEY_LOCAL_MACHINE,
                "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                "Win98Bridge",
@@ -788,8 +789,10 @@ static void ensure_registry_setup(void) {
                "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                "Win98Tray",
                "C:\\TOOLS\\TRAY98.EXE");
-    /* Launch tray98.exe right away if installed (single-instance mutex deduplicates cleanly) */
-    if (GetFileAttributesA("C:\\TOOLS\\TRAY98.EXE") != 0xFFFFFFFFu) {
+    /* Launch tray98.exe right away only if Explorer's taskbar already exists
+     * (when started pre-Explorer via RunServices, HKLM\...\Run launches tray98 once desktop is up). */
+    if (FindWindowA("Shell_TrayWnd", NULL) != NULL &&
+        GetFileAttributesA("C:\\TOOLS\\TRAY98.EXE") != 0xFFFFFFFFu) {
         STARTUPINFOA si;
         PROCESS_INFORMATION pi;
         m_zero(&si, sizeof(si));
@@ -850,15 +853,16 @@ void __stdcall WinMainCRTStartup(void) {
     }
 
     register_service_process();
-    ensure_registry_setup();
     for (i = 0; i < BRIDGE_MAX_HANDLES; i++)
         g_handles[i] = INVALID_HANDLE_VALUE;
 
-    /* Mount L:\ -> \\VIOFS\LINUX right at startup (retry briefly if IFSMGR still warming up) */
-    for (try_mount = 0; try_mount < 5; try_mount++) {
+    /* Mount L:\ -> \\VIOFS\LINUX IMMEDIATELY at startup (before registry setup / Explorer!) */
+    for (try_mount = 0; try_mount < 10; try_mount++) {
         if (ensure_l_drive_mounted()) break;
-        Sleep(400);
+        Sleep(100);
     }
+
+    ensure_registry_setup();
 
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
@@ -870,7 +874,7 @@ void __stdcall WinMainCRTStartup(void) {
         if (!g_l_mounted) ensure_l_drive_mounted();
 
         s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (s == INVALID_SOCKET) { Sleep(1000); continue; }
+        if (s == INVALID_SOCKET) { Sleep(250); continue; }
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&opt, sizeof(opt));
 
         m_zero(&sa, sizeof(sa));
@@ -880,7 +884,7 @@ void __stdcall WinMainCRTStartup(void) {
 
         if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
             closesocket(s);
-            Sleep(1000);
+            Sleep(250);
             continue;
         }
 
