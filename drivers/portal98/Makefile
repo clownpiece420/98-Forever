@@ -16,7 +16,7 @@ libwin98_nv550_sync.so: nv550_sync_shim.c
 libVkLayer_win98_nv550_sync.so: vk_nv550_sync_layer.c
 	$(CC) -O2 -Wall -Wextra -shared -fPIC -fvisibility=hidden -o $@ vk_nv550_sync_layer.c -lpthread
 
-portal-hostd: portal_hostd.c xwm_clipboard.c xwm_clipboard.h portal_proto.h stage3_ipc.h
+portal-hostd: portal_hostd.c xwm_clipboard.c xwm_clipboard.h portal_proto.h stage3_ipc.h viotime_host.h
 	$(CC) -O2 -Wall -Wextra -o $@ portal_hostd.c xwm_clipboard.c -lX11 -lXext -lXtst -lXfixes -lpng -lz -ldl
 
 portal98.exe: portal98.c portal_proto.h stage3_ipc.h
@@ -39,7 +39,7 @@ win98-fuse: win98_fuse.c bridge_proto.h
 
 compositor: win98-compositor
 
-win98-compositor: win98_compositor.c wl_syncobj_merger.c wl_syncobj_merger.h wl_seat_cursor_cache.c wl_seat_cursor_cache.h stage3_ipc.h
+win98-compositor: win98_compositor.c wl_syncobj_merger.c wl_syncobj_merger.h wl_seat_cursor_cache.c wl_seat_cursor_cache.h stage3_ipc.h viotime_host.h
 	WL_PROTO=$$(pkg-config --variable=pkgdatadir wayland-protocols) && \
 	wayland-scanner server-header "$$WL_PROTO/stable/xdg-shell/xdg-shell.xml" xdg-shell-server-protocol.h && \
 	wayland-scanner private-code  "$$WL_PROTO/stable/xdg-shell/xdg-shell.xml" xdg-shell-protocol.c && \

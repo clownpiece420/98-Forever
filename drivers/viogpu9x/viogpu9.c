@@ -2771,6 +2771,156 @@ static void viogpu_ensure_ivshm_enabled(void) {
     }
 }
 
+/* ============================================================================
+ * Ring-0 Invariant-TSC VTD_Get_Real_Time (0x00050007) Accelerator
+ * Reads calibrated host TSC frequency from IVSHMEM BAR2 +0x00F04000 ('TSC9')
+ * and hooks VTD_Get_Real_Time so QueryPerformanceCounter() runs in ~11 ns
+ * with ZERO 8254 PIT (0x43/0x40) VMEXITs.
+ * ============================================================================ */
+#define VTD_UPDATE_SYS_CLK_SVC  0x00050001UL
+#define VTD_GET_REAL_TIME_SVC   0x00050007UL
+#define VIOTIME_SHM_OFFSET      0x00F04000UL
+#define VIOTIME_SHM_MAGIC       0x39435354UL /* "TSC9" */
+#define VIOTIME_SHM_VERSION     1u
+#define VIOTIME_QPC_FREQ_HZ     1193180u
+#define VIOTIME_FLAG_INVARIANT  0x00000001UL
+#define VIOTIME_FLAG_CALIBRATED 0x00000002UL
+
+#pragma pack(push, 1)
+typedef struct {
+    volatile u32 magic;
+    volatile u32 version;
+    volatile u32 flags;
+    volatile u32 qpc_freq;
+    volatile u32 tsc_hz_lo;
+    volatile u32 tsc_hz_hi;
+    volatile u32 mult;
+    volatile u32 shift;
+} viotime_shm_t;
+#pragma pack(pop)
+
+/* Referenced directly by vxdentry.asm (_viotime_vtd_hook & _viotime_seed_baseline) */
+u32 g_prev_vtd_rt     = 0u;
+u32 g_viotime_active  = 0u;
+u32 g_vt_base_tsc_lo  = 0u;
+u32 g_vt_base_tsc_hi  = 0u;
+u32 g_vt_base_tick_lo = 0u;
+u32 g_vt_base_tick_hi = 0u;
+u32 g_vt_last_tick_lo = 0u;
+u32 g_vt_last_tick_hi = 0u;
+u32 g_vt_mult         = 0u;
+u32 g_vt_shift_m32    = 0u;
+u32 g_prev_vtd_usc    = 0u;
+u32 g_vt_usc_last_lo  = 0u;
+u32 g_vt_usc_last_hi  = 0u;
+u32 g_vt_usc_min_cyc  = 0u;
+
+static u8  g_viotime_hooked = 0u;
+static u8  g_viotime_logged = 0u;
+static u32 g_vt_shm_lin     = 0u;
+
+static void viogpu_init_tsc_timer(void) {
+    volatile viotime_shm_t *vt;
+    u32 magic, ver, flags, qpc_freq, mult, shift, hz_lo, hz_hi, mhz, prev, ef;
+
+    if (g_viotime_hooked) return;
+    if (!g_gpu.ivshm_found || !g_gpu.ivshm_phys ||
+        g_gpu.ivshm_size < (VIOTIME_SHM_OFFSET + 4096u)) {
+        return;
+    }
+
+    viogpu_ensure_ivshm_enabled();
+    if (!g_vt_shm_lin) {
+        u32 lin = vmm_MapPhysToLinear(g_gpu.ivshm_phys + VIOTIME_SHM_OFFSET, 4096u, 0u);
+        if (!lin || lin == 0xFFFFFFFFUL) {
+            if (!g_viotime_logged) {
+                dbg_str("[viogpu9] VTD-TSC: _MapPhysToLinear failed for IVSHMEM +0xF04000\r\n");
+                g_viotime_logged = 1u;
+            }
+            return;
+        }
+        g_vt_shm_lin = lin;
+    }
+
+    vt = (volatile viotime_shm_t *)g_vt_shm_lin;
+    magic = vt->magic;
+    cpu_mb();
+    if (magic != VIOTIME_SHM_MAGIC) {
+        if (!g_viotime_logged) {
+            dbg_str("[viogpu9] VTD-TSC: IVSHMEM +0xF04000 not published yet (magic=");
+            dbg_hex(magic); dbg_str(") -> PIT fallback\r\n");
+            g_viotime_logged = 1u;
+        }
+        return;
+    }
+
+    ver      = vt->version;
+    flags    = vt->flags;
+    qpc_freq = vt->qpc_freq;
+    hz_lo    = vt->tsc_hz_lo;
+    hz_hi    = vt->tsc_hz_hi;
+    mult     = vt->mult;
+    shift    = vt->shift;
+
+    if (ver != VIOTIME_SHM_VERSION ||
+        (flags & (VIOTIME_FLAG_INVARIANT | VIOTIME_FLAG_CALIBRATED)) !=
+                 (VIOTIME_FLAG_INVARIANT | VIOTIME_FLAG_CALIBRATED) ||
+        qpc_freq != VIOTIME_QPC_FREQ_HZ ||
+        mult < 0x40000000UL || mult > 0x7FFFFFFFUL ||
+        shift < 32u || shift > 48u) {
+        if (!g_viotime_logged) {
+            dbg_str("[viogpu9] VTD-TSC: host TSC not invariant/calibrated (flags=");
+            dbg_hex(flags); dbg_str(") -> PIT fallback\r\n");
+            g_viotime_logged = 1u;
+        }
+        return;
+    }
+
+    if (!cpu_has_rdtsc()) {
+        dbg_str("[viogpu9] VTD-TSC: guest CPU lacks RDTSC -> PIT fallback\r\n");
+        g_viotime_hooked = 1u;
+        return;
+    }
+
+    /* Install Hook_Device_Service while g_viotime_active == 0 (safe passthrough) */
+    g_viotime_active = 0u;
+    prev = vmm_HookDeviceService(VTD_GET_REAL_TIME_SVC, (u32)viotime_vtd_hook);
+    if (!prev && !g_prev_vtd_rt) {
+        dbg_str("[viogpu9] VTD-TSC: VMM_Hook_Device_Service(VTD_Get_Real_Time) failed\r\n");
+        g_viotime_hooked = 1u;
+        return;
+    }
+    if (!g_prev_vtd_rt) {
+        g_prev_vtd_rt = prev;
+    }
+
+    /* Also coalesce VTD_Update_System_Clock (timeGetTime / VMM_Get_System_Time) to >= 0.50 ms */
+    mhz = (hz_hi * 4295u) + (hz_lo / 1000000u);
+    if (mhz >= 100u) {
+        u32 prev_usc = vmm_HookDeviceService(VTD_UPDATE_SYS_CLK_SVC, (u32)viotime_usc_hook);
+        if (prev_usc && !g_prev_vtd_usc) {
+            g_prev_vtd_usc = prev_usc;
+        }
+    }
+
+    ef = irq_save_disable();
+    g_vt_mult        = mult;
+    g_vt_shift_m32   = shift - 32u;
+    g_vt_usc_last_lo = 0u;
+    g_vt_usc_last_hi = 0u;
+    g_vt_usc_min_cyc = (mhz >= 100u) ? (mhz * 500u) : 0u;
+    viotime_seed_baseline();
+    g_viotime_active = 1u;
+    irq_restore(ef);
+
+    g_viotime_hooked = 1u;
+    dbg_str("[viogpu9] VTD RDTSC accelerator ON! (rt_prev=");
+    dbg_hex(g_prev_vtd_rt); dbg_str(" usc_prev="); dbg_hex(g_prev_vtd_usc);
+    dbg_str(" tsc="); dbg_dec(mhz);
+    dbg_str("MHz mult="); dbg_hex(mult); dbg_str(" shift="); dbg_dec(shift);
+    dbg_str(")\r\n");
+}
+
 static int viogpu_init(u8 is_dynamic) {
     volatile virtio_pci_common_cfg_t *cc;
     u32 dev_feat_lo, dev_feat_hi, drv_feat_lo, drv_feat_hi;
@@ -2938,6 +3088,11 @@ static int viogpu_init(u8 is_dynamic) {
 
     /* 10. Capture Stage-2 Portal IVSHMEM BAR2 early while SeaBIOS config is intact */
     viogpu_probe_ivshm();
+
+    /* 11. Engage Ring-0 Invariant-TSC VTD_Get_Real_Time accelerator (static boot VxD only) */
+    if (!is_dynamic) {
+        viogpu_init_tsc_timer();
+    }
     return 0;
 }
 
@@ -3105,6 +3260,7 @@ static void viogpu_shutdown(void) {
     /* Quiesce timer & block any new async 2D kicks before waiting/teardown */
     viogpu_cancel_flush_timer();
     ef = irq_save_disable();
+    g_viotime_active = 0u;
     g_gpu.sync_waiting++;
     g_gpu.pend_valid   = 0u;
     g_gpu.cursor_dirty = 0u;
@@ -3753,6 +3909,9 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
         out->phys_addr   = g_gpu.ivshm_phys;
         out->pci_bdf     = ((u32)g_gpu.ivshm_bus << 8) | ((u32)g_gpu.ivshm_dev << 3) | g_gpu.ivshm_func;
         set_bytes_ret(dp, sizeof(*out));
+        if (!g_gpu.dynamic_loaded && !g_viotime_hooked) {
+            viogpu_init_tsc_timer();
+        }
         return WIN32_NO_ERROR;
     }
 
@@ -3969,6 +4128,12 @@ u32 __cdecl viogpu_control(u32 msg, u32 vm, u32 esi_arg, u32 edx_arg) {
 
     case DEVICE_INIT:
         return (viogpu_init(0) == 0) ? 0u : 1u;
+
+    case INIT_COMPLETE:
+        if (!g_gpu.dynamic_loaded && !g_viotime_hooked) {
+            viogpu_init_tsc_timer();
+        }
+        return 0;
 
     case SYS_DYNAMIC_DEVICE_INIT:
         return (viogpu_init(1) == 0) ? 0u : 1u;

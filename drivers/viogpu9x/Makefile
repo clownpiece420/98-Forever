@@ -11,7 +11,7 @@ MINGW    := i686-w64-mingw32-gcc
 
 export WATCOM
 
-WCC386_FLAGS := -3s -ecc -s -zl -zld -os -wx -zq -bt=nt -mf -zp1
+WCC386_FLAGS := -3s -ecc -s -zl -zld -zc -os -wx -zq -bt=nt -mf -zp1
 WCC16_FLAGS  := -3 -bd -ms -zu -s -zl -zld -os -wx -zq -bt=windows -zp1
 
 .PHONY: all clean inspect

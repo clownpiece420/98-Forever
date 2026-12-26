@@ -83,6 +83,7 @@
 #include "pointer-constraints-unstable-v1-server-protocol.h"
 
 #include "stage3_ipc.h"
+#include "viotime_host.h"
 #include "wl_syncobj_merger.h"
 #include "wl_seat_cursor_cache.h"
 
@@ -12804,11 +12805,11 @@ static void init_stage3_shm(compositor_t *c) {
     if (fd < 0) return;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < (size_t)(VMMOUS_SHM_OFFSET + 4096u)) {
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < (size_t)(VIOTIME_SHM_OFFSET + 4096u)) {
         close(fd);
         return;
     }
-    void *p = mmap(NULL, 8192u, prot, MAP_SHARED, fd, (off_t)STAGE3_SHM_OFFSET);
+    void *p = mmap(NULL, 12288u, prot, MAP_SHARED, fd, (off_t)STAGE3_SHM_OFFSET);
     if (p == MAP_FAILED) {
         close(fd);
         return;
@@ -12831,15 +12832,16 @@ static void init_stage3_shm(compositor_t *c) {
         __atomic_store_n(&c->vmmous_shm->version,    VMMOUS_SHM_VERSION, __ATOMIC_RELAXED);
         __atomic_store_n(&c->vmmous_shm->rel_active, 0u,                 __ATOMIC_RELAXED);
         __atomic_store_n(&c->vmmous_shm->magic,      VMMOUS_SHM_MAGIC,   __ATOMIC_RELEASE);
+        viotime_publish_shm((volatile viotime_shm_t *)((uint8_t *)p + 8192u), "win98-compositor");
         if (locked) {
             flock(fd, LOCK_UN);
         }
     }
     close(fd);
-    fprintf(stderr, "[win98-compositor] Mapped Stage-3 IVSHMEM v%u live-rect (+0x%X, %s) & raw-FPS mouse (+0x%X) pages (%s)\n",
+    fprintf(stderr, "[win98-compositor] Mapped Stage-3 IVSHMEM v%u live-rect (+0x%X, %s), raw-FPS mouse (+0x%X) & TSC (+0x%X) pages (%s)\n",
             (unsigned)STAGE3_SHM_VERSION, (unsigned)STAGE3_SHM_OFFSET,
             c->s3_shm_writable ? "RW-init/RO-runtime" : "RO",
-            (unsigned)VMMOUS_SHM_OFFSET, path);
+            (unsigned)VMMOUS_SHM_OFFSET, (unsigned)VIOTIME_SHM_OFFSET, path);
 }
 
 int main(int argc, char **argv) {

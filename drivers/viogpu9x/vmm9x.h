@@ -136,6 +136,7 @@ extern u32  __cdecl vmm_PageCommitPhys(u32 LinPgNum, u32 nPages, u32 PhysPgNum, 
 extern u32  __cdecl vmm_GetSystemTime(void);
 extern u32  __cdecl vmm_GetVmmReenterCount(void);
 extern u32  __cdecl vmm_GetDDB(u32 dev_id, const char *name8);
+extern u32  __cdecl vmm_HookDeviceService(u32 svc_id, u32 hook_proc);
 extern u32  __cdecl vmm_SetGlobalTimeOut(u32 ms, u32 refdata, u32 callback);
 extern void __cdecl vmm_CancelTimeOut(u32 handle);
 extern void __cdecl viogpu_flush_timer_cb(void);
@@ -146,6 +147,10 @@ extern void __cdecl vpicd_PhysicallyUnmask(u32 irq_handle);
 extern void __cdecl vpicd_ForceDefaultBehavior(u32 irq_handle);
 extern void __cdecl viogpu_hw_irq_cb(void);
 extern u32  __cdecl vdd_RegisterMiniVdd(void);
+extern u32  __cdecl cpu_has_rdtsc(void);
+extern void __cdecl viotime_seed_baseline(void);
+extern void __cdecl viotime_vtd_hook(void);
+extern void __cdecl viotime_usc_hook(void);
 
 extern void __cdecl io_outb(u16 port, u8 val);
 extern u8   __cdecl io_inb(u16 port);

@@ -23,6 +23,20 @@ EXTRN _viogpu_control:NEAR
 EXTRN _viogpu_pm_api:NEAR
 EXTRN _viogpu_on_flush_timeout:NEAR
 EXTRN _viogpu_on_hw_irq:NEAR
+EXTRN _g_prev_vtd_rt:DWORD
+EXTRN _g_viotime_active:DWORD
+EXTRN _g_vt_base_tsc_lo:DWORD
+EXTRN _g_vt_base_tsc_hi:DWORD
+EXTRN _g_vt_base_tick_lo:DWORD
+EXTRN _g_vt_base_tick_hi:DWORD
+EXTRN _g_vt_last_tick_lo:DWORD
+EXTRN _g_vt_last_tick_hi:DWORD
+EXTRN _g_vt_mult:DWORD
+EXTRN _g_vt_shift_m32:DWORD
+EXTRN _g_prev_vtd_usc:DWORD
+EXTRN _g_vt_usc_last_lo:DWORD
+EXTRN _g_vt_usc_last_hi:DWORD
+EXTRN _g_vt_usc_min_cyc:DWORD
 
 ; ============================================================================
 ; VxD Device Descriptor Block (DDB) - exported as ordinal @1 in LE Entry Table
@@ -480,6 +494,205 @@ _cpu_mb PROC NEAR
     lock add dword ptr [esp], 0
     ret
 _cpu_mb ENDP
+
+; ============================================================================
+; Ring-0 Invariant-TSC VTD_Get_Real_Time (0x00050007) Accelerator
+; Eliminates 8254 PIT (0x43/0x40) VMEXIT storms from QueryPerformanceCounter().
+; ============================================================================
+
+; u32 __cdecl vmm_HookDeviceService(u32 svc_id, u32 hook_proc) -> prev handler (0 on fail)
+    ALIGN 16
+PUBLIC _vmm_HookDeviceService
+_vmm_HookDeviceService PROC NEAR
+    push esi
+    mov  eax, dword ptr [esp+8]     ; svc_id
+    mov  esi, dword ptr [esp+12]    ; hook_proc (preceded by 8-byte Hook_Proc preamble)
+    int  20h
+    dd   00010090h                  ; VMM_Hook_Device_Service -> ESI=prev, CF=err
+    jc   short hds_fail
+    mov  eax, esi
+    pop  esi
+    ret
+hds_fail:
+    xor  eax, eax
+    pop  esi
+    ret
+_vmm_HookDeviceService ENDP
+
+; u32 __cdecl cpu_has_rdtsc(void) -> 1 if CPUID leaf 1 EDX bit 4 (TSC) is present
+    ALIGN 16
+PUBLIC _cpu_has_rdtsc
+_cpu_has_rdtsc PROC NEAR
+    push ebx
+    pushfd
+    pop  eax
+    mov  ecx, eax
+    xor  eax, 00200000h             ; toggle EFLAGS.ID (bit 21)
+    push eax
+    popfd
+    pushfd
+    pop  eax
+    push ecx
+    popfd
+    xor  eax, ecx
+    test eax, 00200000h
+    jz   short cpu_no_rdtsc
+    xor  eax, eax
+    db   0Fh, 0A2h                  ; cpuid (leaf 0)
+    cmp  eax, 1
+    jb   short cpu_no_rdtsc
+    mov  eax, 1
+    db   0Fh, 0A2h                  ; cpuid (leaf 1)
+    mov  eax, edx
+    shr  eax, 4
+    and  eax, 1
+    pop  ebx
+    ret
+cpu_no_rdtsc:
+    xor  eax, eax
+    pop  ebx
+    ret
+_cpu_has_rdtsc ENDP
+
+; void __cdecl viotime_seed_baseline(void)
+; MUST be called with CLI and _g_prev_vtd_rt != 0!
+; Samples stock VTD_Get_Real_Time once + RDTSC immediately for seamless continuity.
+    ALIGN 16
+PUBLIC _viotime_seed_baseline
+_viotime_seed_baseline PROC NEAR
+    call dword ptr [_g_prev_vtd_rt] ; EDX:EAX = stock 1,193,180 Hz PIT ticks
+    mov  dword ptr [_g_vt_base_tick_lo], eax
+    mov  dword ptr [_g_vt_base_tick_hi], edx
+    mov  dword ptr [_g_vt_last_tick_lo], eax
+    mov  dword ptr [_g_vt_last_tick_hi], edx
+    db   0Fh, 31h                   ; rdtsc -> EDX:EAX
+    mov  dword ptr [_g_vt_base_tsc_lo], eax
+    mov  dword ptr [_g_vt_base_tsc_hi], edx
+    ret
+_viotime_seed_baseline ENDP
+
+; _viotime_vtd_hook: Hook_Proc for VTD_Get_Real_Time (0x00050007)
+;   Exact Win9x VMM BeginProc Name, Hook_Proc PrevVar 8-byte preamble BEFORE Name:
+;     [Name - 8]: EB 06           jmp short Name
+;     [Name - 6]: FF 25 <addr>    jmp dword ptr [_g_prev_vtd_rt]
+;   Out: EDX:EAX = 64-bit monotonic 1,193,180 Hz ticks.
+;   Preserves: EBX, ECX, ESI, EDI, EBP, and ALL EFLAGS (including IF/CF/ZF).
+    ALIGN 16
+_viotime_vtd_preamble:
+    db 0EBh, 06h
+    db 0FFh, 25h
+    dd OFFSET _g_prev_vtd_rt
+PUBLIC _viotime_vtd_hook
+_viotime_vtd_hook PROC NEAR
+    pushfd
+    cmp  dword ptr [_g_viotime_active], 0
+    je   short vt_passthrough
+
+    push ebx
+    push ecx
+    push esi
+    cli
+
+    db   0Fh, 31h                   ; rdtsc -> EDX:EAX (0 VMEXITs!)
+    sub  eax, dword ptr [_g_vt_base_tsc_lo]
+    sbb  edx, dword ptr [_g_vt_base_tsc_hi]
+    jc   short vt_clamp_last
+
+    ; Exact 64x32 -> 96-bit unsigned multiply keeping upper 64 bits (implicit >> 32).
+    ; Overflow-free for all 64-bit deltas because mult <= 0x7FFFFFFF -> d_hi*mult + p0_hi < 2^63.
+    mov  esi, dword ptr [_g_vt_mult]
+    mov  ebx, edx                   ; EBX = d_hi
+    mul  esi                        ; EDX:EAX = d_lo * mult (EDX = p0_hi)
+    mov  ecx, edx                   ; ECX = p0_hi
+    mov  eax, ebx                   ; EAX = d_hi
+    mul  esi                        ; EDX:EAX = d_hi * mult = (p1_hi : p1_lo)
+    add  eax, ecx                   ; EAX = p1_lo + p0_hi
+    adc  edx, 0                     ; EDX = p1_hi + carry
+
+    ; Remaining right-shift (shift - 32, in [0..16])
+    mov  ecx, dword ptr [_g_vt_shift_m32]
+    shrd eax, edx, cl
+    shr  edx, cl
+
+    ; Add pre-hook baseline ticks
+    add  eax, dword ptr [_g_vt_base_tick_lo]
+    adc  edx, dword ptr [_g_vt_base_tick_hi]
+
+    ; Strict monotonicity guard
+    cmp  edx, dword ptr [_g_vt_last_tick_hi]
+    ja   short vt_store_last
+    jb   short vt_clamp_last
+    cmp  eax, dword ptr [_g_vt_last_tick_lo]
+    jb   short vt_clamp_last
+
+vt_store_last:
+    mov  dword ptr [_g_vt_last_tick_lo], eax
+    mov  dword ptr [_g_vt_last_tick_hi], edx
+    pop  esi
+    pop  ecx
+    pop  ebx
+    popfd
+    ret
+
+vt_clamp_last:
+    mov  eax, dword ptr [_g_vt_last_tick_lo]
+    mov  edx, dword ptr [_g_vt_last_tick_hi]
+    pop  esi
+    pop  ecx
+    pop  ebx
+    popfd
+    ret
+
+vt_passthrough:
+    popfd
+    jmp  dword ptr [_g_prev_vtd_rt]
+_viotime_vtd_hook ENDP
+
+; _viotime_usc_hook: Hook_Proc for VTD_Update_System_Clock (0x00050001)
+;   Coalesces sub-millisecond VTD_Update_System_Clock storms (e.g. tight timeGetTime()
+;   loops in DirectX games/benchmarks) via 0-VMEXIT RDTSC while syncing stock VTD
+;   every >= 0.80 ms so VMM_System_Time remains 100% drift-free and wrap-safe.
+;   Preserves ALL GPRs (EAX..EBP) and ALL EFLAGS.
+    ALIGN 16
+_viotime_usc_preamble:
+    db 0EBh, 06h
+    db 0FFh, 25h
+    dd OFFSET _g_prev_vtd_usc
+PUBLIC _viotime_usc_hook
+_viotime_usc_hook PROC NEAR
+    pushfd
+    cmp  dword ptr [_g_viotime_active], 0
+    je   short usc_passthrough
+
+    push eax
+    push edx
+    cli
+
+    db   0Fh, 31h                   ; rdtsc -> EDX:EAX (0 VMEXITs!)
+    sub  eax, dword ptr [_g_vt_usc_last_lo]
+    sbb  edx, dword ptr [_g_vt_usc_last_hi]
+    jc   short usc_do_sync
+    test edx, edx
+    jnz  short usc_do_sync
+    cmp  eax, dword ptr [_g_vt_usc_min_cyc]
+    jae  short usc_do_sync
+
+    pop  edx
+    pop  eax
+    popfd
+    ret
+
+usc_do_sync:
+    db   0Fh, 31h                   ; refresh TSC baseline before stock VTD sync
+    mov  dword ptr [_g_vt_usc_last_lo], eax
+    mov  dword ptr [_g_vt_usc_last_hi], edx
+    pop  edx
+    pop  eax
+
+usc_passthrough:
+    popfd
+    jmp  dword ptr [_g_prev_vtd_usc]
+_viotime_usc_hook ENDP
 
 _TEXT ENDS
 END

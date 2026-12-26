@@ -41,6 +41,7 @@ win98_stage_host_sources() {
     "${lab_root}/drivers/portal98/Makefile" \
     "${lab_root}/drivers/portal98/portal_proto.h" \
     "${lab_root}/drivers/portal98/stage3_ipc.h" \
+    "${lab_root}/drivers/portal98/viotime_host.h" \
     "${lab_root}/drivers/portal98/bridge_proto.h" \
     "${lab_root}/drivers/portal98/portal_hostd.c" \
     "${lab_root}/drivers/portal98/xwm_clipboard.h" \

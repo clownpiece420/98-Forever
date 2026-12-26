@@ -34,6 +34,14 @@
 #define VMMOUS_SHM_MAGIC     0x564D524Du  /* "VMRM" */
 #define VMMOUS_SHM_VERSION   1u
 
+/* Zero-VMEXIT Ring-0 Invariant-TSC VTD/QPC Calibration Page (immediately after vmmous9) */
+#define VIOTIME_SHM_OFFSET      0x00F04000u  /* 4 KB page (calibrated host TSC -> 1,193,180 Hz QPC) */
+#define VIOTIME_SHM_MAGIC       0x39435354u  /* "TSC9" */
+#define VIOTIME_SHM_VERSION     1u
+#define VIOTIME_QPC_FREQ_HZ     1193180u     /* Exact Win98SE KERNEL32!QueryPerformanceFrequency (0x1234DC) */
+#define VIOTIME_FLAG_INVARIANT  0x00000001u  /* Host CPUID 0x80000007 EDX.8 (Invariant TSC) verified */
+#define VIOTIME_FLAG_CALIBRATED 0x00000002u  /* Host tsc_hz & (mult, shift) calibrated vs CLOCK_MONOTONIC_RAW */
+
 /* Commands: portal-hostd -> win98-compositor */
 #define S3CMD_ATTACH_SLOT    1u  /* Legacy rootful: 1 SCM_RIGHTS fd, attaches fixed slot */
 #define S3CMD_DETACH_SLOT    2u  /* Legacy rootful: tear down fixed slot + client */
@@ -156,6 +164,17 @@ typedef struct vmmous_rel_shm {
     volatile int32_t  accum_dy;    /* monotonic wrapping cumulative raw Y delta */
     volatile uint32_t reserved[2];
 } vmmous_rel_shm_t;
+
+typedef struct viotime_shm {
+    volatile uint32_t magic;       /* VIOTIME_SHM_MAGIC ('TSC9') — written last with release barrier */
+    volatile uint32_t version;     /* VIOTIME_SHM_VERSION (1) */
+    volatile uint32_t flags;       /* VIOTIME_FLAG_* */
+    volatile uint32_t qpc_freq;    /* Target Win98SE QPC frequency: 1193180 Hz (0x001234DC) */
+    volatile uint32_t tsc_hz_lo;   /* Calibrated host TSC frequency (Hz) low 32 bits */
+    volatile uint32_t tsc_hz_hi;   /* Calibrated host TSC frequency (Hz) high 32 bits */
+    volatile uint32_t mult;        /* Fixed-point multiplier in [2^30, 2^31-1]: round(qpc_freq * 2^shift / tsc_hz) */
+    volatile uint32_t shift;       /* Fixed-point right-shift in [32, 48] */
+} viotime_shm_t;
 
 #pragma pack(pop)
 

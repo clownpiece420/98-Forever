@@ -58,6 +58,7 @@
 #include <ctype.h>
 #include "portal_proto.h"
 #include "stage3_ipc.h"
+#include "viotime_host.h"
 #include "xwm_clipboard.h"
 
 #define MAX_SLOTS        12
@@ -150,6 +151,9 @@ static void init_portal_ivshm(void) {
             __sync_synchronize();
             s3p->magic     = STAGE3_SHM_MAGIC;
             __sync_synchronize();
+        }
+        if (g_ivshm_size >= VIOTIME_SHM_OFFSET + 4096u) {
+            viotime_publish_shm((volatile viotime_shm_t *)(g_ivshm + VIOTIME_SHM_OFFSET), "portal-hostd");
         }
         if (locked) {
             flock(fd, LOCK_UN);
