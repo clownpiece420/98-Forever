@@ -258,6 +258,26 @@ static bool host_boot_gpu_ready(uint64_t elapsed_ms) {
     return false;
 }
 
+/* Estimate remaining monitor DVI/DP re-sync settle time (up to 1800 ms) when a DRM
+ * driver (e.g. nvidia-drmdrmfb) just replaced efifb on /dev/fb0 moments ago. */
+static uint32_t fb_resync_remaining_ms(const char *fb_dev) {
+    const char *dev = (fb_dev && fb_dev[0]) ? fb_dev : "/dev/fb0";
+    struct stat st;
+    struct timespec now;
+    if (stat(dev, &st) != 0) return 0u;
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) return 0u;
+    struct timespec ts = st.st_ctim;
+    if (st.st_mtim.tv_sec > ts.tv_sec ||
+        (st.st_mtim.tv_sec == ts.tv_sec && st.st_mtim.tv_nsec > ts.tv_nsec)) {
+        ts = st.st_mtim;
+    }
+    long long diff_ms = (long long)(now.tv_sec - ts.tv_sec) * 1000LL +
+                        (long long)(now.tv_nsec - ts.tv_nsec) / 1000000LL;
+    /* Guard against NTP/RTC jumps in either direction */
+    if (diff_ms < 0LL || diff_ms >= 1800LL) return 0u;
+    return (uint32_t)(1800LL - diff_ms);
+}
+
 static void restore_vt_text_fallback(const char *tty_path) {
     int fd = open(tty_path ? tty_path : "/dev/tty1", O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (fd >= 0) {
@@ -491,6 +511,7 @@ int main(int argc, char **argv) {
     bios_state_t st;
     bios_ui_init(&st, &cfg, &sys, start_post);
     bios_ui_set_runtime(&st, &rt);
+    uint32_t fb_settle_ms = 0u;
     if (early_boot) {
         st.post_hold_boot = true;
     } else if (boot_handoff && start_post) {
@@ -498,6 +519,9 @@ int main(int argc, char **argv) {
         st.post_elapsed_ms     = 500u;
         st.post_hold_boot      = !gpu_ready_now;
         st.post_entering_setup = queued_setup;
+        if (gpu_ready_now && st.post_delay_sec > 0 && !st.post_wait_key) {
+            fb_settle_ms = fb_resync_remaining_ms(fb_dev);
+        }
     }
 
     bios_grid_t grid, prev_grid;
@@ -537,6 +561,8 @@ int main(int argc, char **argv) {
                         st.screen   = BSCR_MAIN;
                         st.main_col = 0;
                         st.main_row = 0;
+                    } else if (st.post_delay_sec > 0 && !st.post_wait_key) {
+                        fb_settle_ms = fb_resync_remaining_ms(fb_dev);
                     }
                 }
             }
@@ -571,7 +597,16 @@ int main(int argc, char **argv) {
             act = bios_ui_handle_key(&st, key);
         }
         if (act == BACT_NONE) {
-            act = bios_ui_tick(&st, dt);
+            if (st.screen == BSCR_POST && !st.post_hold_boot && fb_settle_ms > 0u) {
+                /* Keep blinking cursor alive while monitor finishes DVI/DP re-sync from
+                 * efifb -> nvidia-drmdrmfb, without burning the user's POST Boot Delay. */
+                if (UINT32_MAX - st.post_elapsed_ms >= dt) {
+                    st.post_elapsed_ms += dt;
+                }
+                fb_settle_ms = (dt >= fb_settle_ms) ? 0u : (fb_settle_ms - dt);
+            } else {
+                act = bios_ui_tick(&st, dt);
+            }
         }
 
         if (act == BACT_BOOT) {
