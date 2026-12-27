@@ -42,8 +42,27 @@ viogpu9.drv: drv_thunks.obj viogpu9_drv.obj viogpu9_drv.res viogpu9_drv.lnk fix_
 	$(WRC) -q -bt=windows viogpu9_drv.res $@
 	python3 fix_drv.py $@
 
-viogpudd.dll: viogpudd.c viogpud3d.c viogpu_vs8.c viogpu_ps8.c viogpu_vs8.h viogpu_ps8.h viogpudd.def viogpu_ioctl.h viogpu_ddhal.h viogpu_d3d.h viogpu_d3d8_ddi.h virtio_modern.h virgl_gl.h
-	$(MINGW) -O2 -msse2 -mfpmath=sse -mpreferred-stack-boundary=2 -mtune=skylake $(EXTRA_CFLAGS) -Wall -Wextra -Wstack-usage=2000 -fno-builtin -shared -nostdlib -e _DllMain@12 -Wl,--kill-at,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows,--image-base,0xB0100000 -o $@ viogpudd.c viogpud3d.c viogpu_vs8.c viogpu_ps8.c viogpudd.def -lkernel32 -lgcc
+VIOGPUDD_CFLAGS := -O2 -msse2 -mfpmath=sse -mpreferred-stack-boundary=2 -mtune=skylake $(EXTRA_CFLAGS) -Wall -Wextra -Wstack-usage=2000 -fno-builtin
+VIOGPUDD_HDRS   := viogpu_ioctl.h viogpu_ddhal.h viogpu_d3d.h viogpu_d3d8_ddi.h viogpu_d3d9_ddi.h viogpu_d3d_int.h viogpu_dx9.h viogpu_vs8.h viogpu_ps8.h virtio_modern.h virgl_gl.h
+VIOGPUDD_OBJS   := viogpudd.o viogpud3d.o viogpu_vs8.o viogpu_ps8.o viogpu_dx9.o
+
+viogpudd.o: viogpudd.c viogpu_ioctl.h viogpu_ddhal.h viogpu_d3d.h viogpu_d3d8_ddi.h viogpu_d3d9_ddi.h virtio_modern.h
+	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
+
+viogpud3d.o: viogpud3d.c $(VIOGPUDD_HDRS)
+	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
+
+viogpu_vs8.o: viogpu_vs8.c viogpu_vs8.h viogpu_d3d8_ddi.h virgl_gl.h
+	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
+
+viogpu_ps8.o: viogpu_ps8.c viogpu_ps8.h viogpu_d3d8_ddi.h virgl_gl.h
+	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
+
+viogpu_dx9.o: viogpu_dx9.c $(VIOGPUDD_HDRS)
+	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
+
+viogpudd.dll: $(VIOGPUDD_OBJS) viogpudd.def
+	$(MINGW) -shared -nostdlib -e _DllMain@12 -Wl,--kill-at,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows,--image-base,0xB0100000 -o $@ $(VIOGPUDD_OBJS) viogpudd.def -lkernel32 -lgcc
 	python3 -c 'import struct; d=bytearray(open("$@","rb").read()); pe=struct.unpack_from("<I",d,0x3C)[0]; nsec=struct.unpack_from("<H",d,pe+6)[0]; optsz=struct.unpack_from("<H",d,pe+20)[0]; ib=struct.unpack_from("<I",d,pe+52)[0]; assert ib>=0x80000000; sec=pe+24+optsz; [struct.pack_into("<I",d,sec+i*40+36, struct.unpack_from("<I",d,sec+i*40+36)[0]|0x10000000) for i in range(nsec)]; open("$@","wb").write(d); print(f"viogpudd.dll: ImageBase=0x{ib:08X} patched {nsec} sections IMAGE_SCN_MEM_SHARED")'
 
 hostgpu.exe: hostgpu.c
@@ -78,4 +97,4 @@ inspect: viogpu9.vxd viogpu9.drv
 	$(WDUMP) -q -e viogpu9.drv
 
 clean:
-	rm -f *.obj *.vxd *.drv *.dll *.res *.map *.err *.exe
+	rm -f *.o *.obj *.vxd *.drv *.dll *.res *.map *.err *.exe

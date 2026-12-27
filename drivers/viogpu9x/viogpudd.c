@@ -21,6 +21,7 @@
 #include "viogpu_ddhal.h"
 #include "viogpu_d3d.h"
 #include "viogpu_d3d8_ddi.h"
+#include "viogpu_d3d9_ddi.h"
 
 /* MinGW ddrawi.h forward-declares these 7 standard Win98 DDHAL callback structs
  * without defining their bodies — define them here with exact Win98 DDK layout. */
@@ -94,6 +95,14 @@ typedef struct _DDHAL_ADDATTACHEDSURFACEDATA {
 static inline int is_dxt_fourcc(DWORD fcc) {
     return (fcc == FOURCC_DXT1 || fcc == FOURCC_DXT2 || fcc == FOURCC_DXT3 ||
             fcc == FOURCC_DXT4 || fcc == FOURCC_DXT5) ? 1 : 0;
+}
+
+static inline int is_bc_fourcc(DWORD fcc) {
+    return (is_dxt_fourcc(fcc) || fcc == MY_D3DFMT_ATI1 || fcc == MY_D3DFMT_ATI2) ? 1 : 0;
+}
+
+static inline uint32_t bc_block_bytes(DWORD fcc) {
+    return (fcc == FOURCC_DXT1 || fcc == MY_D3DFMT_ATI1) ? 8u : 16u;
 }
 
 /* [2.9] DirectDraw YUV FourCC video surface formats */
@@ -209,6 +218,7 @@ typedef struct {
     DWORD    pid;
     uint32_t fp;
     uint32_t kind;
+    uint32_t raw_ptr;
 } exebuf_alloc_t;
 
 static exebuf_alloc_t g_exebuf_ht[EXEBUF_HT_SIZE];
@@ -235,20 +245,22 @@ static void exebuf_ht_delete_slot_locked(uint32_t i) {
             i = j;
         }
     }
-    g_exebuf_ht[i].pid  = 0u;
-    g_exebuf_ht[i].fp   = 0u;
-    g_exebuf_ht[i].kind = 0u;
+    g_exebuf_ht[i].pid     = 0u;
+    g_exebuf_ht[i].fp      = 0u;
+    g_exebuf_ht[i].kind    = 0u;
+    g_exebuf_ht[i].raw_ptr = 0u;
     if (g_exebuf_count > 0u) g_exebuf_count--;
 }
 
-static int exebuf_alloc_insert(DWORD pid, uint32_t fp, uint32_t kind) {
+static int exebuf_alloc_insert_raw(DWORD pid, uint32_t fp, uint32_t kind, uint32_t raw_ptr) {
     uint32_t i;
     if (pid == 0u || fp == 0u) return 0;
     spin_lock(&g_exebuf_lock);
     i = exebuf_hash(pid, fp);
     while (g_exebuf_ht[i].fp != 0u) {
         if (g_exebuf_ht[i].pid == pid && g_exebuf_ht[i].fp == fp) {
-            g_exebuf_ht[i].kind = kind;
+            g_exebuf_ht[i].kind    = kind;
+            g_exebuf_ht[i].raw_ptr = raw_ptr;
             spin_unlock(&g_exebuf_lock);
             return 1;
         }
@@ -258,16 +270,22 @@ static int exebuf_alloc_insert(DWORD pid, uint32_t fp, uint32_t kind) {
         spin_unlock(&g_exebuf_lock);
         return 0;
     }
-    g_exebuf_ht[i].pid  = pid;
-    g_exebuf_ht[i].fp   = fp;
-    g_exebuf_ht[i].kind = kind;
+    g_exebuf_ht[i].pid     = pid;
+    g_exebuf_ht[i].fp      = fp;
+    g_exebuf_ht[i].kind    = kind;
+    g_exebuf_ht[i].raw_ptr = raw_ptr;
     g_exebuf_count++;
     spin_unlock(&g_exebuf_lock);
     return 1;
 }
 
-static int exebuf_alloc_remove(DWORD pid, uint32_t fp, uint32_t kind) {
+static int exebuf_alloc_insert(DWORD pid, uint32_t fp, uint32_t kind) {
+    return exebuf_alloc_insert_raw(pid, fp, kind, fp);
+}
+
+static int exebuf_alloc_remove_raw(DWORD pid, uint32_t fp, uint32_t kind, uint32_t *out_raw) {
     uint32_t i;
+    if (out_raw) *out_raw = fp;
     if (pid == 0u || fp == 0u) return 0;
     spin_lock(&g_exebuf_lock);
     i = exebuf_hash(pid, fp);
@@ -277,6 +295,7 @@ static int exebuf_alloc_remove(DWORD pid, uint32_t fp, uint32_t kind) {
                 spin_unlock(&g_exebuf_lock);
                 return 0;
             }
+            if (out_raw) *out_raw = g_exebuf_ht[i].raw_ptr ? g_exebuf_ht[i].raw_ptr : fp;
             exebuf_ht_delete_slot_locked(i);
             spin_unlock(&g_exebuf_lock);
             return 1;
@@ -285,6 +304,10 @@ static int exebuf_alloc_remove(DWORD pid, uint32_t fp, uint32_t kind) {
     }
     spin_unlock(&g_exebuf_lock);
     return 0;
+}
+
+static int exebuf_alloc_remove(DWORD pid, uint32_t fp, uint32_t kind) {
+    return exebuf_alloc_remove_raw(pid, fp, kind, NULL);
 }
 
 static void exebuf_alloc_purge_pid(DWORD pid) {
@@ -806,15 +829,26 @@ static uint32_t d3dfmt_bpp(DWORD fmt) {
     case MY_D3DFMT_A8L8:
     case MY_D3DFMT_V8U8:
     case MY_D3DFMT_L6V5U5:
+    case MY_D3DFMT_L16:
+    case MY_D3DFMT_R16F:
+    case MY_D3DFMT_CxV8U8:
+    case MY_D3DFMT_D16_LOCKABLE:
     case MY_D3DFMT_D15S1:
     case MY_D3DFMT_D16:
+    case FOURCC_YUY2:
+    case FOURCC_UYVY:
         return 16u;
     case MY_D3DFMT_R8G8B8:
         return 24u;
     case MY_D3DFMT_A8R8G8B8:
     case MY_D3DFMT_X8R8G8B8:
+    case MY_D3DFMT_A8B8G8R8:
+    case MY_D3DFMT_X8B8G8R8:
     case MY_D3DFMT_A2B10G10R10:
+    case MY_D3DFMT_A2R10G10B10:
     case MY_D3DFMT_G16R16:
+    case MY_D3DFMT_G16R16F:
+    case MY_D3DFMT_R32F:
     case MY_D3DFMT_X8L8V8U8:
     case MY_D3DFMT_Q8W8V8U8:
     case MY_D3DFMT_V16U16:
@@ -824,7 +858,17 @@ static uint32_t d3dfmt_bpp(DWORD fmt) {
     case MY_D3DFMT_D24S8:
     case MY_D3DFMT_D24X4S4:
     case MY_D3DFMT_D32:
+    case MY_D3DFMT_D32F_LOCKABLE:
+    case MY_D3DFMT_D24FS8:
+    case MY_D3DFMT_INTZ:
         return 32u;
+    case MY_D3DFMT_A16B16G16R16:
+    case MY_D3DFMT_Q16W16V16U16:
+    case MY_D3DFMT_A16B16G16R16F:
+    case MY_D3DFMT_G32R32F:
+        return 64u;
+    case MY_D3DFMT_A32B32G32R32F:
+        return 128u;
     default:
         return 0u;
     }
@@ -838,9 +882,10 @@ static uint32_t surf_bpp(LPDDRAWI_DDRAWSURFACE_LCL lcl) {
         if (pf->dwFlags & DDPF_D3DFORMAT) {
             return d3dfmt_bpp(pf->dwFourCC);
         }
-        /* [P0-7 + DX8] DDPF_FOURCC: numeric DX8 D3DFMT_* (e.g. Q8W8V8U8/V16U16/W11V11U10) has linear bpp;
-         * ASCII FourCCs (DXT1..5, YUV) return 0 */
+        /* [P0-7 + DX8/DX9] DDPF_FOURCC: numeric DX8/DX9 D3DFMT_* + INTZ has linear bpp;
+         * ASCII FourCCs (DXT1..5, ATI1/2, YUV, NULL) return 0 */
         if (pf->dwFlags & DDPF_FOURCC) {
+            if (pf->dwFourCC == MY_D3DFMT_INTZ) return 32u;
             return (pf->dwFourCC > 0u && pf->dwFourCC < 256u) ? d3dfmt_bpp(pf->dwFourCC) : 0u;
         }
         /* [2.5] EMBM bump-map formats (V8U8, L6V5U5, X8L8V8U8) use dwBumpBitCount */
@@ -881,7 +926,7 @@ static inline DWORD surf_dxt_fourcc(LPDDRAWI_DDRAWSURFACE_LCL lcl) {
         const DDPIXELFORMAT *pf = &lcl->lpGbl->ddpfSurface;
         if (pf->dwFlags & (DDPF_D3DFORMAT | DDPF_FOURCC)) {
             DWORD fcc = pf->dwFourCC;
-            if (is_dxt_fourcc(fcc)) {
+            if (is_bc_fourcc(fcc)) {
                 return fcc;
             }
         }
@@ -944,9 +989,24 @@ static void decode_d3dfmt_to_surf_pf(DWORD fmt, surf_pf_t *out) {
         out->flags = DDPF_RGB | DDPF_ALPHAPIXELS; out->bpp = 32u;
         out->rm = 0x000003FFu; out->gm = 0x000FFC00u; out->bm = 0x3FF00000u; out->am = 0xC0000000u;
         break;
+    case MY_D3DFMT_A2R10G10B10:
+        out->flags = DDPF_RGB | DDPF_ALPHAPIXELS; out->bpp = 32u;
+        out->rm = 0x3FF00000u; out->gm = 0x000FFC00u; out->bm = 0x000003FFu; out->am = 0xC0000000u;
+        break;
+    case MY_D3DFMT_A8B8G8R8:
+        out->flags = DDPF_RGB | DDPF_ALPHAPIXELS; out->bpp = 32u;
+        out->rm = 0x000000FFu; out->gm = 0x0000FF00u; out->bm = 0x00FF0000u; out->am = 0xFF000000u;
+        break;
+    case MY_D3DFMT_X8B8G8R8:
+        out->flags = DDPF_RGB; out->bpp = 32u;
+        out->rm = 0x000000FFu; out->gm = 0x0000FF00u; out->bm = 0x00FF0000u;
+        break;
     case MY_D3DFMT_G16R16:
         out->flags = DDPF_RGB; out->bpp = 32u;
         out->rm = 0x0000FFFFu; out->gm = 0xFFFF0000u;
+        break;
+    case MY_D3DFMT_L16:
+        out->flags = DDPF_LUMINANCE; out->bpp = 16u; out->rm = 0x0000FFFFu;
         break;
     case MY_D3DFMT_P8:
         out->flags = DDPF_RGB | DDPF_PALETTEINDEXED8; out->bpp = 8u;
@@ -1420,19 +1480,23 @@ static DWORD WINAPI CreateExecuteBuffer32(LPDDHAL_CREATESURFACEDATA pd) {
         return DDHAL_DRIVER_HANDLED;
     }
 
-    alloc_sz = (sz + 15u) & ~15u;
+    /* Guarantee 16-byte aligned VB/IB start addresses (DX9 conformance requirement!) */
+    alloc_sz = ((sz + 15u) & ~15u) + 16u;
     mem = HeapAlloc(GetProcessHeap(), 0, alloc_sz);
     if (!mem) {
         pd->ddRVal = DDERR_OUTOFMEMORY;
         return DDHAL_DRIVER_HANDLED;
     }
-
-    if (!exebuf_alloc_insert(GetCurrentProcessId(), (uint32_t)(uintptr_t)mem, ALLOC_KIND_HEAP)) {
-        HeapFree(GetProcessHeap(), 0, mem);
-        pd->ddRVal = DDERR_OUTOFMEMORY;
-        return DDHAL_DRIVER_HANDLED;
+    {
+        uint32_t raw_u = (uint32_t)(uintptr_t)mem;
+        uint32_t aligned_u = (raw_u + 15u) & ~15u;
+        if (!exebuf_alloc_insert_raw(GetCurrentProcessId(), aligned_u, ALLOC_KIND_HEAP, raw_u)) {
+            HeapFree(GetProcessHeap(), 0, mem);
+            pd->ddRVal = DDERR_OUTOFMEMORY;
+            return DDHAL_DRIVER_HANDLED;
+        }
+        gbl->fpVidMem = (FLATPTR)(uintptr_t)aligned_u;
     }
-    gbl->fpVidMem     = (FLATPTR)(uintptr_t)mem;
     gbl->dwLinearSize = sz; /* aliases gbl->lPitch in DDRAWI_DDRAWSURFACE_GBL */
     if (sd) {
         sd->dwLinearSize = sz;
@@ -1495,9 +1559,10 @@ static DWORD WINAPI DestroyExecuteBuffer32(LPDDHAL_DESTROYSURFACEDATA pd) {
 
         viogpu_d3d_on_destroy_surface(lcl);
 
+        uint32_t raw_fp = fp;
         if (fp != 0u) {
             if (lcl->dwProcessId == 0u || lcl->dwProcessId == cur_pid) {
-                heap_owned = exebuf_alloc_remove(cur_pid, fp, ALLOC_KIND_HEAP);
+                heap_owned = exebuf_alloc_remove_raw(cur_pid, fp, ALLOC_KIND_HEAP, &raw_fp);
             } else {
                 /* Foreign PID (e.g. DDHELP.EXE reaping a crashed process): clear stale
                  * tracking entry without calling HeapFree on another process's heap! */
@@ -1506,7 +1571,7 @@ static DWORD WINAPI DestroyExecuteBuffer32(LPDDHAL_DESTROYSURFACEDATA pd) {
         }
 
         if (heap_owned) {
-            HeapFree(GetProcessHeap(), 0, (LPVOID)(uintptr_t)fp);
+            HeapFree(GetProcessHeap(), 0, (LPVOID)(uintptr_t)raw_fp);
             lcl->lpGbl->fpVidMem = 0;
             pd->ddRVal = DD_OK;
             return DDHAL_DRIVER_HANDLED;
@@ -1625,17 +1690,37 @@ static DWORD WINAPI CanCreateSurface32(LPDDHAL_CANCREATESURFACEDATA pd) {
                     (fmt == MY_D3DFMT_X8R8G8B8 ||
                      fmt == MY_D3DFMT_A8R8G8B8 ||
                      fmt == MY_D3DFMT_R5G6B5 ||
-                     fmt == MY_D3DFMT_X1R5G5B5)) {
+                     fmt == MY_D3DFMT_X1R5G5B5 ||
+                     fmt == MY_D3DFMT_A8B8G8R8 ||
+                     fmt == MY_D3DFMT_X8B8G8R8 ||
+                     fmt == MY_D3DFMT_A2B10G10R10 ||
+                     fmt == MY_D3DFMT_A2R10G10B10 ||
+                     fmt == MY_D3DFMT_G16R16 ||
+                     fmt == MY_D3DFMT_A16B16G16R16 ||
+                     fmt == MY_D3DFMT_R16F ||
+                     fmt == MY_D3DFMT_G16R16F ||
+                     fmt == MY_D3DFMT_A16B16G16R16F ||
+                     fmt == MY_D3DFMT_R32F ||
+                     fmt == MY_D3DFMT_G32R32F ||
+                     fmt == MY_D3DFMT_A32B32G32R32F)) {
+                    pd->ddRVal = DD_OK;
+                    return DDHAL_DRIVER_HANDLED;
+                }
+                if (!is_volume && fmt == MY_D3DFMT_NULL && is_rt && !(caps & DDSCAPS_ZBUFFER)) {
                     pd->ddRVal = DD_OK;
                     return DDHAL_DRIVER_HANDLED;
                 }
                 if (!is_volume &&
                     (fmt == MY_D3DFMT_D16 ||
+                     fmt == MY_D3DFMT_D16_LOCKABLE ||
                      fmt == MY_D3DFMT_D15S1 ||
                      fmt == MY_D3DFMT_D24X8 ||
                      fmt == MY_D3DFMT_D24S8 ||
                      fmt == MY_D3DFMT_D24X4S4 ||
-                     fmt == MY_D3DFMT_D32)) {
+                     fmt == MY_D3DFMT_D32 ||
+                     fmt == MY_D3DFMT_D32F_LOCKABLE ||
+                     fmt == MY_D3DFMT_D24FS8 ||
+                     fmt == MY_D3DFMT_INTZ)) {
                     if (!is_rt || (caps & DDSCAPS_ZBUFFER)) {
                         pd->ddRVal = DD_OK;
                         return DDHAL_DRIVER_HANDLED;
@@ -1650,13 +1735,12 @@ static DWORD WINAPI CanCreateSurface32(LPDDHAL_CANCREATESURFACEDATA pd) {
                     case MY_D3DFMT_A8:
                     case MY_D3DFMT_A8R3G3B2:
                     case MY_D3DFMT_X4R4G4B4:
-                    case MY_D3DFMT_A2B10G10R10:
-                    case MY_D3DFMT_G16R16:
                     case MY_D3DFMT_A8P8:
                     case MY_D3DFMT_P8:
                     case MY_D3DFMT_L8:
                     case MY_D3DFMT_A8L8:
                     case MY_D3DFMT_A4L4:
+                    case MY_D3DFMT_L16:
                     case MY_D3DFMT_V8U8:
                     case MY_D3DFMT_L6V5U5:
                     case MY_D3DFMT_X8L8V8U8:
@@ -1664,13 +1748,24 @@ static DWORD WINAPI CanCreateSurface32(LPDDHAL_CANCREATESURFACEDATA pd) {
                     case MY_D3DFMT_V16U16:
                     case MY_D3DFMT_W11V11U10:
                     case MY_D3DFMT_A2W10V10U10:
+                    case MY_D3DFMT_Q16W16V16U16:
+                    case MY_D3DFMT_CxV8U8:
                     case MY_D3DFMT_DXT1:
                     case MY_D3DFMT_DXT2:
                     case MY_D3DFMT_DXT3:
                     case MY_D3DFMT_DXT4:
                     case MY_D3DFMT_DXT5:
+                    case FOURCC_YUY2:
+                    case FOURCC_UYVY:
                         pd->ddRVal = DD_OK;
                         return DDHAL_DRIVER_HANDLED;
+                    case MY_D3DFMT_ATI1:
+                    case MY_D3DFMT_ATI2:
+                        if (!is_volume) {
+                            pd->ddRVal = DD_OK;
+                            return DDHAL_DRIVER_HANDLED;
+                        }
+                        break;
                     default:
                         break;
                     }
@@ -1685,10 +1780,18 @@ static DWORD WINAPI CanCreateSurface32(LPDDHAL_CANCREATESURFACEDATA pd) {
                     return DDHAL_DRIVER_HANDLED;
                 }
             }
-            if (has_3d && (pf & DDPF_FOURCC) && !is_rt) {
+            if (has_3d && (pf & DDPF_FOURCC)) {
                 DWORD fcc = dpf->dwFourCC;
-                if (is_dxt_fourcc(fcc)) {
-                    /* DXT1..DXT5 S3TC compressed textures (not render targets) */
+                if (!is_rt && (is_dxt_fourcc(fcc) || (!is_volume && (fcc == MY_D3DFMT_ATI1 || fcc == MY_D3DFMT_ATI2)))) {
+                    /* DXT1..DXT5 S3TC + ATI1/ATI2 (BC4/BC5) compressed textures (not render targets) */
+                    pd->ddRVal = DD_OK;
+                    return DDHAL_DRIVER_HANDLED;
+                }
+                if (!is_volume && fcc == MY_D3DFMT_INTZ && (!is_rt || (caps & DDSCAPS_ZBUFFER))) {
+                    pd->ddRVal = DD_OK;
+                    return DDHAL_DRIVER_HANDLED;
+                }
+                if (!is_volume && fcc == MY_D3DFMT_NULL && is_rt && !(caps & DDSCAPS_ZBUFFER)) {
                     pd->ddRVal = DD_OK;
                     return DDHAL_DRIVER_HANDLED;
                 }
@@ -1918,7 +2021,9 @@ static __attribute__((noinline)) DWORD create_volume_surface32(LPDDHAL_CREATESUR
                 if (fmt == MY_D3DFMT_D16 || fmt == MY_D3DFMT_D16_LOCKABLE ||
                     fmt == MY_D3DFMT_D24X8 || fmt == MY_D3DFMT_D24S8 ||
                     fmt == MY_D3DFMT_D32 || fmt == MY_D3DFMT_D15S1 ||
-                    fmt == MY_D3DFMT_D24X4S4) {
+                    fmt == MY_D3DFMT_D24X4S4 || fmt == MY_D3DFMT_D32F_LOCKABLE ||
+                    fmt == MY_D3DFMT_D24FS8 || fmt == MY_D3DFMT_INTZ ||
+                    fmt == MY_D3DFMT_NULL) {
                     fail_hr = DDERR_UNSUPPORTEDFORMAT;
                     goto fail_rollback;
                 }
@@ -1951,7 +2056,7 @@ static __attribute__((noinline)) DWORD create_volume_surface32(LPDDHAL_CREATESUR
         if (dxt_fcc != 0u) {
             uint32_t bw  = (w + 3u) >> 2;
             uint32_t bh  = (h + 3u) >> 2;
-            uint32_t bsz = (dxt_fcc == FOURCC_DXT1) ? 8u : 16u;
+            uint32_t bsz = bc_block_bytes(dxt_fcc);
             if (bw == 0u) bw = 1u;
             if (bh == 0u) bh = 1u;
             row_pitch   = bw * bsz;
@@ -2025,6 +2130,102 @@ fail_rollback:
     return DDHAL_DRIVER_HANDLED;
 }
 
+/* [DX9] VirtualAlloc backing for non-primary/non-flip DX9 64/128-bpp HDR/FP32/NULL surfaces
+ * so they never exhaust or confuse DDRAW's 32-bit VIDMEM heap! */
+static __attribute__((noinline)) DWORD create_dx9_valloc_surfaces32(LPDDHAL_CREATESURFACEDATA pd) {
+    DWORD pid = GetCurrentProcessId();
+    DWORD i, k;
+    HRESULT fail_hr = DDERR_OUTOFMEMORY;
+
+    if (!g_shm || !g_shm->has_3d || pid == 0u) {
+        pd->ddRVal = DDERR_UNSUPPORTED;
+        return DDHAL_DRIVER_HANDLED;
+    }
+
+    for (i = 0u; i < pd->dwSCnt; i++) {
+        LPDDRAWI_DDRAWSURFACE_LCL lcl = pd->lplpSList[i];
+        LPDDRAWI_DDRAWSURFACE_GBL gbl;
+        uint32_t w, h, pitch = 0u, total = 0u;
+        DWORD fmt = 0u;
+        int is_null = 0;
+        LPVOID ptr;
+
+        if (!lcl || !lcl->lpGbl) { fail_hr = DDERR_INVALIDPARAMS; goto fail_rb; }
+        gbl = lcl->lpGbl;
+        w   = (uint32_t)gbl->wWidth;
+        h   = (uint32_t)gbl->wHeight;
+        if (lcl_has_pf(lcl) && (gbl->ddpfSurface.dwFlags & (DDPF_D3DFORMAT | DDPF_FOURCC))) {
+            fmt = gbl->ddpfSurface.dwFourCC;
+        }
+        if (fmt == MY_D3DFMT_NULL) {
+            is_null = 1;
+            pitch   = 16u;
+            total   = 64u;
+        } else if (fmt == MY_D3DFMT_ATI1 || fmt == MY_D3DFMT_ATI2) {
+            uint32_t bw  = (w + 3u) >> 2;
+            uint32_t bh  = (h + 3u) >> 2;
+            uint32_t bsz = bc_block_bytes(fmt);
+            uint64_t lin64, bc64, tot64;
+            if (w == 0u || h == 0u) { fail_hr = DDERR_UNSUPPORTEDFORMAT; goto fail_rb; }
+            if (bw == 0u) bw = 1u;
+            if (bh == 0u) bh = 1u;
+            pitch = w;
+            lin64 = (uint64_t)pitch * (uint64_t)h;
+            bc64  = (uint64_t)bw * (uint64_t)bh * (uint64_t)bsz;
+            tot64 = (lin64 > bc64) ? lin64 : bc64;
+            if (tot64 == 0ULL || tot64 > (64ULL * 1024ULL * 1024ULL)) {
+                fail_hr = DDERR_OUTOFMEMORY;
+                goto fail_rb;
+            }
+            total = (uint32_t)((tot64 + 15ULL) & ~15ULL);
+        } else {
+            uint32_t bpp = surf_bpp(lcl);
+            uint64_t total64;
+            if (bpp == 0u || w == 0u || h == 0u) { fail_hr = DDERR_UNSUPPORTEDFORMAT; goto fail_rb; }
+            pitch   = (w * (bpp >> 3) + 15u) & ~15u;
+            total64 = (uint64_t)pitch * (uint64_t)h;
+            if (total64 == 0ULL || total64 > (64ULL * 1024ULL * 1024ULL)) {
+                fail_hr = DDERR_OUTOFMEMORY;
+                goto fail_rb;
+            }
+            total = (uint32_t)total64;
+        }
+
+        ptr = VirtualAlloc(NULL, total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!ptr) { fail_hr = DDERR_OUTOFMEMORY; goto fail_rb; }
+        if (!exebuf_alloc_insert(pid, (uint32_t)(uintptr_t)ptr, ALLOC_KIND_VALLOC)) {
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            fail_hr = DDERR_OUTOFMEMORY;
+            goto fail_rb;
+        }
+
+        gbl->fpVidMem     = (FLATPTR)(uintptr_t)ptr;
+        gbl->lPitch       = (LONG)pitch;
+        gbl->lpVidMemHeap = NULL;
+        if (i == 0u && pd->lpDDSurfaceDesc && !is_null) {
+            pd->lpDDSurfaceDesc->lPitch  = (LONG)pitch;
+            pd->lpDDSurfaceDesc->dwFlags =
+                (pd->lpDDSurfaceDesc->dwFlags & ~DDSD_LINEARSIZE) | DDSD_PITCH;
+        }
+    }
+    pd->ddRVal = DD_OK;
+    return DDHAL_DRIVER_HANDLED;
+
+fail_rb:
+    for (k = 0u; k < i; k++) {
+        LPDDRAWI_DDRAWSURFACE_LCL rlcl = pd->lplpSList[k];
+        if (rlcl && rlcl->lpGbl && rlcl->lpGbl->fpVidMem != 0) {
+            uint32_t rfp = (uint32_t)rlcl->lpGbl->fpVidMem;
+            exebuf_alloc_remove(pid, rfp, ALLOC_KIND_VALLOC);
+            VirtualFree((LPVOID)(uintptr_t)rfp, 0, MEM_RELEASE);
+            rlcl->lpGbl->fpVidMem = 0;
+            rlcl->lpGbl->lPitch   = 0;
+        }
+    }
+    pd->ddRVal = fail_hr;
+    return DDHAL_DRIVER_HANDLED;
+}
+
 static DWORD WINAPI CreateSurface32(LPDDHAL_CREATESURFACEDATA pd) {
     /* Let DDRAW.DLL allocate primary (fpPrimary) & offscreen/backbuffers directly
      * out of our 32 MB PR_SHARED VIDMEM linear heap automatically! */
@@ -2041,12 +2242,28 @@ static DWORD WINAPI CreateSurface32(LPDDHAL_CREATESURFACEDATA pd) {
             is_volume_surf(pd->lplpSList[0])) {
             return create_volume_surface32(pd);
         }
+        /* [DX9] Allocate D3DFMT_NULL sentinels, ATI1/ATI2 private FourCCs (both VIDMEM & SYSMEM,
+         * since Win98 DDRAW cannot allocate unknown FourCCs!), and 64/128-bpp HDR/FP32 VIDMEM surfaces via VirtualAlloc */
+        if (pd->lplpSList[0] && pd->lplpSList[0]->lpGbl &&
+            !(pd->lplpSList[0]->ddsCaps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP)) &&
+            lcl_has_pf(pd->lplpSList[0])) {
+            const DDPIXELFORMAT *pf0 = &pd->lplpSList[0]->lpGbl->ddpfSurface;
+            int is_sys = (pd->lplpSList[0]->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ? 1 : 0;
+            if (pf0->dwFlags & (DDPF_D3DFORMAT | DDPF_FOURCC)) {
+                if (pf0->dwFourCC == MY_D3DFMT_ATI1 || pf0->dwFourCC == MY_D3DFMT_ATI2) {
+                    return create_dx9_valloc_surfaces32(pd);
+                }
+                if (!is_sys && (pf0->dwFourCC == MY_D3DFMT_NULL || d3dfmt_bpp(pf0->dwFourCC) > 32u)) {
+                    return create_dx9_valloc_surfaces32(pd);
+                }
+            }
+        }
         if (g_shm && pd->lplpSList[0] &&
             (pd->lplpSList[0]->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)) {
             g_shm->front_fp = g_shm->fb_linear;
         }
-        /* [2.9 + DX8] Provide exact 16-byte-aligned linear block sizes for VIDMEM DXT1-5
-         * (both DDPF_D3DFORMAT and DDPF_FOURCC!), YUV FourCC, and DDPF_D3DFORMAT surfaces
+        /* [2.9 + DX8/DX9] Provide exact 16-byte-aligned linear block sizes for VIDMEM DXT1-5 / ATI1-2
+         * (both DDPF_D3DFORMAT and DDPF_FOURCC!), YUV FourCC, INTZ, and DDPF_D3DFORMAT surfaces
          * (since DDPF_FOURCC / DDPF_D3DFORMAT have dwRGBBitCount == 0!) */
         for (i = 0u; i < pd->dwSCnt; i++) {
             LPDDRAWI_DDRAWSURFACE_LCL lcl = pd->lplpSList[i];
@@ -2058,16 +2275,18 @@ static DWORD WINAPI CreateSurface32(LPDDHAL_CREATESURFACEDATA pd) {
             if (!lcl_has_pf(lcl)) continue;
             pf_flags = gbl->ddpfSurface.dwFlags;
             if ((pf_flags & DDPF_D3DFORMAT) ||
-                ((pf_flags & DDPF_FOURCC) && gbl->ddpfSurface.dwFourCC > 0u && gbl->ddpfSurface.dwFourCC < 256u)) {
+                ((pf_flags & DDPF_FOURCC) &&
+                 ((gbl->ddpfSurface.dwFourCC > 0u && gbl->ddpfSurface.dwFourCC < 256u) ||
+                  gbl->ddpfSurface.dwFourCC == MY_D3DFMT_INTZ))) {
                 uint32_t w = (uint32_t)gbl->wWidth;
                 uint32_t h = (uint32_t)gbl->wHeight;
                 DWORD fmt  = gbl->ddpfSurface.dwFourCC;
                 uint32_t pitch = 0u, total = 0u, alloc_sz = 0u;
-                int is_dxt = is_dxt_fourcc(fmt);
-                if (is_dxt) {
+                int is_bc = is_bc_fourcc(fmt);
+                if (is_bc) {
                     uint32_t bw  = (w + 3u) >> 2;
                     uint32_t bh  = (h + 3u) >> 2;
-                    uint32_t bsz = (fmt == FOURCC_DXT1) ? 8u : 16u;
+                    uint32_t bsz = bc_block_bytes(fmt);
                     if (bw == 0u) bw = 1u;
                     if (bh == 0u) bh = 1u;
                     total    = bw * bh * bsz;
@@ -2087,7 +2306,7 @@ static DWORD WINAPI CreateSurface32(LPDDHAL_CREATESURFACEDATA pd) {
                     gbl->dwBlockSizeY = 1u;
                     gbl->fpVidMem     = (FLATPTR)DDHAL_PLEASEALLOC_BLOCKSIZE;
                     if (i == 0u && pd->lpDDSurfaceDesc) {
-                        if (is_dxt) {
+                        if (is_bc) {
                             pd->lpDDSurfaceDesc->dwLinearSize = total;
                             pd->lpDDSurfaceDesc->dwFlags =
                                 (pd->lpDDSurfaceDesc->dwFlags & ~DDSD_PITCH) | DDSD_LINEARSIZE;
@@ -2097,17 +2316,17 @@ static DWORD WINAPI CreateSurface32(LPDDHAL_CREATESURFACEDATA pd) {
                                 (pd->lpDDSurfaceDesc->dwFlags & ~DDSD_LINEARSIZE) | DDSD_PITCH;
                         }
                     }
+                    continue;
                 }
-                continue;
             }
             if (!(pf_flags & DDPF_FOURCC)) continue;
             fcc = gbl->ddpfSurface.dwFourCC;
-            if (is_dxt_fourcc(fcc)) {
+            if (is_bc_fourcc(fcc)) {
                 uint32_t w   = (uint32_t)gbl->wWidth;
                 uint32_t h   = (uint32_t)gbl->wHeight;
                 uint32_t bw  = (w + 3u) >> 2;
                 uint32_t bh  = (h + 3u) >> 2;
-                uint32_t bsz = (fcc == FOURCC_DXT1) ? 8u : 16u;
+                uint32_t bsz = bc_block_bytes(fcc);
                 uint32_t total;
                 if (bw == 0u) bw = 1u;
                 if (bh == 0u) bh = 1u;
@@ -2291,6 +2510,22 @@ static DWORD WINAPI DestroySurface32(LPDDHAL_DESTROYSURFACEDATA pd) {
             surf_lock_evict_fp(owner_pid, (uint32_t)lcl->lpGbl->fpVidMem);
         }
         viogpu_d3d_on_destroy_surface(lcl);
+        if (lcl->lpGbl && lcl->lpGbl->fpVidMem != 0 && (lcl->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY)) {
+            uint32_t fp = (uint32_t)lcl->lpGbl->fpVidMem;
+            DWORD cur_pid = GetCurrentProcessId();
+            int va_owned = 0;
+            if (lcl->dwProcessId == 0u || lcl->dwProcessId == cur_pid) {
+                va_owned = exebuf_alloc_remove(cur_pid, fp, ALLOC_KIND_VALLOC);
+            } else {
+                exebuf_alloc_remove(lcl->dwProcessId, fp, ALLOC_KIND_VALLOC);
+            }
+            if (va_owned) {
+                VirtualFree((LPVOID)(uintptr_t)fp, 0, MEM_RELEASE);
+                lcl->lpGbl->fpVidMem = 0;
+                pd->ddRVal = DD_OK;
+                return DDHAL_DRIVER_HANDLED;
+            }
+        }
         if (!(lcl->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) && lcl->lpGbl) {
             uint32_t fp = (uint32_t)lcl->lpGbl->fpVidMem;
             int is_vol = is_volume_surf(lcl);
@@ -2317,8 +2552,8 @@ static DWORD WINAPI DestroySurface32(LPDDHAL_DESTROYSURFACEDATA pd) {
                         pd->ddRVal = DD_OK;
                         return DDHAL_DRIVER_HANDLED;
                     }
-                    /* Never hand a non-VRAM VirtualAlloc volume pointer to DDRAW's VidMemFree */
-                    if (is_vol && (!g_shm || outside_vram)) {
+                    /* Never hand a non-VRAM VirtualAlloc pointer (volume or DX9 VALLOC) to DDRAW's VidMemFree */
+                    if ((is_vol || outside_vram) && (!g_shm || outside_vram)) {
                         lcl->lpGbl->fpVidMem = 0;
                         pd->ddRVal = DD_OK;
                         return DDHAL_DRIVER_HANDLED;
@@ -2395,7 +2630,7 @@ static DWORD WINAPI Lock32(LPDDHAL_LOCKDATA pd) {
             DWORD dxt_fcc   = surf_dxt_fourcc(lcl);
             uint32_t off;
             if (dxt_fcc != 0u) {
-                uint32_t blk_sz = (dxt_fcc == FOURCC_DXT1) ? 8u : 16u;
+                uint32_t blk_sz = bc_block_bytes(dxt_fcc);
                 if (row_pitch == 0u) {
                     uint32_t bw = ((uint32_t)gbl->wWidth + 3u) >> 2;
                     if (bw == 0u) bw = 1u;
@@ -2448,10 +2683,10 @@ static DWORD WINAPI Lock32(LPDDHAL_LOCKDATA pd) {
                 DWORD fourcc = (lcl_has_pf(lcl) &&
                                 (gbl->ddpfSurface.dwFlags & (DDPF_FOURCC | DDPF_D3DFORMAT)))
                                ? gbl->ddpfSurface.dwFourCC : 0u;
-                if (is_dxt_fourcc(fourcc)) {
+                if (is_bc_fourcc(fourcc)) {
                     uint32_t w = (uint32_t)gbl->wWidth;
                     uint32_t bw = (w + 3u) >> 2;
-                    uint32_t blk_sz = (fourcc == FOURCC_DXT1) ? 8u : 16u;
+                    uint32_t blk_sz = bc_block_bytes(fourcc);
                     uint32_t top  = (pd->rArea.top  > 0) ? (uint32_t)pd->rArea.top  : 0u;
                     uint32_t left = (pd->rArea.left > 0) ? (uint32_t)pd->rArea.left : 0u;
                     uint32_t off;

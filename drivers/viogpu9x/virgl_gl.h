@@ -31,11 +31,17 @@
 #define VIRGL_CCMD_BLIT                     16u
 #define VIRGL_CCMD_RESOURCE_COPY_REGION     17u
 #define VIRGL_CCMD_BIND_SAMPLER_STATES      18u
+#define VIRGL_CCMD_BEGIN_QUERY              19u
+#define VIRGL_CCMD_END_QUERY                20u
+#define VIRGL_CCMD_GET_QUERY_RESULT         21u
 #define VIRGL_CCMD_SET_CLIP_STATE           23u
 #define VIRGL_CCMD_SET_UNIFORM_BUFFER       27u
 #define VIRGL_CCMD_BIND_SHADER              31u
+#define VIRGL_CCMD_GET_QUERY_RESULT_QBO     42u
 #define VIRGL_CCMD_TRANSFER3D               43u
 #define VIRGL_CCMD_COPY_TRANSFER3D          45u
+#define VIRGL_CCMD_CLEAR_TEXTURE            47u
+#define VIRGL_CCMD_CLEAR_SURFACE            62u
 
 #define VIRGL_TRANSFER_TO_HOST              1u
 #define VIRGL_TRANSFER_FROM_HOST            2u
@@ -50,6 +56,40 @@
 #define VIRGL_OBJECT_SAMPLER_VIEW           6u
 #define VIRGL_OBJECT_SAMPLER_STATE          7u
 #define VIRGL_OBJECT_SURFACE                8u
+#define VIRGL_OBJECT_QUERY                  9u
+
+/* Extra VirGL Resource Bind Flags (virgl_hw.h) */
+#ifndef VIRGL_BIND_QUERY_BUFFER
+#define VIRGL_BIND_QUERY_BUFFER             (1u << 15)
+#endif
+#ifndef VIRGL_BIND_CUSTOM
+#define VIRGL_BIND_CUSTOM                   (1u << 17)
+#endif
+
+/* Gallium Query Types & Result Value Types */
+#define PIPE_QUERY_OCCLUSION_COUNTER        0u
+#define PIPE_QUERY_OCCLUSION_PREDICATE      1u
+#define PIPE_QUERY_TIMESTAMP                2u
+#define PIPE_QUERY_TIME_ELAPSED             4u
+
+#define PIPE_QUERY_TYPE_I32                 0u
+#define PIPE_QUERY_TYPE_U32                 1u
+#define PIPE_QUERY_TYPE_I64                 2u
+#define PIPE_QUERY_TYPE_U64                 3u
+
+#define VIRGL_QUERY_STATE_NEW               0u
+#define VIRGL_QUERY_STATE_DONE              1u
+#define VIRGL_QUERY_STATE_WAIT_HOST         2u
+
+/* Gallium Blit / Channel Masks (p_defines.h) */
+#define PIPE_MASK_R                         0x1u
+#define PIPE_MASK_G                         0x2u
+#define PIPE_MASK_B                         0x4u
+#define PIPE_MASK_A                         0x8u
+#define PIPE_MASK_RGBA                      0xFu
+#define PIPE_MASK_Z                         0x10u
+#define PIPE_MASK_S                         0x20u
+#define PIPE_MASK_ZS                        0x30u
 
 /* Gallium Shader Stages */
 #define PIPE_SHADER_VERTEX                  0u
@@ -67,6 +107,10 @@
 #define PIPE_CLEAR_DEPTH                    (1u << 0)
 #define PIPE_CLEAR_STENCIL                  (1u << 1)
 #define PIPE_CLEAR_COLOR0                   (1u << 2)
+#define PIPE_CLEAR_COLOR1                   (1u << 3)
+#define PIPE_CLEAR_COLOR2                   (1u << 4)
+#define PIPE_CLEAR_COLOR3                   (1u << 5)
+#define PIPE_CLEAR_COLOR_ALL4               (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_COLOR1 | PIPE_CLEAR_COLOR2 | PIPE_CLEAR_COLOR3)
 
 /* Gallium Pipe Formats (verified against refs/virglrenderer-1.1.0/src/virgl_hw.h & vrend_formats.c) */
 #define PIPE_FORMAT_B8G8R8A8_UNORM          1u
@@ -74,29 +118,57 @@
 #define PIPE_FORMAT_B5G5R5A1_UNORM          5u
 #define PIPE_FORMAT_B4G4R4A4_UNORM          6u
 #define PIPE_FORMAT_B5G6R5_UNORM            7u
+#define PIPE_FORMAT_R10G10B10A2_UNORM       8u
 #define PIPE_FORMAT_L8_UNORM                9u
 #define PIPE_FORMAT_A8_UNORM                10u
+#define PIPE_FORMAT_L16_UNORM               13u
 #define PIPE_FORMAT_Z16_UNORM               16u
-#define PIPE_FORMAT_Z24_UNORM_S8_UINT       19u
+#define PIPE_FORMAT_Z32_FLOAT               18u
+#define PIPE_FORMAT_Z24_UNORM_S8_UINT       19u /* NOT registered in vrend 1.1.0; use S8_UINT_Z24_UNORM(20)! */
+#define PIPE_FORMAT_S8_UINT_Z24_UNORM       20u
 #define PIPE_FORMAT_Z24X8_UNORM             21u
 #define PIPE_FORMAT_R32_FLOAT               28u
 #define PIPE_FORMAT_R32G32_FLOAT            29u
 #define PIPE_FORMAT_R32G32B32_FLOAT         30u
 #define PIPE_FORMAT_R32G32B32A32_FLOAT      31u
+#define PIPE_FORMAT_R16_UNORM               48u
+#define PIPE_FORMAT_R16G16_UNORM            49u
+#define PIPE_FORMAT_R16G16B16A16_UNORM      51u
 #define PIPE_FORMAT_R16G16_SNORM            57u
 #define PIPE_FORMAT_R16G16B16A16_SNORM      59u
 #define PIPE_FORMAT_R16G16_SSCALED          61u
 #define PIPE_FORMAT_R16G16B16A16_SSCALED    63u
 #define PIPE_FORMAT_R8_UNORM                64u
 #define PIPE_FORMAT_R8G8_UNORM              65u
+#define PIPE_FORMAT_R8G8B8A8_UNORM          67u
 #define PIPE_FORMAT_R8G8B8A8_USCALED        72u
 #define PIPE_FORMAT_R8G8_SNORM              75u
 #define PIPE_FORMAT_R8G8B8A8_SNORM          77u
+#define PIPE_FORMAT_R16_FLOAT               91u
+#define PIPE_FORMAT_R16G16_FLOAT            92u
+#define PIPE_FORMAT_R16G16B16A16_FLOAT      94u
+#define PIPE_FORMAT_B8G8R8A8_SRGB           100u
+#define PIPE_FORMAT_B8G8R8X8_SRGB           101u
+#define PIPE_FORMAT_R8G8B8A8_SRGB           104u
+#define PIPE_FORMAT_DXT1_RGB                105u
 #define PIPE_FORMAT_DXT1_RGBA               106u
 #define PIPE_FORMAT_DXT3_RGBA               107u
 #define PIPE_FORMAT_DXT5_RGBA               108u
+#define PIPE_FORMAT_DXT1_SRGB               109u
+#define PIPE_FORMAT_DXT1_SRGBA              110u
+#define PIPE_FORMAT_DXT3_SRGBA              111u
+#define PIPE_FORMAT_DXT5_SRGBA              112u
+#define PIPE_FORMAT_RGTC1_UNORM             113u
+#define PIPE_FORMAT_RGTC2_UNORM             115u
 #define PIPE_FORMAT_B5G5R5X1_UNORM          122u
+#define PIPE_FORMAT_R10G10B10A2_USCALED     123u
+#define PIPE_FORMAT_Z32_FLOAT_S8X24_UINT    126u
+#define PIPE_FORMAT_B10G10R10A2_UNORM       131u
+#define PIPE_FORMAT_R8G8B8X8_UNORM          134u
 #define PIPE_FORMAT_B4G4R4X4_UNORM          135u
+#define PIPE_FORMAT_R10G10B10A2_SNORM       173u
+#define PIPE_FORMAT_B10G10R10A2_SNORM       176u
+#define PIPE_FORMAT_R8G8B8X8_SRGB           230u
 
 /* Gallium Blend Factors */
 #define PIPE_BLENDFACTOR_ONE                1u
@@ -105,11 +177,15 @@
 #define PIPE_BLENDFACTOR_DST_ALPHA          4u
 #define PIPE_BLENDFACTOR_DST_COLOR          5u
 #define PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE 6u
+#define PIPE_BLENDFACTOR_CONST_COLOR        7u
+#define PIPE_BLENDFACTOR_CONST_ALPHA        8u
 #define PIPE_BLENDFACTOR_ZERO               0x11u
 #define PIPE_BLENDFACTOR_INV_SRC_COLOR      0x12u
 #define PIPE_BLENDFACTOR_INV_SRC_ALPHA      0x13u
 #define PIPE_BLENDFACTOR_INV_DST_ALPHA      0x14u
 #define PIPE_BLENDFACTOR_INV_DST_COLOR      0x15u
+#define PIPE_BLENDFACTOR_INV_CONST_COLOR    0x17u
+#define PIPE_BLENDFACTOR_INV_CONST_ALPHA    0x18u
 
 /* Gallium Blend Functions */
 #define PIPE_BLEND_ADD                      0u
@@ -191,8 +267,11 @@
 #define VIRGL_RS_S0_OFFSET_TRI              (1u << 20)
 #define VIRGL_RS_S0_POINT_SIZE_PER_VERTEX   (1u << 24)
 
-/* VirGL Rasterizer S0 bitfield helper (bit 4 = flatshade_first, bit 14 = scissor enabled) */
-#define VGL_RS_S0(flat, cull, fill, front_ccw) \
+/* VirGL Rasterizer S0 bitfield helpers (bit 4 = flatshade_first, bit 14 = scissor enabled) */
+#define VIRGL_RS_S0_CLAMP_VERTEX_COLOR      (1u << 16)
+#define VIRGL_RS_S0_CLAMP_FRAGMENT_COLOR    (1u << 17)
+
+#define VGL_RS_S0_EX(flat, cull, fill, front_ccw, clamp_vtx, clamp_frag) \
     (((uint32_t)(flat) & 1u) | \
      (1u << 1) /* depth_clip */ | \
      (1u << 4) /* flatshade_first */ | \
@@ -201,8 +280,11 @@
      (((uint32_t)(fill) & 3u) << 12) | \
      (1u << 14) /* scissor */ | \
      (((uint32_t)(front_ccw) & 1u) << 15) | \
-     (1u << 16) /* clamp_vertex_color */ | \
-     (1u << 17) /* clamp_fragment_color */)
+     (((uint32_t)(clamp_vtx) & 1u) << 16) | \
+     (((uint32_t)(clamp_frag) & 1u) << 17))
+
+#define VGL_RS_S0(flat, cull, fill, front_ccw) \
+    VGL_RS_S0_EX(flat, cull, fill, front_ccw, 1u, 1u)
 
 /* VirGL Sampler State S0 bitfield helpers (bits 6..8 = wrap_r, bits 20..25 = max_anisotropy) */
 #define VGL_SAMP_S0_EX(ws, wt, wr, minf, mipf, magf, max_aniso) \
