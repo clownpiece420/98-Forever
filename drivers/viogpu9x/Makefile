@@ -43,8 +43,8 @@ viogpu9.drv: drv_thunks.obj viogpu9_drv.obj viogpu9_drv.res viogpu9_drv.lnk fix_
 	python3 fix_drv.py $@
 
 VIOGPUDD_CFLAGS := -O2 -msse2 -mfpmath=sse -mpreferred-stack-boundary=2 -mtune=skylake $(EXTRA_CFLAGS) -Wall -Wextra -Wstack-usage=2000 -fno-builtin
-VIOGPUDD_HDRS   := viogpu_ioctl.h viogpu_ddhal.h viogpu_d3d.h viogpu_d3d8_ddi.h viogpu_d3d9_ddi.h viogpu_d3d_int.h viogpu_dx9.h viogpu_vs8.h viogpu_ps8.h virtio_modern.h virgl_gl.h
-VIOGPUDD_OBJS   := viogpudd.o viogpud3d.o viogpu_vs8.o viogpu_ps8.o viogpu_dx9.o
+VIOGPUDD_HDRS   := viogpu_ioctl.h viogpu_ddhal.h viogpu_d3d.h viogpu_d3d8_ddi.h viogpu_d3d9_ddi.h viogpu_d3d_int.h viogpu_dx9.h viogpu_vs8.h viogpu_ps8.h viogpu_vs9.h viogpu_ps9.h virtio_modern.h virgl_gl.h
+VIOGPUDD_OBJS   := viogpudd.o viogpud3d.o viogpu_vs8.o viogpu_ps8.o viogpu_vs9.o viogpu_ps9.o viogpu_dx9.o
 
 viogpudd.o: viogpudd.c viogpu_ioctl.h viogpu_ddhal.h viogpu_d3d.h viogpu_d3d8_ddi.h viogpu_d3d9_ddi.h virtio_modern.h
 	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
@@ -56,6 +56,12 @@ viogpu_vs8.o: viogpu_vs8.c viogpu_vs8.h viogpu_d3d8_ddi.h virgl_gl.h
 	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
 
 viogpu_ps8.o: viogpu_ps8.c viogpu_ps8.h viogpu_d3d8_ddi.h virgl_gl.h
+	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
+
+viogpu_vs9.o: viogpu_vs9.c viogpu_vs9.h
+	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
+
+viogpu_ps9.o: viogpu_ps9.c viogpu_ps9.h
 	$(MINGW) $(VIOGPUDD_CFLAGS) -c -o $@ $<
 
 viogpu_dx9.o: viogpu_dx9.c $(VIOGPUDD_HDRS)

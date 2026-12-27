@@ -25,6 +25,8 @@
 #include "viogpu_d3d9_ddi.h"
 #include "viogpu_vs8.h"
 #include "viogpu_ps8.h"
+#include "viogpu_vs9.h"
+#include "viogpu_ps9.h"
 #include "virgl_gl.h"
 
 /* VirGL target & bind constants (verified against virtio_gpu.h & virgl_protocol.h) */
@@ -619,18 +621,30 @@ typedef struct {
     uint32_t   virgl_ps_handle;
     uint32_t   last_frame;
     ps8_info_t info;
+    /* Lean per-variant SM 2.0/3.0 constant layout metadata (10 bytes) */
+    uint16_t   ps9_max_constf;
+    uint8_t    ps9_uses_int;
+    uint8_t    ps9_uses_bool;
+    uint8_t    ps9_bool_base;
+    uint8_t    ps9_fog_base;
+    uint8_t    ps9_const0_n;
+    uint8_t    ps9_has_fog;
 } dx8_ps_var_t;
 
 typedef struct {
-    int          used;
-    DWORD        handle;
-    uint32_t    *code;
-    uint32_t     code_dwords;
-    uint32_t     version;
-    uint8_t      tex_used_mask;
-    uint8_t      uses_bump_mask;
-    dx8_ps_var_t vars[MAX_DX8_PS_VARS];
-    int          var_evict;
+    int               used;
+    DWORD             handle;
+    uint32_t         *code;
+    uint32_t          code_dwords;
+    uint32_t          version;
+    uint8_t           tex_used_mask;
+    uint8_t           uses_bump_mask;
+    uint8_t           is_sm2;          /* 1 for ps_2_0 / ps_2_a / ps_2_b / ps_3_0 */
+    uint16_t          tex_used_mask_16;
+    ps9_info_t        info9;
+    ps9_def_consts_t *def_consts9;
+    dx8_ps_var_t      vars[MAX_DX8_PS_VARS];
+    int               var_evict;
 } dx8_ps_t;
 
 typedef struct {
@@ -1178,6 +1192,7 @@ void     end_ib_write(d3d_ctx_t *ctx, uint32_t ib_off, uint32_t ibytes,
 void     viogpu_d3d_dyn_vb_write(d3d_ctx_t *ctx, uint32_t vb_off, const void *src, uint32_t bytes);
 void     gpu_drain_and_reset_vb(d3d_ctx_t *ctx);
 void     gpu_drain_and_reset_ib(d3d_ctx_t *ctx);
+void     gpu_drain_and_reset_ubo(d3d_ctx_t *ctx);
 void     ctx_set_vertex_buffers(d3d_ctx_t *ctx, uint32_t n,
                                 const uint32_t *res, const uint32_t *stride, const uint32_t *off);
 void     viogpu_d3d_set_vertex_buffer1(d3d_ctx_t *ctx, uint32_t res_id, uint32_t stride, uint32_t off);

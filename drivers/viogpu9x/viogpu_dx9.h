@@ -48,6 +48,7 @@ typedef struct {
     int                used;
     DWORD              handle;
     uint32_t           version;
+    uint8_t            is_vs9;           /* 1 for vs_2_0 / vs_2_x / vs_3_0 */
     uint32_t          *code;
     uint32_t           code_dwords;
     uint32_t           num_dcls;
@@ -57,6 +58,8 @@ typedef struct {
     vs8_decl_t         synth_decl;       /* identity mapping vreg -> IN[k] for vs_1_1 compile */
     vs8_info_t         info;
     vs8_decl_consts_t *def_consts;
+    vs9_info_t         info9;
+    vs9_def_consts_t  *def_consts9;
     uint32_t           virgl_vs_handle;  /* compiled TGSI VERT shader handle */
     /* Cached wrapper dx8_vs_t so existing bind_dx8_prog_vs/sync_dx8_vs_ubo_consts work unmodified! */
     dx8_vs_t           vs8_bridge;
@@ -125,6 +128,12 @@ typedef struct {
     int32_t  ps_consti[DX9_MAX_CONSTI][4];
     uint16_t ps_constb_mask;
     DWORD    ps_constb[DX9_MAX_CONSTB];
+    uint32_t vs_constf_mask[8];
+    float    vs_constf[DX9_MAX_VS_CONSTF][4];
+    uint32_t ps_constf_mask[7];
+    float    ps_constf[DX9_MAX_PS_CONSTF][4];
+    uint32_t ext_tss_mask[8];
+    DWORD    ext_tss[8][32];
 } dx9_sb_ext_t;
 
 /* Per-context DX9 extension state (heap-allocated via VirtualAlloc lazily on DX9 contexts only) */
@@ -178,15 +187,39 @@ typedef struct d3d_dx9_state {
     uint8_t         last_fs_has_const;
     uint8_t         srgb_tex[16];                   /* D3DTSS_SRGBTEXTURE for samplers 0..15 */
     DWORD           ext_tss[8][32];                 /* Samplers 8..15 state (for SM 2.0/3.0) */
+    uint32_t        bound_ext_sview[8];             /* Bound VirGL sampler views for slots 8..15 */
+    uint32_t        bound_ext_samp[8];              /* Bound VirGL sampler states for slots 8..15 */
+    uint8_t         ext_samp_dirty_mask;            /* Dirty bitmask for samplers 8..15 */
+    uint8_t         ext_sview_active;               /* 1 if slots 8..15 currently bound on VirGL */
+    uint8_t         last_ext_tex_kind[8];           /* Cached tex_kind for stages 8..15 */
     DWORD           vtx_samp[4][16];                /* Vertex texture samplers 257..260 (SM 3.0) */
 
     /* Extended Shader Constant Banks (float/int/bool for SM 1/2/3 + StateBlocks!) */
+    float           vs_constf[DX9_MAX_VS_CONSTF][4];
+    float           ps_constf[DX9_MAX_PS_CONSTF][4];
     int32_t         vs_consti[DX9_MAX_CONSTI][4];
     DWORD           vs_constb[DX9_MAX_CONSTB];
     int32_t         ps_consti[DX9_MAX_CONSTI][4];
     DWORD           ps_constb[DX9_MAX_CONSTB];
+    uint8_t         vs_constf_dirty;
+    uint8_t         ps_constf_dirty;
     uint8_t         vs_constib_dirty;
     uint8_t         ps_constib_dirty;
+    uint8_t         last_vs9_const0_n;
+    uint8_t         last_vs9_c0_flags;
+    uint8_t         last_vs9_had_defs;
+    dx9_vsfunc_t   *last_vs9_def_obj;
+    uint32_t        bound_ps_ubo_res;
+    uint32_t        bound_ps_ubo_off;
+    uint32_t        bound_ps_ubo_len;
+    uint16_t        last_ps9_max_constf;
+    uint8_t         last_ps9_const0_n;
+    uint8_t         last_ps9_c0_flags;
+    uint8_t         last_ps9_had_fog;
+
+    /* Lazy heap buffers for SM 2.0/3.0 TGSI compiler (32 KB scratch + 64 KB TGSI text) */
+    void           *shader_scratch;
+    char           *tgsi_buf;
 
     /* Hardware Queries (Occlusion / Event / Timestamp) + dual VirGL buffers (CUSTOM + QBO) */
     dx9_query_t    *queries;          /* lazy pool [DX9_MAX_QUERIES] */
@@ -258,6 +291,7 @@ int   viogpu_dx9_bind_dsa_state(d3d_ctx_t *ctx, int any_ck_active);
 int   viogpu_dx9_bind_rs_state(d3d_ctx_t *ctx, int is_rhw, int prog_vs_active,
                                int is_pts, int per_vtx_psize, int sprite_en);
 uint32_t viogpu_dx9_get_srgb_sview(d3d_ctx_t *ctx, d3d_surf_t *ts, int lvl0_only);
+int      viogpu_dx9_sview_matches_res(const d3d_dx9_state_t *dx9, uint32_t res_id, uint32_t sv_h);
 uint32_t viogpu_dx9_pipe_fmt_to_srgb(uint32_t pipe_fmt);
 int      viogpu_dx9_pipe_fmt_is_float(uint32_t pipe_fmt);
 void     viogpu_dx9_generate_mips(d3d_ctx_t *ctx, d3d_surf_t *ts, DWORD filter);
@@ -275,6 +309,14 @@ void  viogpu_dx9_sb_create_typed(d3d_ctx_t *ctx, uint32_t sb_idx, D3DSTATEBLOCKT
 void  viogpu_dx9_sb_capture(d3d_ctx_t *ctx, uint32_t sb_idx);
 void  viogpu_dx9_sb_execute(d3d_ctx_t *ctx, uint32_t sb_idx);
 void  viogpu_dx9_sb_record_stream_off0(d3d_ctx_t *ctx, uint32_t stream);
+
+/* DX9 Shader Model 2.0 / 3.0 Runtime Hooks */
+void  viogpu_dx9_set_vs_constf(d3d_ctx_t *ctx, uint32_t reg, uint32_t count, const float *vals);
+void  viogpu_dx9_set_ps_constf(d3d_ctx_t *ctx, uint32_t reg, uint32_t count, const float *vals);
+void  viogpu_dx9_sync_vs9_consts(d3d_ctx_t *ctx, dx9_vsfunc_t *vf, int force_const0,
+                                 uint32_t pmin_u, uint32_t pmax_u);
+int   viogpu_dx9_bind_ps9(d3d_ctx_t *ctx, dx8_ps_t *ps, const uint32_t tex_kind[16],
+                          uint32_t fs_fog_mode, uint32_t fs_fog_use_z);
 
 /* DX9 Format Helper shared by viogpud3d.c & viogpu_dx9.c */
 int   viogpu_dx9_ddpf_to_virgl(const DDPIXELFORMAT *pf, int is_rtt, int is_vol, int ck_en,
