@@ -1,6 +1,7 @@
 /*
  * bios_config.c - Declarative schema, line-preserving parser & atomic CMOS saver
  */
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "bios_schema.h"
