@@ -169,6 +169,7 @@ typedef struct {
     int                post_delay_sec;  /* 0=immediate, >0=seconds, -1=wait for keypress */
     bool               post_wait_key;
     bool               post_hold_boot;       /* Hold POST while initramfs/host GPU initializes */
+    bool               post_wait_config;     /* Show WAIT for Memory Test until real rootfs conf is loaded */
     bool               post_entering_setup;  /* Visual "[Entering SETUP...]" ack during early boot */
 
     /* Main menu 2-column cursor: col 0 (0..5) | col 1 (0..7) */

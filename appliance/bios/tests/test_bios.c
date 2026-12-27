@@ -1354,7 +1354,8 @@ static void test_early_boot_post_hold_and_entering_setup(void) {
 
     bios_state_t st;
     bios_ui_init(&st, &cfg, &sys, true);
-    st.post_hold_boot = true;
+    st.post_hold_boot   = true;
+    st.post_wait_config = true;
 
     /* While post_hold_boot is true, tick must NEVER auto-boot and Enter/Space must not skip */
     for (int i = 0; i < 20; i++) {
@@ -1364,18 +1365,24 @@ static void test_early_boot_post_hold_and_entering_setup(void) {
     CHECK(bios_ui_handle_key(&st, BKEY_ENTER) == BACT_NONE);
     CHECK(bios_ui_handle_key(&st, BKEY_SPACE) == BACT_NONE);
 
-    /* Render must show WAIT for VirtIO & Stage-3 GPU while host drivers are still loading */
+    /* Render must show WAIT for Memory Test, Extended Memory, VirtIO & Stage-3 GPU during early boot */
     bios_grid_t g;
     bios_ui_render(&st, &g);
-    char row10[BIOS_COLS + 1], row11[BIOS_COLS + 1], row23[BIOS_COLS + 1];
+    char row6[BIOS_COLS + 1], row7[BIOS_COLS + 1], row10[BIOS_COLS + 1], row11[BIOS_COLS + 1], row23[BIOS_COLS + 1];
     for (int c = 0; c < BIOS_COLS; c++) {
+        row6[c]  = (char)g.cells[6][c].ch;
+        row7[c]  = (char)g.cells[7][c].ch;
         row10[c] = (char)g.cells[10][c].ch;
         row11[c] = (char)g.cells[11][c].ch;
         row23[c] = (char)g.cells[23][c].ch;
     }
+    row6[BIOS_COLS]  = '\0';
+    row7[BIOS_COLS]  = '\0';
     row10[BIOS_COLS] = '\0';
     row11[BIOS_COLS] = '\0';
     row23[BIOS_COLS] = '\0';
+    CHECK(strstr(row6,  "Memory Test     : WAIT") != NULL);
+    CHECK(strstr(row7,  "Extended Memory : WAIT") != NULL);
     CHECK(strstr(row10, "VirtIO Driver Stack... WAIT") != NULL);
     CHECK(strstr(row10, "WARN") == NULL);
     CHECK(strstr(row11, "Stage-3 GPU Portal") != NULL && strstr(row11, "WAIT") != NULL);
@@ -1390,16 +1397,23 @@ static void test_early_boot_post_hold_and_entering_setup(void) {
     CHECK(strstr(row23, "[Entering SETUP...]") != NULL);
     st.post_entering_setup = false;
 
-    /* Once host becomes ready, WAIT resolves to real status and countdown runs full post_delay_sec */
-    st.post_hold_boot = false;
-    st.post_ready_ms  = 0u;
+    /* Once real config & host become ready, WAIT resolves to real memory OK & driver status */
+    st.post_wait_config = false;
+    st.post_hold_boot   = false;
+    st.post_ready_ms    = 0u;
     bios_ui_render(&st, &g);
     for (int c = 0; c < BIOS_COLS; c++) {
+        row6[c]  = (char)g.cells[6][c].ch;
+        row7[c]  = (char)g.cells[7][c].ch;
         row10[c] = (char)g.cells[10][c].ch;
         row11[c] = (char)g.cells[11][c].ch;
     }
+    row6[BIOS_COLS]  = '\0';
+    row7[BIOS_COLS]  = '\0';
     row10[BIOS_COLS] = '\0';
     row11[BIOS_COLS] = '\0';
+    CHECK(strstr(row6,  "3145728K OK") != NULL);
+    CHECK(strstr(row7,  "33554432K OK") != NULL);
     CHECK(strstr(row10, "WARN (No KVM / TCG)") != NULL);
     CHECK(strstr(row11, "Stage-2 2D Fallback Active") != NULL);
     CHECK(bios_ui_tick(&st, 1000u) == BACT_NONE);

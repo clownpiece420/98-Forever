@@ -13,8 +13,4 @@ esac
 if [ -x /usr/local/bin/cirno-bios ]; then
   copy_exec /usr/local/bin/cirno-bios /bin/cirno-bios
 fi
-if [ -r /etc/win98-appliance.conf ]; then
-  mkdir -p "${DESTDIR}/etc"
-  cp -p /etc/win98-appliance.conf "${DESTDIR}/etc/win98-appliance.conf"
-fi
 exit 0

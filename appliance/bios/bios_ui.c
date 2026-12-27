@@ -866,41 +866,48 @@ static void render_post(const bios_state_t *st, bios_grid_t *g) {
     snprintf(buf, sizeof(buf), "%.52s (%dT)", st->sys.cpu_model, st->sys.cpu_cores);
     grid_puts_n(g, 5, 1, 60, buf, VGA_LGRAY, VGA_BLACK);
 
-    uint64_t gkb = st->sys.guest_ram_kb ? st->sys.guest_ram_kb : 3145728ULL;
-    uint64_t hkb = st->sys.host_ram_kb  ? st->sys.host_ram_kb  : 8388608ULL;
-    uint64_t shown_gkb = gkb;
-    uint64_t shown_hkb = hkb;
-    if (st->post_elapsed_ms < 220u) {
-        shown_gkb = (gkb * (uint64_t)(st->post_elapsed_ms + 30u)) / 250u;
-        shown_gkb = (shown_gkb / 16384ULL) * 16384ULL;
-        if (shown_gkb > gkb) shown_gkb = gkb;
-        shown_hkb = 0;
-    } else if (st->post_elapsed_ms < 420u) {
-        uint64_t frac = st->post_elapsed_ms - 220u;
-        shown_hkb = (hkb * (frac + 20u)) / 220u;
-        shown_hkb = (shown_hkb / 65536ULL) * 65536ULL;
-        if (shown_hkb > hkb) shown_hkb = hkb;
-    }
-
-    const char *himem_tag = (gkb <= 524288ULL) ? "[HIMEM Safe Mode]" : "[HIMEM Enabled]";
-    if (shown_gkb >= gkb) {
-        snprintf(buf, sizeof(buf), "Memory Test     : %8lluK ", (unsigned long long)gkb);
-        grid_puts(g, 6, 1, buf, VGA_LGRAY, VGA_BLACK);
-        int col = 1 + (int)strlen(buf);
-        grid_puts(g, 6, col, "OK", VGA_LGREEN, VGA_BLACK);
-        grid_puts(g, 6, col + 4, himem_tag, VGA_LGRAY, VGA_BLACK);
+    if (st->post_wait_config) {
+        grid_puts(g, 6, 1, "Memory Test     : ", VGA_LGRAY, VGA_BLACK);
+        grid_puts(g, 6, 19, "WAIT", VGA_YELLOW, VGA_BLACK);
+        grid_puts(g, 7, 1, "Extended Memory : ", VGA_LGRAY, VGA_BLACK);
+        grid_puts(g, 7, 19, "WAIT", VGA_YELLOW, VGA_BLACK);
     } else {
-        snprintf(buf, sizeof(buf), "Memory Test     : %8lluK", (unsigned long long)shown_gkb);
-        grid_puts(g, 6, 1, buf, VGA_LGRAY, VGA_BLACK);
-    }
+        uint64_t gkb = st->sys.guest_ram_kb ? st->sys.guest_ram_kb : 3145728ULL;
+        uint64_t hkb = st->sys.host_ram_kb  ? st->sys.host_ram_kb  : 8388608ULL;
+        uint64_t shown_gkb = gkb;
+        uint64_t shown_hkb = hkb;
+        if (st->post_elapsed_ms < 220u) {
+            shown_gkb = (gkb * (uint64_t)(st->post_elapsed_ms + 30u)) / 250u;
+            shown_gkb = (shown_gkb / 16384ULL) * 16384ULL;
+            if (shown_gkb > gkb) shown_gkb = gkb;
+            shown_hkb = 0;
+        } else if (st->post_elapsed_ms < 420u) {
+            uint64_t frac = st->post_elapsed_ms - 220u;
+            shown_hkb = (hkb * (frac + 20u)) / 220u;
+            shown_hkb = (shown_hkb / 65536ULL) * 65536ULL;
+            if (shown_hkb > hkb) shown_hkb = hkb;
+        }
 
-    if (shown_hkb >= hkb) {
-        snprintf(buf, sizeof(buf), "Extended Memory : %8lluK ", (unsigned long long)hkb);
-        grid_puts(g, 7, 1, buf, VGA_LGRAY, VGA_BLACK);
-        grid_puts(g, 7, 1 + (int)strlen(buf), "OK", VGA_LGREEN, VGA_BLACK);
-    } else if (shown_hkb > 0) {
-        snprintf(buf, sizeof(buf), "Extended Memory : %8lluK", (unsigned long long)shown_hkb);
-        grid_puts(g, 7, 1, buf, VGA_LGRAY, VGA_BLACK);
+        const char *himem_tag = (gkb <= 524288ULL) ? "[HIMEM Safe Mode]" : "[HIMEM Enabled]";
+        if (shown_gkb >= gkb) {
+            snprintf(buf, sizeof(buf), "Memory Test     : %8lluK ", (unsigned long long)gkb);
+            grid_puts(g, 6, 1, buf, VGA_LGRAY, VGA_BLACK);
+            int col = 1 + (int)strlen(buf);
+            grid_puts(g, 6, col, "OK", VGA_LGREEN, VGA_BLACK);
+            grid_puts(g, 6, col + 4, himem_tag, VGA_LGRAY, VGA_BLACK);
+        } else {
+            snprintf(buf, sizeof(buf), "Memory Test     : %8lluK", (unsigned long long)shown_gkb);
+            grid_puts(g, 6, 1, buf, VGA_LGRAY, VGA_BLACK);
+        }
+
+        if (shown_hkb >= hkb) {
+            snprintf(buf, sizeof(buf), "Extended Memory : %8lluK ", (unsigned long long)hkb);
+            grid_puts(g, 7, 1, buf, VGA_LGRAY, VGA_BLACK);
+            grid_puts(g, 7, 1 + (int)strlen(buf), "OK", VGA_LGREEN, VGA_BLACK);
+        } else if (shown_hkb > 0) {
+            snprintf(buf, sizeof(buf), "Extended Memory : %8lluK", (unsigned long long)shown_hkb);
+            grid_puts(g, 7, 1, buf, VGA_LGRAY, VGA_BLACK);
+        }
     }
 
     grid_puts(g, 9, 1, "VirtIO Paravirtual BIOS Extension v1.0", VGA_LGRAY, VGA_BLACK);

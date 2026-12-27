@@ -362,11 +362,17 @@ int main(int argc, char **argv) {
     }
 
     bios_config_t cfg;
-    int lrc = bios_config_load(&cfg, conf_path);
-    if (lrc != 0) {
-        fprintf(stderr, "cirno-bios: warning: could not read %s (%s); using defaults\n",
-                conf_path, strerror(-lrc));
+    if (early_boot) {
+        /* Rootfs /etc/win98-appliance.conf is not mounted yet during initramfs;
+         * show WAIT for memory tests until --boot-handoff reads the live config. */
         bios_config_init_defaults(&cfg);
+    } else {
+        int lrc = bios_config_load(&cfg, conf_path);
+        if (lrc != 0) {
+            fprintf(stderr, "cirno-bios: warning: could not read %s (%s); using defaults\n",
+                    conf_path, strerror(-lrc));
+            bios_config_init_defaults(&cfg);
+        }
     }
 
     if (check_conf) {
@@ -513,10 +519,12 @@ int main(int argc, char **argv) {
     bios_ui_set_runtime(&st, &rt);
     uint32_t fb_settle_ms = 0u;
     if (early_boot) {
-        st.post_hold_boot = true;
+        st.post_hold_boot   = true;
+        st.post_wait_config = true;
     } else if (boot_handoff && start_post) {
-        /* Skip duplicate memory count-up animation since --early-boot already played it */
-        st.post_elapsed_ms     = 500u;
+        /* Real rootfs config is now loaded -> play authentic live memory count-up! */
+        st.post_elapsed_ms     = 0u;
+        st.post_wait_config    = false;
         st.post_hold_boot      = !gpu_ready_now;
         st.post_entering_setup = queued_setup;
         if (gpu_ready_now && st.post_delay_sec > 0 && !st.post_wait_key) {

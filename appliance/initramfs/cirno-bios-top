@@ -19,6 +19,6 @@ for opt in $CMDLINE; do
 done
 
 if [ -x /bin/cirno-bios ]; then
-  /bin/cirno-bios --early-boot --conf /etc/win98-appliance.conf </dev/null >/dev/null 2>&1 &
+  /bin/cirno-bios --early-boot </dev/null >/dev/null 2>&1 &
 fi
 exit 0
