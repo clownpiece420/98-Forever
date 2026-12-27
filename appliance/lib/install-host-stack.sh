@@ -86,9 +86,7 @@ win98_install_host_scripts() {
   mkdir -p "${rootfs}/usr/local/bin" "${rootfs}/usr/local/share/win98-appliance" \
            "${rootfs}/etc/fonts" "${rootfs}/etc/win98-appliance" \
            "${rootfs}/etc/systemd/system" "${rootfs}/usr/share/doc/win98-appliance" \
-           "${rootfs}/etc/initramfs-tools/hooks" \
-           "${rootfs}/etc/initramfs-tools/scripts/init-top" \
-           "${rootfs}/etc/initramfs-tools/scripts/local-bottom"
+           "${rootfs}/etc/initramfs-tools/hooks" "${rootfs}/etc/initramfs-tools/scripts/init-top"
 
   install -m 0755 "${lab_root}/scripts/portal-open.py"               "${rootfs}/usr/local/bin/portal-open"
   install -m 0755 "${lab_root}/scripts/xdg-open"                     "${rootfs}/usr/local/bin/xdg-open"
@@ -112,9 +110,8 @@ win98_install_host_scripts() {
   install -m 0644 "${lab_root}/appliance/config/fonts-local.conf"    "${rootfs}/etc/fonts/local.conf"
   install -m 0644 "${lab_root}/appliance/systemd/cirno-bios.service" "${rootfs}/etc/systemd/system/cirno-bios.service"
   install -m 0644 "${lab_root}/appliance/systemd/win98-appliance.service" "${rootfs}/etc/systemd/system/win98-appliance.service"
-  install -m 0755 "${lab_root}/appliance/initramfs/cirno-bios-hook"         "${rootfs}/etc/initramfs-tools/hooks/cirno-bios"
-  install -m 0755 "${lab_root}/appliance/initramfs/cirno-bios-top"          "${rootfs}/etc/initramfs-tools/scripts/init-top/cirno-bios"
-  install -m 0755 "${lab_root}/appliance/initramfs/cirno-bios-local-bottom" "${rootfs}/etc/initramfs-tools/scripts/local-bottom/cirno-bios"
+  install -m 0755 "${lab_root}/appliance/initramfs/cirno-bios-hook"  "${rootfs}/etc/initramfs-tools/hooks/cirno-bios"
+  install -m 0755 "${lab_root}/appliance/initramfs/cirno-bios-top"   "${rootfs}/etc/initramfs-tools/scripts/init-top/cirno-bios"
   install -m 0644 "${lab_root}/appliance/README.md"                  "${rootfs}/usr/share/doc/win98-appliance/README.md" 2>/dev/null || true
 
   if [[ "${keep_existing_conf}" != "1" || ! -f "${rootfs}/etc/win98-appliance.conf" ]]; then

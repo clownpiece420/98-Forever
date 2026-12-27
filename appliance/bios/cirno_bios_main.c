@@ -34,11 +34,12 @@
 
 #define DEFAULT_CONF_PATH    "/etc/win98-appliance.conf"
 #define STAGED_PENDING_PATH  "/run/win98-appliance/bios-pending.conf"
-#define EARLY_PID_PATH       "/run/cirno-bios-early.pid"
-#define EARLY_SETUP_FLAG     "/run/cirno-bios.enter-setup"
-#define EARLY_LIVE_CONF_PATH "/run/cirno-bios-live.conf"
-#define EARLY_GOLDEN_FLAG    "/run/cirno-bios.golden-ok"
-#define EARLY_MEM_DONE_FLAG  "/run/cirno-bios.mem-done"
+#define EARLY_PID_NAME       "cirno-bios-early.pid"
+#define EARLY_SETUP_NAME     "cirno-bios.enter-setup"
+#define EARLY_MEM_DONE_NAME  "cirno-bios.mem-done"
+#define EARLY_PID_PATH       "/run/" EARLY_PID_NAME
+#define EARLY_SETUP_FLAG     "/run/" EARLY_SETUP_NAME
+#define EARLY_MEM_DONE_FLAG  "/run/" EARLY_MEM_DONE_NAME
 #define BIOS_EXIT_BOOT       0
 #define BIOS_EXIT_SHELL      10
 
@@ -154,8 +155,8 @@ static void sleep_ms(int ms) {
     }
 }
 
-static void write_pid_file(const char *path) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+static void write_pid_file_at(int dfd, const char *name) {
+    int fd = openat(dfd, name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return;
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%ld\n", (long)getpid());
@@ -166,15 +167,20 @@ static void write_pid_file(const char *path) {
     close(fd);
 }
 
-static void remove_own_pid_file(const char *path) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) return;
-    long p = 0;
-    int ok = (fscanf(fp, "%ld", &p) == 1);
-    fclose(fp);
-    if (ok && p == (long)getpid()) {
-        (void)unlink(path);
+static void remove_own_pid_file_at(int dfd, const char *name) {
+    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[32] = { 0 };
+    ssize_t rd = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (rd > 0 && atol(buf) == (long)getpid()) {
+        (void)unlinkat(dfd, name, 0);
     }
+}
+
+static void touch_flag_file_at(int dfd, const char *name) {
+    int fd = openat(dfd, name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
 }
 
 static bool pid_is_cirno_bios(pid_t pid) {
@@ -219,11 +225,6 @@ static void handoff_stop_early_daemon(void) {
         }
     }
     (void)unlink(EARLY_PID_PATH);
-}
-
-static void touch_flag_file(const char *path) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd >= 0) close(fd);
 }
 
 static bool consume_flag_file(const char *path) {
@@ -463,12 +464,25 @@ int main(int argc, char **argv) {
 
     install_signals();
 
+    int run_dfd  = -1;
+    int proc_dfd = -1;
+    dev_t orig_root_dev = 0;
+    bool followed_root  = false;
+
     const char *fb_dev = getenv("WIN98_FB_DEV");
     if (early_boot) {
         /* Standard systemd/Plymouth convention: leading '@' in argv[0] tells
          * systemd not to terminate our initramfs splash before --boot-handoff. */
         if (argc > 0 && argv[0] && argv[0][0]) {
             argv[0][0] = '@';
+        }
+        /* Pin dirfds to live /run and /proc superblocks BEFORE initramfs runs
+         * `mount --move /run /root/run` and `switch_root`! */
+        run_dfd  = open("/run",  O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        proc_dfd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        struct stat orig_rst;
+        if (stat("/", &orig_rst) == 0) {
+            orig_root_dev = orig_rst.st_dev;
         }
         /* Wait briefly for efifb / simpledrm /dev/fb0 to register right after GRUB */
         const char *dev = (fb_dev && fb_dev[0]) ? fb_dev : "/dev/fb0";
@@ -477,6 +491,8 @@ int main(int argc, char **argv) {
             sleep_ms(50);
         }
         if (access(dev, R_OK | W_OK) != 0) {
+            if (run_dfd >= 0) close(run_dfd);
+            if (proc_dfd >= 0) close(proc_dfd);
             return 0; /* Headless / no framebuffer -> exit quietly */
         }
     }
@@ -492,13 +508,13 @@ int main(int argc, char **argv) {
             queued_setup = true;
         }
         early_mem_done = consume_flag_file(EARLY_MEM_DONE_FLAG);
-        (void)unlink(EARLY_LIVE_CONF_PATH);
-        (void)unlink(EARLY_GOLDEN_FLAG);
     }
 
     bios_io_t io;
     const char *tty_override = early_boot ? "/dev/tty1" : NULL;
     if (bios_io_open_tty(&io, io_mode, fb_dev, tty_override) != 0) {
+        if (run_dfd >= 0) close(run_dfd);
+        if (proc_dfd >= 0) close(proc_dfd);
         if (early_boot) return 0;
         if (boot_handoff) {
             restore_vt_text_fallback("/dev/tty1");
@@ -508,8 +524,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (early_boot) {
-        write_pid_file(EARLY_PID_PATH);
+    if (early_boot && run_dfd >= 0) {
+        write_pid_file_at(run_dfd, EARLY_PID_NAME);
     }
 
     /* Re-probe fresh host telemetry right before rendering (all drivers/network/SSH now up!) */
@@ -558,28 +574,45 @@ int main(int argc, char **argv) {
         if (t_now - last_probe_ms >= 250ULL) {
             last_probe_ms = t_now;
             bios_io_ensure_raw_tty(&io);
-            if (io.active_mode == BIO_MODE_FB) {
+            if (early_boot && !followed_root && proc_dfd >= 0) {
+                /* Once run-init switches PID 1 into the real rootfs, follow PID 1 via
+                 * pinned proc_dfd ("1/root") so /etc/win98-appliance.conf, /dev, /proc,
+                 * /sys, and /var/lib/win98-disks become immediately live! */
+                int nr = openat(proc_dfd, "1/root", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (nr >= 0) {
+                    struct stat nst;
+                    if (fstat(nr, &nst) == 0 && nst.st_dev != orig_root_dev &&
+                        faccessat(nr, "etc", F_OK, 0) == 0) {
+                        if (fchdir(nr) == 0 && chroot(".") == 0) {
+                            followed_root = true;
+                            close(proc_dfd);
+                            proc_dfd = -1;
+                            bios_config_t live_cfg;
+                            if (bios_config_load(&live_cfg, conf_path) == 0) {
+                                int r_idx = bios_find_item_by_key("WIN98_RAM_MB");
+                                if (r_idx >= 0) {
+                                    guest_ram_mb = atoi(bios_config_get_value(&live_cfg, r_idx));
+                                }
+                                st.cfg = live_cfg;
+                            }
+                            st.post_wait_config = false;
+                            st.post_elapsed_ms  = 0u; /* Run real live Award RAM count-up now! */
+                            if (run_dfd >= 0) {
+                                touch_flag_file_at(run_dfd, EARLY_MEM_DONE_NAME);
+                            }
+                        }
+                    }
+                    close(nr);
+                }
+            }
+            if (io.active_mode == BIO_MODE_FB && (!early_boot || followed_root)) {
                 if (bios_io_check_fb_reopen(&io, fb_dev)) {
                     first_frame = true;
                 }
             }
             if (st.screen == BSCR_POST) {
-                if (early_boot && st.post_wait_config && access(EARLY_LIVE_CONF_PATH, R_OK) == 0) {
-                    bios_config_t live_cfg;
-                    if (bios_config_load(&live_cfg, EARLY_LIVE_CONF_PATH) == 0) {
-                        int r_idx = bios_find_item_by_key("WIN98_RAM_MB");
-                        if (r_idx >= 0) {
-                            guest_ram_mb = atoi(bios_config_get_value(&live_cfg, r_idx));
-                        }
-                        st.cfg = live_cfg;
-                        st.post_wait_config = false;
-                        st.post_elapsed_ms  = 0u; /* Start real Award RAM count-up right now! */
-                        touch_flag_file(EARLY_MEM_DONE_FLAG);
-                    }
-                }
-                bios_sysinfo_probe(&st.sys, guest_ram_mb, disk_path, golden_path);
-                if (early_boot && !st.sys.golden_backup_ok && access(EARLY_GOLDEN_FLAG, F_OK) == 0) {
-                    st.sys.golden_backup_ok = true;
+                if (!early_boot || followed_root) {
+                    bios_sysinfo_probe(&st.sys, guest_ram_mb, disk_path, golden_path);
                 }
                 if (boot_handoff && st.post_hold_boot && host_boot_gpu_ready(t_now - start_ms)) {
                     if (io.active_mode == BIO_MODE_FB && bios_io_check_fb_reopen(&io, fb_dev)) {
@@ -618,7 +651,9 @@ int main(int argc, char **argv) {
         if (early_boot) {
             if (key == BKEY_DEL || key == BKEY_F2 || key == BKEY_F12) {
                 st.post_entering_setup = true;
-                touch_flag_file(EARLY_SETUP_FLAG);
+                if (run_dfd >= 0) {
+                    touch_flag_file_at(run_dfd, EARLY_SETUP_NAME);
+                }
             }
             (void)bios_ui_tick(&st, dt);
             continue;
@@ -663,8 +698,12 @@ int main(int argc, char **argv) {
         if (g_got_handoff) {
             io.preserve_fb_on_close = true;
         }
-        remove_own_pid_file(EARLY_PID_PATH);
+        if (run_dfd >= 0) {
+            remove_own_pid_file_at(run_dfd, EARLY_PID_NAME);
+        }
     }
+    if (run_dfd >= 0) close(run_dfd);
+    if (proc_dfd >= 0) close(proc_dfd);
 
     bios_io_close(&io);
     if (g_got_signal) {
