@@ -60,7 +60,9 @@ typedef struct {
     vs8_decl_consts_t *def_consts;
     vs9_info_t         info9;
     vs9_def_consts_t  *def_consts9;
-    uint32_t           virgl_vs_handle;  /* compiled TGSI VERT shader handle */
+    uint32_t           virgl_vs_handle;  /* compiled TGSI VERT shader handle (default targets) */
+    /* Runtime VTF target-matched variants (only used when info9.vtf_samp_mask != 0!) */
+    struct { uint32_t used, key, virgl_vs_handle; } vtf_vars[4];
     /* Cached wrapper dx8_vs_t so existing bind_dx8_prog_vs/sync_dx8_vs_ubo_consts work unmodified! */
     dx8_vs_t           vs8_bridge;
 } dx9_vsfunc_t;
@@ -134,6 +136,10 @@ typedef struct {
     float    ps_constf[DX9_MAX_PS_CONSTF][4];
     uint32_t ext_tss_mask[8];
     DWORD    ext_tss[8][32];
+    uint32_t vtx_samp_mask[4];
+    DWORD    vtx_samp[4][32];
+    uint8_t  vtx_srgb_mask;
+    uint8_t  vtx_srgb[4];
 } dx9_sb_ext_t;
 
 /* Per-context DX9 extension state (heap-allocated via VirtualAlloc lazily on DX9 contexts only) */
@@ -192,7 +198,16 @@ typedef struct d3d_dx9_state {
     uint8_t         ext_samp_dirty_mask;            /* Dirty bitmask for samplers 8..15 */
     uint8_t         ext_sview_active;               /* 1 if slots 8..15 currently bound on VirGL */
     uint8_t         last_ext_tex_kind[8];           /* Cached tex_kind for stages 8..15 */
-    DWORD           vtx_samp[4][16];                /* Vertex texture samplers 257..260 (SM 3.0) */
+    DWORD           vtx_samp[4][32];                /* Vertex texture samplers 257..260 (SM 3.0 VTF) */
+    uint8_t         vtx_srgb[4];                    /* D3DTSS_SRGBTEXTURE for VTF samplers 0..3 */
+    uint32_t        bound_vtx_sview[4];             /* Bound VirGL VERT sampler views 0..3 */
+    uint32_t        bound_vtx_samp[4];              /* Bound VirGL VERT sampler states 0..3 */
+    uint8_t         vtx_samp_dirty_mask;            /* Dirty bitmask for VTF sampler states 0..3 */
+    uint8_t         vtx_tex_dirty;                  /* 1 if any VTF texture/sRGB changed */
+    uint8_t         vtx_sview_active;               /* 1 if VTF sampler views bound on VirGL */
+    uint8_t         any_bound_sysmem_vtx_tex;       /* 1 if any active VTF texture is sysmem */
+    uint8_t         last_vtx_tex_kind[4];           /* Cached tex_kind for VTF slots 0..3 */
+    uint32_t        last_np2_mask;                  /* 20-bit per-stage (0..15 PS, 16..19 VTF) NP2 2D flag */
 
     /* Extended Shader Constant Banks (float/int/bool for SM 1/2/3 + StateBlocks!) */
     float           vs_constf[DX9_MAX_VS_CONSTF][4];
@@ -315,8 +330,10 @@ void  viogpu_dx9_set_vs_constf(d3d_ctx_t *ctx, uint32_t reg, uint32_t count, con
 void  viogpu_dx9_set_ps_constf(d3d_ctx_t *ctx, uint32_t reg, uint32_t count, const float *vals);
 void  viogpu_dx9_sync_vs9_consts(d3d_ctx_t *ctx, dx9_vsfunc_t *vf, int force_const0,
                                  uint32_t pmin_u, uint32_t pmax_u);
+uint32_t viogpu_dx9_sync_vtf(d3d_ctx_t *ctx, dx9_vsfunc_t *vf);
 int   viogpu_dx9_bind_ps9(d3d_ctx_t *ctx, dx8_ps_t *ps, const uint32_t tex_kind[16],
-                          uint32_t fs_fog_mode, uint32_t fs_fog_use_z);
+                          uint32_t fs_fog_mode, uint32_t fs_fog_use_z, int is_pts,
+                          const dx9_vsfunc_t *active_vf);
 
 /* DX9 Format Helper shared by viogpud3d.c & viogpu_dx9.c */
 int   viogpu_dx9_ddpf_to_virgl(const DDPIXELFORMAT *pf, int is_rtt, int is_vol, int ck_en,

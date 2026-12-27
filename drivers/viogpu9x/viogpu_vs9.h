@@ -49,6 +49,8 @@ typedef struct vs9_out_decl_t {
     uint8_t usage;      /* D3DDECLUSAGE_* */
     uint8_t uindex;     /* 0..15 */
     uint8_t write_mask; /* bits 0..3 */
+    uint8_t tgsi_sem;   /* 0=POSITION, 1=PSIZE, 2=COLOR0, 3=COLOR1, 4=GENERIC */
+    uint8_t tgsi_idx;   /* GENERIC[tgsi_idx] or COLOR[tgsi_idx] */
 } vs9_out_decl_t;
 
 typedef struct vs9_info_t {
@@ -75,12 +77,14 @@ typedef struct vs9_info_t {
     uint8_t        writes_fog;        /* 1 if oFog written */
     uint8_t        writes_pts;        /* 1 if oPts / PSIZE written */
     uint8_t        vtf_samp_mask;     /* SM 3.0: bits 0..3 for vertex samplers 0..3 */
+    uint8_t        vtf_tex_types[VS9_MAX_SAMPS]; /* 0=2D, 1=CUBE, 2=3D declared target */
     uint8_t        is_sm3;            /* 1 if vs_3_0 */
     vs9_out_decl_t sm3_outs[VS9_MAX_OUTS]; /* SM 3.0 o0..o11 semantic declarations */
 } vs9_info_t;
 
 typedef struct vs9_compile_opts_t {
     uint8_t allow_sm3;           /* 0 in Stage 2 (reject vs_3_0), 1 in Stage 3 */
+    uint8_t has_vtf_targets;     /* 1 = force runtime vtf_targets[] (match bound VirGL sview target!) */
     uint8_t vtf_targets[VS9_MAX_SAMPS]; /* 0=2D, 1=CUBE, 2=3D (SM 3.0 VTF) */
 } vs9_compile_opts_t;
 

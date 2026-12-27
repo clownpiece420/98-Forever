@@ -1820,7 +1820,7 @@ static void surf_detach_gpu_fields(d3d_surf_t *s, surf_gpu_trash_t *trash) {
 }
 
 static void surf_release_gpu_trash(const surf_gpu_trash_t *tr) {
-    int i, any_obj = 0, need_unbind_sv = 0, need_rebind_fb = 0;
+    int i, any_obj = 0, need_unbind_sv = 0, need_unbind_vtx_sv = 0, need_rebind_fb = 0;
     d3d_ctx_t *ctx;
     uint32_t s;
     if (!tr) return;
@@ -1851,6 +1851,16 @@ static void surf_release_gpu_trash(const surf_gpu_trash_t *tr) {
             }
         }
     }
+    if (ctx->dx9 && ctx->dx9->vtx_sview_active) {
+        uint32_t fb_vsv = ctx->black_sview ? ctx->black_sview : ctx->white_sview;
+        for (s = 0u; s < 4u; s++) {
+            if ((tr->tex_sview && ctx->dx9->bound_vtx_sview[s] == tr->tex_sview) ||
+                (tr->tex_sview_lvl0 && ctx->dx9->bound_vtx_sview[s] == tr->tex_sview_lvl0)) {
+                ctx->dx9->bound_vtx_sview[s] = fb_vsv;
+                need_unbind_vtx_sv = 1;
+            }
+        }
+    }
     if (need_unbind_sv && ctx->white_sview) {
         cb_ensure(ctx, 3u + MAX_TEX_STAGES);
         cb_push(ctx, VIRGL_CMD0(VIRGL_CCMD_SET_SAMPLER_VIEWS, 0u, 2u + MAX_TEX_STAGES));
@@ -1866,6 +1876,19 @@ static void surf_release_gpu_trash(const surf_gpu_trash_t *tr) {
             ctx->dx9->ext_sview_active = 0u;
         }
         ctx->dirty |= CTX_DIRTY_TEX;
+    }
+    if (need_unbind_vtx_sv && (ctx->black_sview || ctx->white_sview)) {
+        uint32_t fb_vsv = ctx->black_sview ? ctx->black_sview : ctx->white_sview;
+        cb_ensure(ctx, 7u);
+        cb_push(ctx, VIRGL_CMD0(VIRGL_CCMD_SET_SAMPLER_VIEWS, 0u, 6u));
+        cb_push(ctx, PIPE_SHADER_VERTEX);
+        cb_push(ctx, 0u);
+        for (s = 0u; s < 4u; s++) {
+            uint32_t v = ctx->dx9->bound_vtx_sview[s] ? ctx->dx9->bound_vtx_sview[s] : fb_vsv;
+            cb_push(ctx, v);
+            ctx->dx9->bound_vtx_sview[s] = v;
+        }
+        ctx->dx9->vtx_tex_dirty = 1u;
     }
 
     /* Detach FBO from any soon-to-be-destroyed RTT color or per-Z surface BEFORE destroying! */
@@ -7161,7 +7184,7 @@ uint32_t surf_ensure_zs_gpu(d3d_ctx_t *ctx, d3d_surf_t *zs, uint32_t min_w, uint
 /* [2.3] Unbind RTT sampler views BEFORE binding RTT as an FBO color attachment (prevents GL feedback loop!) */
 void ctx_unbind_rtt_from_samplers(d3d_ctx_t *ctx, d3d_surf_t *rtt_owner) {
     uint32_t s;
-    int changed = 0;
+    int changed = 0, vtx_changed = 0;
     if (!ctx || !rtt_owner || !ctx->white_sview) return;
     if (!rtt_owner->tex_sview && !rtt_owner->tex_sview_lvl0 &&
         !(ctx->dx9 && rtt_owner->tex_res_id)) return;
@@ -7187,6 +7210,19 @@ void ctx_unbind_rtt_from_samplers(d3d_ctx_t *ctx, d3d_surf_t *rtt_owner) {
             }
         }
     }
+    if (ctx->dx9 && ctx->dx9->vtx_sview_active) {
+        uint32_t fb_vsv = ctx->black_sview ? ctx->black_sview : ctx->white_sview;
+        for (s = 0u; s < 4u; s++) {
+            uint32_t bsv = ctx->dx9->bound_vtx_sview[s];
+            if ((rtt_owner->tex_sview && bsv == rtt_owner->tex_sview) ||
+                (rtt_owner->tex_sview_lvl0 && bsv == rtt_owner->tex_sview_lvl0) ||
+                (rtt_owner->tex_res_id &&
+                 viogpu_dx9_sview_matches_res(ctx->dx9, rtt_owner->tex_res_id, bsv))) {
+                ctx->dx9->bound_vtx_sview[s] = fb_vsv;
+                vtx_changed = 1;
+            }
+        }
+    }
     if (changed) {
         cb_ensure(ctx, 3u + MAX_TEX_STAGES);
         cb_push(ctx, VIRGL_CMD0(VIRGL_CCMD_SET_SAMPLER_VIEWS, 0u, 2u + MAX_TEX_STAGES));
@@ -7202,6 +7238,19 @@ void ctx_unbind_rtt_from_samplers(d3d_ctx_t *ctx, d3d_surf_t *rtt_owner) {
             ctx->dx9->ext_sview_active = 0u;
         }
         ctx->dirty |= CTX_DIRTY_TEX;
+    }
+    if (vtx_changed) {
+        uint32_t fb_vsv = ctx->black_sview ? ctx->black_sview : ctx->white_sview;
+        cb_ensure(ctx, 7u);
+        cb_push(ctx, VIRGL_CMD0(VIRGL_CCMD_SET_SAMPLER_VIEWS, 0u, 6u));
+        cb_push(ctx, PIPE_SHADER_VERTEX);
+        cb_push(ctx, 0u);
+        for (s = 0u; s < 4u; s++) {
+            uint32_t v = ctx->dx9->bound_vtx_sview[s] ? ctx->dx9->bound_vtx_sview[s] : fb_vsv;
+            cb_push(ctx, v);
+            ctx->dx9->bound_vtx_sview[s] = v;
+        }
+        ctx->dx9->vtx_tex_dirty = 1u;
     }
 }
 
@@ -7457,6 +7506,7 @@ int ctx_set_render_target(d3d_ctx_t *ctx, d3d_surf_t *new_rt, d3d_surf_t *new_zs
     ctx->vp_dirty       = 1;
     ctx->vs_const_dirty = 1;
     ctx->dirty         |= CTX_DIRTY_BLEND | CTX_DIRTY_DSA | CTX_DIRTY_TEX | CTX_DIRTY_FFP_VS | CTX_DIRTY_VS_PROG;
+    if (ctx->dx9) ctx->dx9->vtx_tex_dirty = 1u;
     return 1;
 }
 
@@ -7911,7 +7961,9 @@ static __attribute__((noinline)) void bind_rs_state(d3d_ctx_t *ctx, int is_rhw, 
 
 static uint32_t get_sampler_handle(d3d_ctx_t *ctx, int stage, uint32_t tk_s,
                                    const uint32_t *protect_hs, uint32_t n_protect) {
-    const DWORD *tss = (stage < (int)MAX_TEX_STAGES) ? ctx->tss[stage] : ctx->dx9->ext_tss[stage - 8];
+    const DWORD *tss = (stage < (int)MAX_TEX_STAGES)
+                       ? ctx->tss[stage]
+                       : ((stage < 16) ? ctx->dx9->ext_tss[stage - 8] : ctx->dx9->vtx_samp[stage - 16]);
     int is_cube = (tk_s == 2u) ? 1 : 0;
     int is_vol  = (tk_s == 3u) ? 1 : 0;
     d3d_surf_t *cur_ts = (!is_cube && !is_vol && ctx->dx9 && tss[D3DTSS_TEXTUREMAP])
@@ -7949,7 +8001,7 @@ static uint32_t get_sampler_handle(d3d_ctx_t *ctx, int stage, uint32_t tk_s,
         else if (mip_raw == D3DTFP_LINEAR) mipf = PIPE_TEX_MIPFILTER_LINEAR;
     }
 
-    if (maxmip > 11u) maxmip = 11u;
+    if (maxmip > 12u) maxmip = 12u;
     min_lod_f = (float)maxmip;
     max_lod_f = 12.0f;
     if (mipf == PIPE_TEX_MIPFILTER_NONE) {
@@ -8022,6 +8074,9 @@ static uint32_t get_sampler_handle(d3d_ctx_t *ctx, int stage, uint32_t tk_s,
                     if (!in_use && ctx->dx9) {
                         for (k = 0u; k < 8u; k++) {
                             if (vh == ctx->dx9->bound_ext_samp[k]) { in_use = 1; break; }
+                        }
+                        for (k = 0u; !in_use && k < 4u; k++) {
+                            if (vh == ctx->dx9->bound_vtx_samp[k]) { in_use = 1; break; }
                         }
                     }
                     for (k = 0u; !in_use && k < n_protect; k++) {
@@ -8189,13 +8244,41 @@ static inline uint32_t ddpf_bump_signed_mode(const DDPIXELFORMAT *pf) {
     return 1u; /* V8U8, L6V5U5, X8L8V8U8, V16U16: .xy */
 }
 
+static inline void dx9_note_stage_np2(d3d_ctx_t *ctx, int stage, int is_np2) {
+    uint32_t bit;
+    int prev;
+    if (!ctx->dx9 || stage < 0 || stage >= 20) return;
+    bit  = 1u << (uint32_t)stage;
+    prev = (ctx->dx9->last_np2_mask & bit) ? 1 : 0;
+    if (prev != is_np2) {
+        if (is_np2) ctx->dx9->last_np2_mask |= bit;
+        else        ctx->dx9->last_np2_mask &= ~bit;
+        if (stage < 8) {
+            ctx->samp_dirty_mask |= (uint8_t)(1u << stage);
+            ctx->dirty |= CTX_DIRTY_SAMP;
+        } else if (stage < 16) {
+            ctx->dx9->ext_samp_dirty_mask |= (uint8_t)(1u << (stage - 8));
+            ctx->dirty |= CTX_DIRTY_SAMP;
+        } else {
+            ctx->dx9->vtx_samp_dirty_mask |= (uint8_t)(1u << (stage - 16));
+        }
+    }
+}
+
 /* Returns tex_kind: 0 = none (white fallback), 1 = 2D, 2 = CUBE, 3 = 3D volume */
 static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
                                int *out_ck_active, int *out_tex_has_alpha,
                                uint32_t *out_bump_mode, int *out_is_sysmem) {
     DWORD th = (stage < (int)MAX_TEX_STAGES)
                ? ctx->tss[stage][D3DTSS_TEXTUREMAP]
-               : ((ctx->dx9 && stage < 16) ? ctx->dx9->ext_tss[stage - 8][D3DTSS_TEXTUREMAP] : 0u);
+               : ((ctx->dx9 && stage < 16)
+                  ? ctx->dx9->ext_tss[stage - 8][D3DTSS_TEXTUREMAP]
+                  : ((ctx->dx9 && stage < 20)
+                     ? ctx->dx9->vtx_samp[stage - 16][D3DTSS_TEXTUREMAP] : 0u));
+    int srgb_tex = (ctx->dx9)
+                   ? ((stage < 16) ? (int)ctx->dx9->srgb_tex[stage]
+                                   : ((stage < 20) ? (int)ctx->dx9->vtx_srgb[stage - 16] : 0))
+                   : 0;
     d3d_surf_t *ts = NULL;
     uint32_t sv = ctx->white_sview;
     uint32_t tex_kind = 0u;
@@ -8220,6 +8303,7 @@ static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
         if (ts == ctx->rt_surf || ts == rt_owner ||
             (ts->cube_root && ts->cube_root == rt_owner) ||
             (ts->mip_root && ts->mip_root == rt_owner)) {
+            dx9_note_stage_np2(ctx, stage, 0);
             *out_sv = ctx->white_sview;
             return ctx->white_sview ? 1u : 0u;
         }
@@ -8234,6 +8318,7 @@ static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
                 if (ts == ms || ts == mo ||
                     (ts->cube_root && ts->cube_root == mo) ||
                     (ts->mip_root && ts->mip_root == mo)) {
+                    dx9_note_stage_np2(ctx, stage, 0);
                     *out_sv = ctx->white_sview;
                     return ctx->white_sview ? 1u : 0u;
                 }
@@ -8381,7 +8466,7 @@ static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
                 ts->tex_dirty          = 0;
                 ts->dirty_has_rect     = 0u;
             }
-            if (ctx->dx9 && stage < 16 && ctx->dx9->srgb_tex[stage]) {
+            if (srgb_tex) {
                 uint32_t ssv = viogpu_dx9_get_srgb_sview(ctx, ts, 0);
                 sv = ssv ? ssv : ts->tex_sview;
             } else {
@@ -8396,6 +8481,7 @@ static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
             }
             tex_kind = 3u;
         }
+        dx9_note_stage_np2(ctx, stage, 0);
         *out_sv = sv;
         return tex_kind;
     }
@@ -8634,8 +8720,7 @@ static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
             }
             {
                 int lvl0_only = (ts->tex_levels > 1u && ts->rtt_mip0_only) ? 1 : 0;
-                uint32_t ssv = (ctx->dx9 && stage < 16 && ctx->dx9->srgb_tex[stage])
-                               ? viogpu_dx9_get_srgb_sview(ctx, ts, lvl0_only) : 0u;
+                uint32_t ssv = srgb_tex ? viogpu_dx9_get_srgb_sview(ctx, ts, lvl0_only) : 0u;
                 if (ssv) {
                     sv = ssv;
                 } else if (lvl0_only) {
@@ -8655,6 +8740,7 @@ static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
             }
             tex_kind = 2u;
         }
+        dx9_note_stage_np2(ctx, stage, 0);
         *out_sv = sv;
         return tex_kind;
     }
@@ -8883,8 +8969,7 @@ static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
             }
             {
                 int lvl0_only = (ts->tex_levels > 1u && ts->rtt_mip0_only) ? 1 : 0;
-                uint32_t ssv = (ctx->dx9 && stage < 16 && ctx->dx9->srgb_tex[stage])
-                               ? viogpu_dx9_get_srgb_sview(ctx, ts, lvl0_only) : 0u;
+                uint32_t ssv = srgb_tex ? viogpu_dx9_get_srgb_sview(ctx, ts, lvl0_only) : 0u;
                 if (ssv) {
                     sv = ssv;
                 } else if (lvl0_only) {
@@ -8903,6 +8988,12 @@ static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
                 *out_bump_mode = ts->tex_is_snorm ? 0u : ddpf_bump_signed_mode(&ts->ddpf);
             }
             tex_kind = 1u;
+            if (ctx->dx9) {
+                int is_np2 = (ts->tex_w > 0u && ts->tex_h > 0u &&
+                              ((ts->tex_w & (ts->tex_w - 1u)) != 0u ||
+                               (ts->tex_h & (ts->tex_h - 1u)) != 0u)) ? 1 : 0;
+                dx9_note_stage_np2(ctx, stage, is_np2);
+            }
         }
     } else if (th != 0) {
         d3d_dbg_event("TEX_MISS", th, (uint32_t)(uintptr_t)ts,
@@ -8910,6 +9001,7 @@ static uint32_t sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv,
                             : ((ts->surf_lcl && ts->surf_lcl->lpGbl) ? (uint32_t)ts->surf_lcl->lpGbl->fpVidMem : 0u))
                          : 0u);
     }
+    if (tex_kind == 0u) dx9_note_stage_np2(ctx, stage, 0);
 
     *out_sv = sv;
     return tex_kind;
@@ -12307,8 +12399,10 @@ static __attribute__((noinline)) HRESULT dx8_ps_create(d3d_ctx_t *ctx, DWORD han
     if (!ctx || !handle || !code_toks || code_dwords == 0u || code_dwords > 16384u) {
         return DDERR_INVALIDPARAMS;
     }
-    if (ctx->dx9 && (code_toks[0] == MY_D3DPS_VERSION(2u, 0u) || code_toks[0] == MY_D3DPS_VERSION(2u, 1u))) {
-        int rc = viogpu_ps9_prescan(code_toks, code_dwords, 0, &info9, NULL);
+    if (ctx->dx9 && (code_toks[0] == MY_D3DPS_VERSION(2u, 0u) ||
+                     code_toks[0] == MY_D3DPS_VERSION(2u, 1u) ||
+                     code_toks[0] == MY_D3DPS_VERSION(3u, 0u))) {
+        int rc = viogpu_ps9_prescan(code_toks, code_dwords, 1, &info9, NULL);
         if (rc != PS9_OK) {
             d3d_dbg_event("DX9_PS2_PRESCAN_FAIL", handle, (uint32_t)rc, code_toks[0]);
             return (rc == PS9_ERR_UNSUPPORTED) ? DDERR_UNSUPPORTED : DDERR_INVALIDPARAMS;
@@ -12472,24 +12566,32 @@ static void sync_dx8_vs_ubo_consts(d3d_ctx_t *ctx, dx8_vs_t *vs) {
 }
 
 static __attribute__((noinline)) void bind_dx8_prog_vs(d3d_ctx_t *ctx, dx8_vs_t *vs,
+                             int is_pt_draw,
                              uint32_t *out_fs_fog_mode, uint32_t *out_fs_fog_use_z) {
     uint32_t vw = ctx->vp_w ? ctx->vp_w : ctx->rt_w;
     uint32_t vh = ctx->vp_h ? ctx->vp_h : ctx->rt_h;
-    uint32_t pmin_u, pmax_u;
+    uint32_t pmin_u, pmax_u, vs_h = vs->virgl_vs_handle;
+    dx9_vsfunc_t *vs9_vf = (ctx->dx9 && ctx->dx9->cur_vsfunc_obj &&
+                            vs == &ctx->dx9->cur_vsfunc_obj->vs8_bridge &&
+                            ctx->dx9->cur_vsfunc_obj->is_vs9)
+                           ? ctx->dx9->cur_vsfunc_obj : NULL;
     ctx_sync_viewport(ctx, 0);
 
+    if (vs9_vf && vs9_vf->info9.vtf_samp_mask != 0u) {
+        vs_h = viogpu_dx9_sync_vtf(ctx, vs9_vf);
+    }
     if (vs->ve_handle && ctx->bound_ve != vs->ve_handle) {
         uint32_t *p = cb_alloc(ctx, 2u);
         p[0] = VIRGL_CMD0(VIRGL_CCMD_BIND_OBJECT, VIRGL_OBJECT_VERTEX_ELEMENTS, 1u);
         p[1] = vs->ve_handle;
         ctx->bound_ve = vs->ve_handle;
     }
-    if (vs->virgl_vs_handle && ctx->bound_vs != vs->virgl_vs_handle) {
+    if (vs_h && ctx->bound_vs != vs_h) {
         uint32_t *p = cb_alloc(ctx, 3u);
         p[0] = VIRGL_CMD0(VIRGL_CCMD_BIND_SHADER, 0u, 2u);
-        p[1] = vs->virgl_vs_handle;
+        p[1] = vs_h;
         p[2] = PIPE_SHADER_VERTEX;
-        ctx->bound_vs = vs->virgl_vs_handle;
+        ctx->bound_vs = vs_h;
     }
 
     /* [Wave B] Upload user clip planes via VIRGL_CCMD_SET_CLIP_STATE when enabled under vs_1_1 */
@@ -12517,7 +12619,7 @@ static __attribute__((noinline)) void bind_dx8_prog_vs(d3d_ctx_t *ctx, dx8_vs_t 
         if (out_fs_fog_use_z) *out_fs_fog_use_z = fuz;
     }
 
-    {
+    if (is_pt_draw) {
         DWORD r_pmin = ctx->rs[MY_D3DRS_POINTSIZE_MIN];
         DWORD r_pmax = ctx->rs[MY_D3DRS_POINTSIZE_MAX];
         if (!ctx->cached_pt_valid || ctx->cached_pt_pmin_rs != r_pmin || ctx->cached_pt_pmax_rs != r_pmax) {
@@ -12534,6 +12636,10 @@ static __attribute__((noinline)) void bind_dx8_prog_vs(d3d_ctx_t *ctx, dx8_vs_t 
         }
         pmin_u = ctx->cached_pt_pmin_u;
         pmax_u = ctx->cached_pt_pmax_u;
+    } else {
+        /* Non-point draws: never trigger PSIZE <= 0 clip-cull on triangles/lines! */
+        pmin_u = f2u(1.0f);
+        pmax_u = f2u(1.0f);
     }
 
     /* [DX9 SM 2.0/3.0] Route vs_2_0/2_x/3_0 constant sync through viogpu_dx9_sync_vs9_consts */
@@ -12571,7 +12677,8 @@ static __attribute__((noinline)) void bind_dx8_prog_vs(d3d_ctx_t *ctx, dx8_vs_t 
 static __attribute__((noinline)) void bind_dx8_prog_ps(d3d_ctx_t *ctx, dx8_ps_t *ps,
                                                        const uint32_t tex_kind[16],
                                                        uint16_t bump_signed_modes,
-                                                       uint32_t fs_fog_mode, uint32_t fs_fog_use_z) {
+                                                       uint32_t fs_fog_mode, uint32_t fs_fog_use_z,
+                                                       int is_pts, const dx9_vsfunc_t *active_vf) {
     uint8_t ttargets[PS8_MAX_STAGES];
     uint8_t ps_proj_mask = 0u;
     uint8_t used_mask = ps->tex_used_mask;
@@ -12585,7 +12692,7 @@ static __attribute__((noinline)) void bind_dx8_prog_ps(d3d_ctx_t *ctx, dx8_ps_t 
     int i;
 
     if (ps->is_sm2 && ctx->dx9) {
-        if (!viogpu_dx9_bind_ps9(ctx, ps, tex_kind, fs_fog_mode, fs_fog_use_z)) {
+        if (!viogpu_dx9_bind_ps9(ctx, ps, tex_kind, fs_fog_mode, fs_fog_use_z, is_pts, active_vf)) {
             bind_ps_fallback_fs(ctx);
         }
         return;
@@ -12807,6 +12914,12 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
     }
     if (is_pts != ctx->last_draw_is_pts) {
         ctx->dirty |= CTX_DIRTY_RS | CTX_DIRTY_FFP_VS;
+        if (prog_vs && prog_vs->info.writes_pts) {
+            ctx->dirty |= CTX_DIRTY_VS_PROG;
+        }
+        if (prog_ps && prog_ps->is_sm2 && prog_ps->info9.is_sm3) {
+            ctx->dirty |= CTX_DIRTY_PS_PROG;
+        }
     }
     if (is_rhw != ctx->last_draw_is_rhw) {
         ctx->dirty |= CTX_DIRTY_RS | CTX_DIRTY_FFP_VS;
@@ -12817,10 +12930,13 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
             ctx->dirty |= CTX_DIRTY_VS_PROG | CTX_DIRTY_FFP_VS | CTX_DIRTY_VE | CTX_DIRTY_RS |
                           CTX_DIRTY_FFP_FS | CTX_DIRTY_PS_PROG;
         } else {
-            /* Switching between two programmable vs_1_1 shaders: never dirty FS/PS/FFP! */
+            /* Switching between two programmable VS shaders: never dirty FFP! */
             ctx->dirty |= CTX_DIRTY_VS_PROG | CTX_DIRTY_VE;
-            if (is_pts && prog_vs->info.writes_pts != ctx->last_draw_prog_vs->info.writes_pts) {
+            if (ctx->dx9 || (is_pts && prog_vs->info.writes_pts != ctx->last_draw_prog_vs->info.writes_pts)) {
                 ctx->dirty |= CTX_DIRTY_RS;
+            }
+            if (prog_ps && prog_ps->is_sm2 && prog_ps->info9.is_sm3) {
+                ctx->dirty |= CTX_DIRTY_PS_PROG;
             }
         }
     }
@@ -12828,7 +12944,10 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
         ctx->dirty |= CTX_DIRTY_PS_PROG | CTX_DIRTY_FFP_FS | CTX_DIRTY_FFP_VS |
                       CTX_DIRTY_TEX | CTX_DIRTY_SAMP;
         ctx->samp_dirty_mask = 0xFFu;
-        if (ctx->dx9) ctx->dx9->ext_samp_dirty_mask = 0xFFu;
+        if (ctx->dx9) {
+            ctx->dx9->ext_samp_dirty_mask = 0xFFu;
+            if (ctx->dx9->mrt_bound_mask > 1u) ctx->dirty |= CTX_DIRTY_BLEND;
+        }
     }
 
     ctx_check_surf_gen(ctx);
@@ -12863,6 +12982,12 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
             dx9_vsfunc_t *vf = ctx->dx9->cur_vsfunc_obj;
             uint8_t vs9_ib_mask = (uint8_t)((vf->info9.uses_int_consts ? 1u : 0u) |
                                             (vf->info9.uses_bool_consts ? 2u : 0u));
+            if (vf->info9.vtf_samp_mask != 0u &&
+                ((ctx->dirty & CTX_DIRTY_TEX) || ctx->dx9->vtx_tex_dirty ||
+                 (ctx->dx9->vtx_samp_dirty_mask & vf->info9.vtf_samp_mask) ||
+                 ctx->dx9->any_bound_sysmem_vtx_tex || !ctx->dx9->vtx_sview_active)) {
+                ctx->dirty |= CTX_DIRTY_VS_PROG;
+            }
             if (ctx->vs_const_mode != 101 ||
                 ((ctx->dx9->vs_constib_dirty & vs9_ib_mask) != 0u) ||
                 (vf->info9.max_constf_used > 0u &&
@@ -12995,11 +13120,12 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
     }
 
     if (prog_vs) {
+        int is_pt_draw = (is_pts || ctx->rs[D3DRENDERSTATE_FILLMODE] == D3DFILL_POINT) ? 1 : 0;
         if (ctx->dirty & (CTX_DIRTY_VS_PROG | CTX_DIRTY_VE)) {
 #ifdef VIOGPU_PROF
             g_prof.vs_prog_bind++;
 #endif
-            bind_dx8_prog_vs(ctx, prog_vs, &fs_fog_mode, &fs_fog_use_z);
+            bind_dx8_prog_vs(ctx, prog_vs, is_pt_draw, &fs_fog_mode, &fs_fog_use_z);
             if (!prog_ps) {
                 for (s = 0u; s < MAX_TEX_STAGES; s++) {
                     if ((tex_kind[s] == 1u || tex_kind[s] == 3u) &&
@@ -13023,8 +13149,8 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
                 g_prof.vs_ubo++;
 #endif
                 if (is_vs9) {
-                    uint32_t pmin_u = ctx->cached_pt_valid ? ctx->cached_pt_pmin_u : ctx->last_vs8_pmin;
-                    uint32_t pmax_u = ctx->cached_pt_valid ? ctx->cached_pt_pmax_u : ctx->last_vs8_pmax;
+                    uint32_t pmin_u = is_pt_draw ? (ctx->cached_pt_valid ? ctx->cached_pt_pmin_u : ctx->last_vs8_pmin) : f2u(1.0f);
+                    uint32_t pmax_u = is_pt_draw ? (ctx->cached_pt_valid ? ctx->cached_pt_pmax_u : ctx->last_vs8_pmax) : f2u(1.0f);
                     viogpu_dx9_sync_vs9_consts(ctx, ctx->dx9->cur_vsfunc_obj, 0, pmin_u, pmax_u);
                 } else {
                     sync_dx8_vs_ubo_consts(ctx, prog_vs);
@@ -13115,7 +13241,8 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
 #ifdef VIOGPU_PROF
             g_prof.ps_prog++;
 #endif
-            bind_dx8_prog_ps(ctx, prog_ps, tex_kind, bump_signed_modes, fs_fog_mode, fs_fog_use_z);
+            bind_dx8_prog_ps(ctx, prog_ps, tex_kind, bump_signed_modes, fs_fog_mode, fs_fog_use_z,
+                             is_pts, is_vs9 ? ctx->dx9->cur_vsfunc_obj : NULL);
             ctx->dirty &= ~CTX_DIRTY_PS_PROG;
         }
     } else {
@@ -13162,7 +13289,10 @@ static inline void bind_pipeline_for_draw(d3d_ctx_t *ctx, DWORD fvf, const fvf_l
             dx9_vsfunc_t *vf = dx9->cur_vsfunc_obj;
             uint8_t vs9_ib_mask = (uint8_t)((vf->info9.uses_int_consts ? 1u : 0u) |
                                             (vf->info9.uses_bool_consts ? 2u : 0u));
-            if (ctx->vs_const_mode != 101 || ((dx9->vs_constib_dirty & vs9_ib_mask) != 0u)) {
+            if (ctx->vs_const_mode != 101 || ((dx9->vs_constib_dirty & vs9_ib_mask) != 0u) ||
+                (vf->info9.vtf_samp_mask != 0u &&
+                 (dx9->vtx_tex_dirty || (dx9->vtx_samp_dirty_mask & vf->info9.vtf_samp_mask) ||
+                  dx9->any_bound_sysmem_vtx_tex || !dx9->vtx_sview_active))) {
                 dx9_block = 1;
             }
         }
@@ -15287,7 +15417,7 @@ static const uint16_t g_rs_dirty_lut[256] = {
     [MY_D3DRS_BLENDOP]                     = CTX_DIRTY_BLEND,
 
     /* Rasterizer -> CTX_DIRTY_RS */
-    [D3DRENDERSTATE_FILLMODE]              = CTX_DIRTY_RS,
+    [D3DRENDERSTATE_FILLMODE]              = CTX_DIRTY_RS | CTX_DIRTY_VS_PROG,
     [D3DRENDERSTATE_SHADEMODE]             = CTX_DIRTY_RS,
     [D3DRENDERSTATE_LASTPIXEL]             = CTX_DIRTY_RS,
     [D3DRENDERSTATE_CULLMODE]              = CTX_DIRTY_RS,
@@ -15327,7 +15457,7 @@ static const uint16_t g_rs_dirty_lut[256] = {
     [MY_D3DRS_POINTSIZE]                   = RS_FLAG_SPECIAL | CTX_DIRTY_RS | CTX_DIRTY_FFP_VS_CONST,
     [MY_D3DRS_POINTSIZE_MIN]               = RS_FLAG_SPECIAL | CTX_DIRTY_RS | CTX_DIRTY_FFP_VS_CONST | CTX_DIRTY_VS_PROG,
     [MY_D3DRS_POINTSIZE_MAX]               = RS_FLAG_SPECIAL | CTX_DIRTY_RS | CTX_DIRTY_FFP_VS_CONST | CTX_DIRTY_VS_PROG,
-    [MY_D3DRS_POINTSPRITEENABLE]           = CTX_DIRTY_RS | CTX_DIRTY_FFP_VS,
+    [MY_D3DRS_POINTSPRITEENABLE]           = CTX_DIRTY_RS | CTX_DIRTY_FFP_VS | CTX_DIRTY_PS_PROG,
     [MY_D3DRS_POINTSCALEENABLE]            = RS_FLAG_SPECIAL | CTX_DIRTY_RS | CTX_DIRTY_FFP_VS,
     [MY_D3DRS_POINTSCALE_A]                = RS_FLAG_SPECIAL | CTX_DIRTY_FFP_VS_CONST,
     [MY_D3DRS_POINTSCALE_B]                = RS_FLAG_SPECIAL | CTX_DIRTY_FFP_VS_CONST,
@@ -16782,11 +16912,14 @@ static __attribute__((noinline)) void dx8_exec_volume_blt(d3d_ctx_t *ctx, const 
 static int dx8_prepare_stream0(d3d_ctx_t *ctx, const D3DHAL_DRAWPRIMITIVES2DATA *pd,
                                dp2_vb_state_t *out_vbs, uint32_t *out_buf_bytes,
                                int ignore_decl_vs) {
+    DWORD dx9_fvf = (ctx->dx9 && ctx->dx9->cur_vdecl_hdl != 0u && !(ctx->dx9->cur_vdecl_hdl & 1u))
+                    ? ctx->dx9->cur_vdecl_hdl
+                    : ((ctx->cur_vs_hdl != 0u && !(ctx->cur_vs_hdl & 1u)) ? ctx->cur_vs_hdl : 0u);
     int has_decl_vs = ((ctx->cur_vs_hdl & 1u) ||
                        (ctx->dx9 && ((ctx->dx9->cur_vdecl_hdl & 1u) || ctx->dx9->cur_vsfunc_hdl != 0u))) ? 1 : 0;
     DWORD fvf = (!has_decl_vs && ctx->cur_vs_hdl != 0u)
                 ? ctx->cur_vs_hdl
-                : pd->dwVertexType;
+                : (pd->dwVertexType ? pd->dwVertexType : (ignore_decl_vs ? dx9_fvf : 0u));
     int pd_override = (ignore_decl_vs && has_decl_vs && pd->dwVertexType != 0u) ? 1 : 0;
     uint32_t stride;
 
@@ -19939,4 +20072,13 @@ uint32_t viogpu_d3d_stencil_op_to_pipe(DWORD op) {
 
 uint32_t viogpu_d3d_zs_stencil_mask(const d3d_ctx_t *ctx) {
     return ctx_zs_stencil_mask(ctx);
+}
+
+uint32_t viogpu_d3d_sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv, int *out_is_sysmem) {
+    return sync_tex_stage(ctx, stage, out_sv, NULL, NULL, NULL, out_is_sysmem);
+}
+
+uint32_t viogpu_d3d_get_sampler_handle(d3d_ctx_t *ctx, int stage, uint32_t tk_s,
+                                       const uint32_t *protect_hs, uint32_t n_protect) {
+    return get_sampler_handle(ctx, stage, tk_s, protect_hs, n_protect);
 }

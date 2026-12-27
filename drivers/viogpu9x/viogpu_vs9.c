@@ -134,7 +134,7 @@
 #define CMP_NE              5u
 #define CMP_LE              6u
 
-#define VS9_MAX_IMMS        320u
+#define VS9_MAX_IMMS        560u
 #define VS9_MAX_LOOP_DEPTH  8u
 #define VS9_MAX_CALL_DEPTH  8u
 
@@ -347,8 +347,6 @@ static int vs9_decode_inst(const uint32_t *code, uint32_t ndw, uint32_t pc,
     end_pc = pc + ilen;
 
     if (!vs9_op_arity(op, major, &out->ndst, &out->nsrc)) return 0;
-    /* Accept Wine/SM3 1-source encoding for OP_SGN when ilen == 2 */
-    if (op == OP_SGN && major >= 3u && ilen == 2u) out->nsrc = 1u;
 
     if (out->ndst) {
         if (pc >= end_pc) return 0;
@@ -364,6 +362,10 @@ static int vs9_decode_inst(const uint32_t *code, uint32_t ndw, uint32_t pc,
         out->pred.tok = code[pc++];
     }
     for (i = 0u; i < out->nsrc; i++) {
+        if (op == OP_SGN && major >= 3u && i == 1u && pc == end_pc) {
+            out->nsrc = 1u;
+            break;
+        }
         if (pc >= end_pc) return 0;
         out->src[i].tok = code[pc++];
         if (tok_is_rel(out->src[i].tok)) {
@@ -410,6 +412,11 @@ typedef struct {
     /* Relative constant offset immediate table: rel_off_imm[rn] -> {-(float)rn, (float)(255-rn), 0, 0} */
     uint32_t        rel_off_mask[8];
     int16_t         rel_off_imm[VS9_MAX_CONSTF];
+    /* SM 3.0 relative input (v#[a0/aL]) offset immediate table & TEMP ARRAY(1) base */
+    uint16_t        rel_in_off_mask;
+    int16_t         rel_in_off_imm[VS9_MAX_VREGS];
+    uint8_t         uses_rel_in;
+    uint32_t        v_arr_base;
 
     /* Scratch decoded instruction (off Win98 recursive stack!) */
     vs9_inst_t      cur_ins;
@@ -450,6 +457,8 @@ typedef struct {
     int8_t          out_fog_slot;
     int8_t          out_tex_slot[8];
     int8_t          out_sm3_slot[VS9_MAX_OUTS];
+    int8_t          out_def_col0_slot;
+    int8_t          out_def_col1_slot;
     int8_t          out_pts_slot;
     int8_t          out_clipv_slot;
 
@@ -513,17 +522,19 @@ static int vs9_prescan_internal(const uint32_t *code, uint32_t ndw, int allow_sm
     }
     for (i = 0u; i < VS9_MAX_CONSTI; i++) c->def_i_imm[i] = -1;
     for (i = 0u; i < VS9_MAX_CONSTB; i++) c->def_b_imm[i] = -1;
+    for (i = 0u; i < VS9_MAX_VREGS; i++)  c->rel_in_off_imm[i] = -1;
+    for (i = 0u; i < VS9_MAX_SAMPS; i++)  c->vtf_targets[i] = 3u;
     if (out_defs) vs9_zero(out_defs, sizeof(*out_defs));
 
     /* Standard immediates:
      * IMM[0] = { 0.0, 1.0, 0.5, 2.0 }
-     * IMM[1] = { -1.0, 1e-12, 0.0, 0.0 }
+     * IMM[1] = { -1.0, FLT_MIN (1.175e-38), 0.0, 0.0 }
      * IMM[2] = { 255.0, 128.0, -128.0, +1.0e38 }
-     * IMM[3] = { -1.0e38, 0.0, 0.0, 0.0 } */
+     * IMM[3] = { -1.0e38, 15.0, 0.0, 0.0 } */
     vs9_add_imm(c, 0x00000000u, 0x3F800000u, 0x3F000000u, 0x40000000u);
-    vs9_add_imm(c, 0xBF800000u, 0x2B8CBCCCu, 0x00000000u, 0x00000000u);
+    vs9_add_imm(c, 0xBF800000u, 0x00800000u, 0x00000000u, 0x00000000u);
     vs9_add_imm(c, 0x437F0000u, 0x43000000u, 0xC3000000u, 0x7E967699u);
-    vs9_add_imm(c, 0xFE967699u, 0x00000000u, 0x00000000u, 0x00000000u);
+    vs9_add_imm(c, 0xFE967699u, 0x41700000u, 0x00000000u, 0x00000000u);
 
     pc = 1u;
     while (pc < ndw) {
@@ -557,19 +568,20 @@ static int vs9_prescan_internal(const uint32_t *code, uint32_t ndw, int allow_sm
                     c->info.sm3_outs[rn].usage      = usage;
                     c->info.sm3_outs[rn].uindex     = uindex;
                     c->info.sm3_outs[rn].write_mask = (uint8_t)tok_wmask(dtok);
+                    if (usage == USAGE_PSIZE) c->info.writes_pts = 1u;
+                    if (usage == USAGE_COLOR && uindex == 0u) c->info.writes_od0 = 1u;
+                    if (usage == USAGE_COLOR && uindex == 1u) c->info.writes_od1 = 1u;
+                    if (usage == USAGE_FOG && uindex == 0u) c->info.writes_fog = 1u;
+                    if (usage == USAGE_TEXCOORD && uindex < 8u) c->info.tex_out_mask |= (uint8_t)(1u << uindex);
                 } else {
                     c->info.sm3_outs[rn].write_mask |= (uint8_t)tok_wmask(dtok);
                 }
-                if (usage == USAGE_PSIZE) c->info.writes_pts = 1u;
-                if (usage == USAGE_COLOR && uindex == 0u) c->info.writes_od0 = 1u;
-                if (usage == USAGE_COLOR && uindex == 1u) c->info.writes_od1 = 1u;
-                if (usage == USAGE_FOG) c->info.writes_fog = 1u;
             } else if (rt == RT_SAMPLER && c->is_sm3) {
                 uint32_t tt = (utok >> 27) & 0xFu;
+                uint8_t vt = (tt == 3u) ? 1u : ((tt == 4u) ? 2u : 0u);
                 if (rn >= VS9_MAX_SAMPS) return VS9_ERR_BYTECODE;
-                c->vtf_targets[rn] = (tt == 3u) ? 1u : ((tt == 4u) ? 2u : 0u);
-                c->info.vtf_samp_mask |= (uint8_t)(1u << rn);
-                c->uses_vtf = 1u;
+                c->vtf_targets[rn]        = vt;
+                c->info.vtf_tex_types[rn] = vt;
             }
             continue;
         }
@@ -680,14 +692,22 @@ static int vs9_prescan_internal(const uint32_t *code, uint32_t ndw, int allow_sm
                 else if (op == OP_M3x2) mat_rows = 2u;
             }
             if (ins.src[i].has_rel) {
-                if (rt == RT_INPUT) return VS9_ERR_UNSUPPORTED;
-                c->info.uses_addr = 1u;
-                if (tok_rtype(ins.src[i].rel_tok) == RT_ADDR) c->uses_a0 = 1u;
                 if (tok_is_const_f(rt)) {
+                    c->info.uses_addr = 1u;
+                    if (tok_rtype(ins.src[i].rel_tok) == RT_ADDR) c->uses_a0 = 1u;
                     c->info.max_constf_used = VS9_MAX_CONSTF;
                     for (r = rn; r < rn + mat_rows && r < VS9_MAX_CONSTF; r++) {
                         if (r > 0u) c->rel_off_mask[r >> 5] |= (1u << (r & 31u));
                     }
+                } else if (c->is_sm3 && rt == RT_INPUT) {
+                    c->info.uses_addr = 1u;
+                    c->uses_rel_in    = 1u;
+                    if (tok_rtype(ins.src[i].rel_tok) == RT_ADDR) c->uses_a0 = 1u;
+                    for (r = rn; r < rn + mat_rows && r < VS9_MAX_VREGS; r++) {
+                        if (r > 0u) c->rel_in_off_mask |= (uint16_t)(1u << r);
+                    }
+                } else {
+                    return VS9_ERR_UNSUPPORTED;
                 }
             }
             if (rt == RT_TEMP) {
@@ -713,7 +733,7 @@ static int vs9_prescan_internal(const uint32_t *code, uint32_t ndw, int allow_sm
                 if (rn >= VS9_MAX_SAMPS) return VS9_ERR_BYTECODE;
                 c->info.vtf_samp_mask |= (uint8_t)(1u << rn);
                 c->uses_vtf = 1u;
-            } else if (rt == RT_INPUT) {
+            } else if (rt == RT_INPUT && !ins.src[i].has_rel) {
                 for (r = rn; r < rn + mat_rows && r < VS9_MAX_VREGS; r++) {
                     if (c->info.vreg_to_in[r] < 0 && c->info.num_dcls < VS9_MAX_ELEMS) {
                         uint32_t k = c->info.num_dcls++;
@@ -820,16 +840,18 @@ int viogpu_vs9_prescan(const uint32_t *code, uint32_t code_dwords,
                     loc.sm3_outs[rn].usage      = usage;
                     loc.sm3_outs[rn].uindex     = uindex;
                     loc.sm3_outs[rn].write_mask = (uint8_t)tok_wmask(dtok);
+                    if (usage == USAGE_PSIZE) loc.writes_pts = 1u;
+                    if (usage == USAGE_COLOR && uindex == 0u) loc.writes_od0 = 1u;
+                    if (usage == USAGE_COLOR && uindex == 1u) loc.writes_od1 = 1u;
+                    if (usage == USAGE_FOG && uindex == 0u) loc.writes_fog = 1u;
+                    if (usage == USAGE_TEXCOORD && uindex < 8u) loc.tex_out_mask |= (uint8_t)(1u << uindex);
                 } else {
                     loc.sm3_outs[rn].write_mask |= (uint8_t)tok_wmask(dtok);
                 }
-                if (usage == USAGE_PSIZE) loc.writes_pts = 1u;
-                if (usage == USAGE_COLOR && uindex == 0u) loc.writes_od0 = 1u;
-                if (usage == USAGE_COLOR && uindex == 1u) loc.writes_od1 = 1u;
-                if (usage == USAGE_FOG) loc.writes_fog = 1u;
             } else if (rt == RT_SAMPLER && loc.is_sm3) {
+                uint32_t tt = (utok >> 27) & 0xFu;
                 if (rn >= VS9_MAX_SAMPS) return VS9_ERR_BYTECODE;
-                loc.vtf_samp_mask |= (uint8_t)(1u << rn);
+                loc.vtf_tex_types[rn] = (tt == 3u) ? 1u : ((tt == 4u) ? 2u : 0u);
             }
             continue;
         }
@@ -901,9 +923,14 @@ int viogpu_vs9_prescan(const uint32_t *code, uint32_t code_dwords,
                 else if (op == OP_M3x2) mrows = 2u;
             }
             if (ins.src[i].has_rel) {
-                if (rt == RT_INPUT) return VS9_ERR_UNSUPPORTED;
-                loc.uses_addr = 1u;
-                if (tok_is_const_f(rt)) loc.max_constf_used = VS9_MAX_CONSTF;
+                if (tok_is_const_f(rt)) {
+                    loc.uses_addr = 1u;
+                    loc.max_constf_used = VS9_MAX_CONSTF;
+                } else if (loc.is_sm3 && rt == RT_INPUT) {
+                    loc.uses_addr = 1u;
+                } else {
+                    return VS9_ERR_UNSUPPORTED;
+                }
             }
             if (tok_is_const_f(rt) && !ins.src[i].has_rel) {
                 uint32_t hi = rn + mrows;
@@ -920,7 +947,7 @@ int viogpu_vs9_prescan(const uint32_t *code, uint32_t code_dwords,
             } else if (rt == RT_SAMPLER) {
                 if (rn >= VS9_MAX_SAMPS) return VS9_ERR_BYTECODE;
                 loc.vtf_samp_mask |= (uint8_t)(1u << rn);
-            } else if (rt == RT_INPUT) {
+            } else if (rt == RT_INPUT && !ins.src[i].has_rel) {
                 for (r = rn; r < rn + mrows && r < VS9_MAX_VREGS; r++) {
                     if (loc.vreg_to_in[r] < 0 && loc.num_dcls < VS9_MAX_ELEMS) {
                         uint32_t k = loc.num_dcls++;
@@ -1053,12 +1080,49 @@ static int vs9_prep_src(vs9_ctx_t *c, const vs9_param_t *p, uint32_t const_row_o
     uint32_t sm = tok_srcmod(p->tok);
     uint32_t rt = tok_rtype(p->tok);
 
-    if (p->has_rel && tok_is_const_f(rt)) {
+    if (p->has_rel && (tok_is_const_f(rt) || (c->is_sm3 && rt == RT_INPUT))) {
         uint32_t rn  = tok_rnum(p->tok) + const_row_off;
         uint32_t sw  = use_swiz_override ? swiz_override : ((p->tok >> 16) & 0xFFu);
         uint32_t rrt = tok_rtype(p->rel_tok);
         uint32_t rsw = tok_swiz_c(p->rel_tok, 0u);
-        if (rn >= VS9_MAX_CONSTF) {
+        if (rt == RT_INPUT) {
+            if (rn >= VS9_MAX_VREGS) {
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", IMM[0].xxxx\n");
+            } else {
+                if (rrt == RT_LOOP && c->active_al_depth >= 0) {
+                    sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".x, ");
+                    emit_temp(&c->sb, c->loop_al_temp[c->active_al_depth]); sb_puts(&c->sb, ".xxxx\n");
+                } else if (rrt == RT_ADDR && c->uses_a0) {
+                    sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".x, ");
+                    emit_temp(&c->sb, c->a0_temp); sb_put_rep(&c->sb, rsw); sb_putc(&c->sb, '\n');
+                } else {
+                    sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".x, IMM[0].xxxx\n");
+                }
+                if (rn > 0u && c->rel_in_off_imm[rn] >= 0) {
+                    sb_puts(&c->sb, "ADD "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".x, ");
+                    emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".xxxx, ");
+                    emit_imm(&c->sb, (uint32_t)c->rel_in_off_imm[rn]); sb_puts(&c->sb, ".xxxx\n");
+                }
+                sb_puts(&c->sb, "MAX "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".y, ");
+                emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".xxxx, IMM[0].xxxx\n");
+                sb_puts(&c->sb, "MIN "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".y, ");
+                emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".yyyy, IMM[3].yyyy\n");
+                sb_puts(&c->sb, "ARL ADDR[0].x, "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".yyyy\n");
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", TEMP[ADDR[0].x+");
+                sb_putu(&c->sb, c->v_arr_base); sb_putc(&c->sb, ']'); sb_put_swiz(&c->sb, sw); sb_putc(&c->sb, '\n');
+                sb_puts(&c->sb, "SGE "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".z, ");
+                emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".xxxx, IMM[0].xxxx\n");
+                sb_puts(&c->sb, "SLE "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".w, ");
+                emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".xxxx, IMM[3].yyyy\n");
+                sb_puts(&c->sb, "MUL "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".z, ");
+                emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".zzzz, ");
+                emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".wwww\n");
+                sb_puts(&c->sb, "CMP "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", -");
+                emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".zzzz, ");
+                emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw, IMM[0].xxxx\n");
+                c->a0_loaded_in_addr0 = 0;
+            }
+        } else if (rn >= VS9_MAX_CONSTF) {
             sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", IMM[0].xxxx\n");
         } else {
             /* Load raw relative index into rel_temp.x */
@@ -1257,6 +1321,17 @@ static const char *vs9_cmp_op(uint32_t cmp_code) {
 /* Emit VS epilog (D3D->GL position remap, point size clamp/cull, outputs) */
 static void vs9_emit_epilog(vs9_ctx_t *c) {
     uint32_t i;
+    if (c->uses_rel_in) {
+        for (i = 0u; i < VS9_MAX_VREGS; i++) {
+            int8_t sl = c->info.vreg_to_in[i];
+            sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->v_arr_base + i);
+            if (sl >= 0) {
+                sb_puts(&c->sb, ", IN["); sb_putu(&c->sb, (uint32_t)sl); sb_puts(&c->sb, "].xyzw\n");
+            } else {
+                sb_puts(&c->sb, ", IMM[0].xxxy\n");
+            }
+        }
+    }
     if (!c->is_sm3) {
         /* Clip vertex gets pre-remap D3D clip-space oPos */
         sb_puts(&c->sb, "MOV OUT["); sb_putu(&c->sb, (uint32_t)c->out_clipv_slot);
@@ -1309,16 +1384,28 @@ static void vs9_emit_epilog(vs9_ctx_t *c) {
             sb_puts(&c->sb, "], "); emit_temp(&c->sb, c->otex_temp[i]); sb_puts(&c->sb, ".xyzw\n");
         }
     } else {
-        /* SM 3.0 outputs (o0..o11 mapped by semantic declarations) */
+        /* SM 3.0 outputs (o0..o11 dispatched strictly by assigned tgsi_sem!) */
         int pos_o = -1, pts_o = -1;
         for (i = 0u; i < VS9_MAX_OUTS; i++) {
-            if (!c->info.sm3_outs[i].declared) continue;
-            if (c->info.sm3_outs[i].usage == USAGE_POSITION && c->info.sm3_outs[i].uindex == 0u) pos_o = (int)i;
-            else if (c->info.sm3_outs[i].usage == USAGE_PSIZE) pts_o = (int)i;
+            const vs9_out_decl_t *od = &c->info.sm3_outs[i];
+            if (!od->declared) continue;
+            if (od->tgsi_sem == 0u) pos_o = (int)i;
+            else if (od->tgsi_sem == 1u) pts_o = (int)i;
             else if (c->out_sm3_slot[i] >= 0) {
+                int splat_fog = (od->usage == USAGE_FOG && od->uindex == 0u && od->write_mask == 1u) ? 1 : 0;
                 sb_puts(&c->sb, "MOV OUT["); sb_putu(&c->sb, (uint32_t)c->out_sm3_slot[i]);
-                sb_puts(&c->sb, "], "); emit_temp(&c->sb, c->sm3_out_temp[i]); sb_puts(&c->sb, ".xyzw\n");
+                sb_puts(&c->sb, "], "); emit_temp(&c->sb, c->sm3_out_temp[i]);
+                sb_puts(&c->sb, splat_fog ? ".xxxx\n" : ".xyzw\n");
             }
+        }
+        /* Desktop GL FFP-PS / ps_2_0 fallback COLOR[0/1] outputs when undeclared in vs_3_0 */
+        if (c->out_def_col0_slot >= 0) {
+            sb_puts(&c->sb, "MOV OUT["); sb_putu(&c->sb, (uint32_t)c->out_def_col0_slot);
+            sb_puts(&c->sb, "], IMM[0].yyyy\n");
+        }
+        if (c->out_def_col1_slot >= 0) {
+            sb_puts(&c->sb, "MOV OUT["); sb_putu(&c->sb, (uint32_t)c->out_def_col1_slot);
+            sb_puts(&c->sb, "], IMM[0].xxxy\n");
         }
         if (pos_o >= 0) {
             uint32_t pt = c->sm3_out_temp[pos_o];
@@ -1348,6 +1435,14 @@ static void vs9_emit_epilog(vs9_ctx_t *c) {
             sb_puts(&c->sb, "MOV OUT["); sb_putu(&c->sb, (uint32_t)c->out_pos_slot);
             sb_puts(&c->sb, "], "); emit_temp(&c->sb, c->scratch_t0); sb_puts(&c->sb, ".xyzw\n");
         } else {
+            if (pts_o >= 0 && c->out_pts_slot >= 0) {
+                sb_puts(&c->sb, "MAX "); emit_temp(&c->sb, c->scratch_t1); sb_puts(&c->sb, ".x, ");
+                emit_temp(&c->sb, c->sm3_out_temp[pts_o]); sb_puts(&c->sb, ".xxxx, CONST[0][0].zzzz\n");
+                sb_puts(&c->sb, "MIN "); emit_temp(&c->sb, c->scratch_t1); sb_puts(&c->sb, ".x, ");
+                emit_temp(&c->sb, c->scratch_t1); sb_puts(&c->sb, ".xxxx, CONST[0][0].wwww\n");
+                sb_puts(&c->sb, "MOV OUT["); sb_putu(&c->sb, (uint32_t)c->out_pts_slot);
+                sb_puts(&c->sb, "].x, "); emit_temp(&c->sb, c->scratch_t1); sb_puts(&c->sb, ".xxxx\n");
+            }
             sb_puts(&c->sb, "MOV OUT["); sb_putu(&c->sb, (uint32_t)c->out_clipv_slot);
             sb_puts(&c->sb, "], IMM[0].xxxy\n");
             sb_puts(&c->sb, "MOV OUT["); sb_putu(&c->sb, (uint32_t)c->out_pos_slot);
@@ -1667,7 +1762,7 @@ static int vs9_emit_block(vs9_ctx_t *c, uint32_t start_pc, int in_sub, int sub_w
             uint32_t c0 = tok_swiz_c(ins->src[0].tok, 0u);
             uint32_t r0 = c0 | (c0 << 2) | (c0 << 4) | (c0 << 6);
             int m0 = vs9_prep_src(c, &ins->src[0], 0u, c->scratch_t0, r0, 1);
-            sb_puts(&c->sb, "SCS "); emit_temp(&c->sb, c->scratch_t2); sb_puts(&c->sb, ".xy, ");
+            sb_puts(&c->sb, "SCS "); emit_temp(&c->sb, c->scratch_t2); sb_puts(&c->sb, ", ");
             vs9_emit_src(c, &ins->src[0], 0u, m0, r0, 1, 0); sb_putc(&c->sb, '\n');
             sb_puts(&c->sb, "MOV"); if (sat) sb_puts(&c->sb, "_SAT");
             sb_putc(&c->sb, ' '); emit_temp(&c->sb, (uint32_t)write_t); sb_put_wmask(&c->sb, wm);
@@ -1755,9 +1850,14 @@ static int vs9_emit_block(vs9_ctx_t *c, uint32_t start_pc, int in_sub, int sub_w
             const char *dp = (op == OP_M4x4 || op == OP_M4x3) ? "DP4" : "DP3";
             uint32_t nrows = (op == OP_M4x4 || op == OP_M3x4) ? 4u : ((op == OP_M3x2) ? 2u : 3u);
             uint32_t r;
-            int stage_dst = (tok_rtype(ins->src[1].tok) == RT_TEMP) ? 1 : 0;
-            uint32_t mat_dst = stage_dst ? c->scratch_t3 : (uint32_t)write_t;
-            int m0 = vs9_prep_src(c, &ins->src[0], 0u, c->scratch_t0, 0u, 0);
+            int stage_dst;
+            uint32_t mat_dst;
+            int m0;
+            wm &= ((1u << nrows) - 1u);
+            if (wm == 0u) continue;
+            stage_dst = (tok_rtype(ins->src[1].tok) == RT_TEMP) ? 1 : 0;
+            mat_dst   = stage_dst ? c->scratch_t3 : (uint32_t)write_t;
+            m0        = vs9_prep_src(c, &ins->src[0], 0u, c->scratch_t0, 0u, 0);
             sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->scratch_t2); sb_puts(&c->sb, ", ");
             vs9_emit_src(c, &ins->src[0], 0u, m0, 0u, 0, 0); sb_putc(&c->sb, '\n');
             for (r = 0u; r < nrows; r++) {
@@ -1834,13 +1934,13 @@ int viogpu_vs9_compile(const uint32_t *code, uint32_t code_dwords,
     rc = vs9_prescan_internal(code, code_dwords, allow_sm3, c, NULL);
     if (rc != VS9_OK) return rc;
 
-    if (opts) {
-        for (i = 0u; i < VS9_MAX_SAMPS; i++) {
-            if (!c->vtf_targets[i] && opts->vtf_targets[i]) c->vtf_targets[i] = opts->vtf_targets[i];
-        }
+    for (i = 0u; i < VS9_MAX_SAMPS; i++) {
+        if (opts && opts->has_vtf_targets) c->vtf_targets[i] = opts->vtf_targets[i];
+        else if (c->vtf_targets[i] == 3u)  c->vtf_targets[i] = (opts ? opts->vtf_targets[i] : 0u);
+        if (c->vtf_targets[i] > 2u) c->vtf_targets[i] = 0u;
     }
 
-    /* Always register inline DEF/DEFI/DEFB immediates so direct reads ALWAYS use bit-exact IMM[]! */
+    /* Always register inline DEF/DEFI/DEFB immediates FIRST so DEFI/DEFB can never spill! */
     if (c->info.has_def_f) {
         for (i = 0u; i < VS9_MAX_CONSTF; i++) {
             if (c->def_f_mask[i >> 5] & (1u << (i & 31u))) {
@@ -1848,15 +1948,6 @@ int viogpu_vs9_compile(const uint32_t *code, uint32_t code_dwords,
                                       c->def_f_bits[i][2], c->def_f_bits[i][3]);
                 if (idx >= 0) c->def_f_imm[i] = (int16_t)idx;
                 else if (i + 1u > c->info.max_constf_used) c->info.max_constf_used = (uint16_t)(i + 1u);
-            }
-        }
-    }
-    /* Register bounds-clamp immediates {-(float)rn, (float)(255-rn), 0, 0} for relative c[a0/aL+rn] */
-    if (c->info.uses_addr) {
-        for (i = 1u; i < VS9_MAX_CONSTF; i++) {
-            if (c->rel_off_mask[i >> 5] & (1u << (i & 31u))) {
-                int idx = vs9_add_imm(c, f2u32(-(float)i), f2u32((float)(255u - i)), 0u, 0u);
-                if (idx >= 0) c->rel_off_imm[i] = (int16_t)idx;
             }
         }
     }
@@ -1882,6 +1973,23 @@ int viogpu_vs9_compile(const uint32_t *code, uint32_t code_dwords,
             }
         }
     }
+    /* Register bounds-clamp immediates {-(float)rn, (float)(255-rn), 0, 0} for relative c[a0/aL+rn] */
+    if (c->info.uses_addr) {
+        for (i = 1u; i < VS9_MAX_CONSTF; i++) {
+            if (c->rel_off_mask[i >> 5] & (1u << (i & 31u))) {
+                int idx = vs9_add_imm(c, f2u32(-(float)i), f2u32((float)(255u - i)), 0u, 0u);
+                if (idx >= 0) c->rel_off_imm[i] = (int16_t)idx;
+            }
+        }
+    }
+    if (c->uses_rel_in) {
+        for (i = 1u; i < VS9_MAX_VREGS; i++) {
+            if (c->rel_in_off_mask & (1u << i)) {
+                int idx = vs9_add_imm(c, f2u32((float)i), 0u, 0u, 0u);
+                if (idx >= 0) c->rel_in_off_imm[i] = (int16_t)idx;
+            }
+        }
+    }
 
     /* Recompute CONST[0] layout in case any DEFI/DEFB spilled */
     {
@@ -1897,6 +2005,17 @@ int viogpu_vs9_compile(const uint32_t *code, uint32_t code_dwords,
     c->a0_temp  = c->uses_a0 ? next_t++ : 0u;
     c->p0_temp  = c->uses_p0 ? next_t++ : 0u;
     c->rel_temp = c->info.uses_addr ? next_t++ : 0u;
+    if (c->uses_rel_in) {
+        for (i = 0u; i < VS9_MAX_VREGS; i++) {
+            int8_t sl = c->info.vreg_to_in[i];
+            sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->v_arr_base + i);
+            if (sl >= 0) {
+                sb_puts(&c->sb, ", IN["); sb_putu(&c->sb, (uint32_t)sl); sb_puts(&c->sb, "].xyzw\n");
+            } else {
+                sb_puts(&c->sb, ", IMM[0].xxxy\n");
+            }
+        }
+    }
     if (!c->is_sm3) {
         c->opos_temp = next_t++;
         c->od0_temp  = next_t++;
@@ -1923,14 +2042,17 @@ int viogpu_vs9_compile(const uint32_t *code, uint32_t code_dwords,
     c->pred_val_temp = c->uses_p0 ? next_t++ : 0u;
     c->pred_msk_temp = c->uses_p0 ? next_t++ : 0u;
     c->total_temps   = next_t;
+    c->v_arr_base    = next_t;
 
     /* Initialize output slots */
-    c->out_pos_slot   = -1;
-    c->out_od0_slot   = -1;
-    c->out_od1_slot   = -1;
-    c->out_fog_slot   = -1;
-    c->out_pts_slot   = -1;
-    c->out_clipv_slot = -1;
+    c->out_pos_slot      = -1;
+    c->out_od0_slot      = -1;
+    c->out_od1_slot      = -1;
+    c->out_fog_slot      = -1;
+    c->out_pts_slot      = -1;
+    c->out_clipv_slot    = -1;
+    c->out_def_col0_slot = -1;
+    c->out_def_col1_slot = -1;
     for (i = 0u; i < 8u; i++) c->out_tex_slot[i] = -1;
     for (i = 0u; i < VS9_MAX_OUTS; i++) c->out_sm3_slot[i] = -1;
 
@@ -1953,6 +2075,17 @@ int viogpu_vs9_compile(const uint32_t *code, uint32_t code_dwords,
     c->out_pos_slot = (int8_t)out_idx++;
     sb_puts(&c->sb, "DCL OUT[0], POSITION\n");
 
+    if (c->uses_rel_in) {
+        for (i = 0u; i < VS9_MAX_VREGS; i++) {
+            int8_t sl = c->info.vreg_to_in[i];
+            sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->v_arr_base + i);
+            if (sl >= 0) {
+                sb_puts(&c->sb, ", IN["); sb_putu(&c->sb, (uint32_t)sl); sb_puts(&c->sb, "].xyzw\n");
+            } else {
+                sb_puts(&c->sb, ", IMM[0].xxxy\n");
+            }
+        }
+    }
     if (!c->is_sm3) {
         c->out_od0_slot = (int8_t)out_idx++;
         sb_puts(&c->sb, "DCL OUT[1], COLOR[0]\n");
@@ -1974,21 +2107,85 @@ int viogpu_vs9_compile(const uint32_t *code, uint32_t code_dwords,
         sb_puts(&c->sb, "DCL OUT["); sb_putu(&c->sb, (uint32_t)c->out_clipv_slot);
         sb_puts(&c->sb, "], CLIPVERTEX\n");
     } else {
-        uint32_t gen_idx = 0u;
+        /* Deterministic SM 3.0 semantic slot assignment:
+         *  - POSITION[0]     -> OUT[0], POSITION
+         *  - PSIZE           -> PSIZE
+         *  - COLOR[0..1]     -> COLOR[0..1] (unclamped in GL Core + FFP PS compatible!)
+         *  - FOG[0]          -> GENERIC[0]  (FFP PS fog compatible!)
+         *  - TEXCOORD[0..7]  -> GENERIC[1..8] (FFP PS + hardware point sprites compatible!)
+         *  - All other semantics (POSITION[1+], TEXCOORD[8..15], NORMAL, TANGENT, etc.)
+         *                    -> GENERIC[9..31] (dynamic SM 3.0 linker matches exact slot!) */
+        uint32_t used_gen_mask = 0u;
+        uint8_t  used_col_mask = 0u;
+        uint8_t  used_pos0     = 0u;
+        uint32_t extra_gen = 9u;
+        /* Pass 1: reserve fixed slots for POSITION[0], PSIZE, COLOR[0..1], FOG[0], TEXCOORD[0..7] */
         for (i = 0u; i < VS9_MAX_OUTS; i++) {
-            if (!c->info.sm3_outs[i].declared) continue;
-            if (c->info.sm3_outs[i].usage == USAGE_POSITION && c->info.sm3_outs[i].uindex == 0u) {
+            vs9_out_decl_t *od = &c->info.sm3_outs[i];
+            if (!od->declared) continue;
+            if (od->usage == USAGE_POSITION && od->uindex == 0u && !used_pos0) {
+                used_pos0          = 1u;
                 c->out_sm3_slot[i] = c->out_pos_slot;
-            } else if (c->info.sm3_outs[i].usage == USAGE_PSIZE && c->out_pts_slot < 0) {
+                od->tgsi_sem = 0u; od->tgsi_idx = 0u;
+            } else if (od->usage == USAGE_PSIZE && c->out_pts_slot < 0) {
                 c->out_pts_slot    = (int8_t)out_idx++;
                 c->out_sm3_slot[i] = c->out_pts_slot;
+                od->tgsi_sem = 1u; od->tgsi_idx = 0u;
                 sb_puts(&c->sb, "DCL OUT["); sb_putu(&c->sb, (uint32_t)c->out_pts_slot);
                 sb_puts(&c->sb, "], PSIZE\n");
-            } else {
+            } else if (od->usage == USAGE_COLOR && od->uindex < 2u &&
+                       !(used_col_mask & (1u << od->uindex))) {
+                used_col_mask     |= (uint8_t)(1u << od->uindex);
                 c->out_sm3_slot[i] = (int8_t)out_idx++;
+                od->tgsi_sem = (uint8_t)(2u + od->uindex); od->tgsi_idx = od->uindex;
                 sb_puts(&c->sb, "DCL OUT["); sb_putu(&c->sb, (uint32_t)c->out_sm3_slot[i]);
-                sb_puts(&c->sb, "], GENERIC["); sb_putu(&c->sb, gen_idx++); sb_puts(&c->sb, "]\n");
+                sb_puts(&c->sb, "], COLOR["); sb_putu(&c->sb, od->uindex); sb_puts(&c->sb, "]\n");
+            } else if (od->usage == USAGE_FOG && od->uindex == 0u && !(used_gen_mask & 1u)) {
+                used_gen_mask     |= 1u;
+                c->out_sm3_slot[i] = (int8_t)out_idx++;
+                od->tgsi_sem = 4u; od->tgsi_idx = 0u;
+                sb_puts(&c->sb, "DCL OUT["); sb_putu(&c->sb, (uint32_t)c->out_sm3_slot[i]);
+                sb_puts(&c->sb, "], GENERIC[0]\n");
+            } else if (od->usage == USAGE_TEXCOORD && od->uindex < 8u &&
+                       !(used_gen_mask & (1u << (1u + od->uindex)))) {
+                uint32_t gi = 1u + (uint32_t)od->uindex;
+                used_gen_mask     |= (1u << gi);
+                c->out_sm3_slot[i] = (int8_t)out_idx++;
+                od->tgsi_sem = 4u; od->tgsi_idx = (uint8_t)gi;
+                sb_puts(&c->sb, "DCL OUT["); sb_putu(&c->sb, (uint32_t)c->out_sm3_slot[i]);
+                sb_puts(&c->sb, "], GENERIC["); sb_putu(&c->sb, gi); sb_puts(&c->sb, "]\n");
             }
+        }
+        /* Pass 2: assign remaining SM 3.0 outputs to free GENERIC[9..31] (fallback 0..8) */
+        for (i = 0u; i < VS9_MAX_OUTS; i++) {
+            vs9_out_decl_t *od = &c->info.sm3_outs[i];
+            uint32_t gi;
+            if (!od->declared || c->out_sm3_slot[i] >= 0) continue;
+            while (extra_gen < 32u && (used_gen_mask & (1u << extra_gen))) extra_gen++;
+            if (extra_gen < 32u) {
+                gi = extra_gen++;
+            } else {
+                gi = 0u;
+                while (gi < 32u && (used_gen_mask & (1u << gi))) gi++;
+                if (gi >= 32u) return VS9_ERR_UNSUPPORTED;
+            }
+            used_gen_mask     |= (1u << gi);
+            c->out_sm3_slot[i] = (int8_t)out_idx++;
+            od->tgsi_sem = 4u; od->tgsi_idx = (uint8_t)gi;
+            sb_puts(&c->sb, "DCL OUT["); sb_putu(&c->sb, (uint32_t)c->out_sm3_slot[i]);
+            sb_puts(&c->sb, "], GENERIC["); sb_putu(&c->sb, gi); sb_puts(&c->sb, "]\n");
+        }
+        /* Desktop GL compatibility: emit default COLOR[0/1] when undeclared so FFP PS / ps_2_0
+         * never read undefined GLSL inputs (sm3_outs[] stays untouched so ps_3_0 sees unmatched!). */
+        if (!(used_col_mask & 1u)) {
+            c->out_def_col0_slot = (int8_t)out_idx++;
+            sb_puts(&c->sb, "DCL OUT["); sb_putu(&c->sb, (uint32_t)c->out_def_col0_slot);
+            sb_puts(&c->sb, "], COLOR[0]\n");
+        }
+        if (!(used_col_mask & 2u)) {
+            c->out_def_col1_slot = (int8_t)out_idx++;
+            sb_puts(&c->sb, "DCL OUT["); sb_putu(&c->sb, (uint32_t)c->out_def_col1_slot);
+            sb_puts(&c->sb, "], COLOR[1]\n");
         }
         c->out_clipv_slot = (int8_t)out_idx++;
         sb_puts(&c->sb, "DCL OUT["); sb_putu(&c->sb, (uint32_t)c->out_clipv_slot);
@@ -2024,6 +2221,11 @@ int viogpu_vs9_compile(const uint32_t *code, uint32_t code_dwords,
 
     /* Temporaries & Address register */
     sb_puts(&c->sb, "DCL TEMP[0.."); sb_putu(&c->sb, c->total_temps - 1u); sb_puts(&c->sb, "]\n");
+    if (c->uses_rel_in) {
+        sb_puts(&c->sb, "DCL TEMP["); sb_putu(&c->sb, c->v_arr_base);
+        sb_puts(&c->sb, ".."); sb_putu(&c->sb, c->v_arr_base + VS9_MAX_VREGS - 1u);
+        sb_puts(&c->sb, "], ARRAY(1)\n");
+    }
     if (c->info.uses_addr) sb_puts(&c->sb, "DCL ADDR[0]\n");
 
     /* Immediates (bit-exact 0xXXXXXXXX IEEE-754) */
@@ -2048,6 +2250,17 @@ int viogpu_vs9_compile(const uint32_t *code, uint32_t code_dwords,
     }
     if (c->uses_p0) {
         sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->p0_temp); sb_puts(&c->sb, ", IMM[0].xxxx\n");
+    }
+    if (c->uses_rel_in) {
+        for (i = 0u; i < VS9_MAX_VREGS; i++) {
+            int8_t sl = c->info.vreg_to_in[i];
+            sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->v_arr_base + i);
+            if (sl >= 0) {
+                sb_puts(&c->sb, ", IN["); sb_putu(&c->sb, (uint32_t)sl); sb_puts(&c->sb, "].xyzw\n");
+            } else {
+                sb_puts(&c->sb, ", IMM[0].xxxy\n");
+            }
+        }
     }
     if (!c->is_sm3) {
         sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->opos_temp); sb_puts(&c->sb, ", IMM[0].xxxy\n");

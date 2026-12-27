@@ -618,6 +618,7 @@ typedef struct {
 typedef struct {
     int        used;
     uint64_t   key;
+    uint64_t   key2;
     uint32_t   virgl_ps_handle;
     uint32_t   last_frame;
     ps8_info_t info;
@@ -1209,5 +1210,8 @@ uint32_t viogpu_d3d_cmp_to_pipe(DWORD c);
 uint32_t viogpu_d3d_stencil_op_to_pipe(DWORD op);
 uint32_t viogpu_d3d_zs_stencil_mask(const d3d_ctx_t *ctx);
 uint32_t ctx_get_or_create_blend_cso(d3d_ctx_t *ctx, uint32_t b_s0, uint32_t s2);
+uint32_t viogpu_d3d_sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv, int *out_is_sysmem);
+uint32_t viogpu_d3d_get_sampler_handle(d3d_ctx_t *ctx, int stage, uint32_t tk_s,
+                                       const uint32_t *protect_hs, uint32_t n_protect);
 
 #endif /* VIOGPU_D3D_INT_H */

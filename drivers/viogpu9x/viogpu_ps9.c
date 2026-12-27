@@ -12,7 +12,7 @@
  *  - Always declare DCL OUT[0], COLOR if any MRT oC1..oC3 is written
  *  - FACE (vFace) immediately copied to TEMP via full .xyzw MOV (NO .x writemask!)
  *  - CMP swaps src1/src2 (D3D cmp >= 0 ? s1 : s2 vs TGSI CMP < 0 ? s1 : s2!)
- *  - KILL_IF swizzles .xyzx (D3D texkill tests xyz only, TGSI KILL_IF tests all 4!)
+ *  - KILL_IF tests all 4 lanes (.xyzw) in ps_2_0 / ps_3_0 (masked lanes filled with 1.0)
  *  - TXD places SAMP[n] AFTER ddx, ddy; projective CUBE divides xyz/w explicitly
  *  - POW/RCP inputs .xxxx; XPD uses .xyz temp; DST uses .xyzw temp; NRM lowered
  *  - All subroutines (call/callnz/label/ret) inlined at compile time!
@@ -358,7 +358,6 @@ static int ps9_decode_inst(const uint32_t *code, uint32_t ndw, uint32_t pc,
     end_pc = pc + ilen;
 
     if (!ps9_op_arity(op, major, &out->ndst, &out->nsrc)) return 0;
-    if (op == OP_SGN && major >= 3u && ilen == 2u) out->nsrc = 1u;
 
     if (out->ndst) {
         if (pc >= end_pc) return 0;
@@ -374,6 +373,10 @@ static int ps9_decode_inst(const uint32_t *code, uint32_t ndw, uint32_t pc,
         out->pred.tok = code[pc++];
     }
     for (i = 0u; i < out->nsrc; i++) {
+        if (op == OP_SGN && major >= 3u && i == 1u && pc == end_pc) {
+            out->nsrc = 1u;
+            break;
+        }
         if (pc >= end_pc) return 0;
         out->src[i].tok = code[pc++];
         if (tok_is_rel(out->src[i].tok)) {
@@ -442,7 +445,12 @@ typedef struct {
     uint8_t         user_temp_used[PS9_MAX_TEMPS];
     uint8_t         uses_p0;
     uint8_t         uses_loop;
+    uint8_t         uses_rel_in;
+    uint16_t        rel_in_off_mask;
+    int16_t         rel_in_off_imm[PS9_MAX_INS];
     uint32_t        p0_temp;
+    uint32_t        rel_temp;
+    uint32_t        v_arr_base;
     uint32_t        vface_temp;     /* Pitfall #5: full .xyzw copy of IN[face] */
     uint32_t        vpos_temp;      /* SM3 vPos integer pixel center */
     uint32_t        oc_temp[PS9_MAX_MRTS];
@@ -512,17 +520,18 @@ static int ps9_prescan_internal(const uint32_t *code, uint32_t ndw, int allow_sm
     for (i = 0u; i < PS9_MAX_CONSTF; i++) c->def_f_imm[i] = -1;
     for (i = 0u; i < PS9_MAX_CONSTI; i++) c->def_i_imm[i] = -1;
     for (i = 0u; i < PS9_MAX_CONSTB; i++) c->def_b_imm[i] = -1;
+    for (i = 0u; i < PS9_MAX_INS; i++)    c->rel_in_off_imm[i] = -1;
     if (out_defs) ps9_zero(out_defs, sizeof(*out_defs));
 
     /* Standard immediates:
      * IMM[0] = { 0.0, 1.0, 0.5, 2.0 }
-     * IMM[1] = { -1.0, -1.44269504, 1e-12, 100.0 }
+     * IMM[1] = { -1.0, -1.44269504, FLT_MIN (1.175e-38), 100.0 }
      * IMM[2] = { 255.0, 128.0, -128.0, +1.0e38 }
-     * IMM[3] = { -1.0e38, 0.0, 0.0, 0.0 } */
+     * IMM[3] = { -1.0e38, 9.0, 0.0, 0.0 } */
     ps9_add_imm(c, 0x00000000u, 0x3F800000u, 0x3F000000u, 0x40000000u);
-    ps9_add_imm(c, 0xBF800000u, 0xBFB8AA3Bu, 0x2B8CBCCCu, 0x42C80000u);
+    ps9_add_imm(c, 0xBF800000u, 0xBFB8AA3Bu, 0x00800000u, 0x42C80000u);
     ps9_add_imm(c, 0x437F0000u, 0x43000000u, 0xC3000000u, 0x7E967699u);
-    ps9_add_imm(c, 0xFE967699u, 0x00000000u, 0x00000000u, 0x00000000u);
+    ps9_add_imm(c, 0xFE967699u, 0x41100000u, 0x00000000u, 0x00000000u);
 
     pc = 1u;
     while (pc < ndw) {
@@ -666,11 +675,20 @@ static int ps9_prescan_internal(const uint32_t *code, uint32_t ndw, int allow_sm
             uint32_t rn = tok_rnum(ins.src[i].tok);
             uint32_t mrows = 1u, r;
             if (i > 0u && (op == OP_SGN || op == OP_SINCOS)) continue;
-            if (ins.src[i].has_rel) return PS9_ERR_UNSUPPORTED;
             if (i == 1u) {
                 if (op == OP_M4x4 || op == OP_M3x4) mrows = 4u;
                 else if (op == OP_M4x3 || op == OP_M3x3) mrows = 3u;
                 else if (op == OP_M3x2) mrows = 2u;
+            }
+            if (ins.src[i].has_rel) {
+                if (c->is_sm3 && rt == RT_INPUT && tok_rtype(ins.src[i].rel_tok) == RT_LOOP) {
+                    c->uses_rel_in = 1u;
+                    for (r = rn; r < rn + mrows && r < PS9_MAX_INS; r++) {
+                        if (r > 0u) c->rel_in_off_mask |= (uint16_t)(1u << r);
+                    }
+                } else {
+                    return PS9_ERR_UNSUPPORTED;
+                }
             }
             if (rt == RT_TEMP) {
                 for (r = rn; r < rn + mrows && r < PS9_MAX_TEMPS; r++) {
@@ -692,7 +710,7 @@ static int ps9_prescan_internal(const uint32_t *code, uint32_t ndw, int allow_sm
             } else if (rt == RT_SAMPLER) {
                 if (rn >= PS9_MAX_SAMPS) return PS9_ERR_BYTECODE;
                 c->info.samp_used_mask |= (uint16_t)(1u << rn);
-            } else if (rt == RT_INPUT) {
+            } else if (rt == RT_INPUT && !ins.src[i].has_rel) {
                 for (r = rn; r < rn + mrows; r++) {
                     if (!c->is_sm3) {
                         if (r == 0u) c->info.uses_v0 = 1u;
@@ -863,7 +881,11 @@ int viogpu_ps9_prescan(const uint32_t *code, uint32_t code_dwords,
             uint32_t rt = tok_rtype(ins.src[i].tok), rn = tok_rnum(ins.src[i].tok);
             uint32_t mrows = 1u, r;
             if (i > 0u && (op == OP_SGN || op == OP_SINCOS)) continue;
-            if (ins.src[i].has_rel) return PS9_ERR_UNSUPPORTED;
+            if (ins.src[i].has_rel) {
+                if (!(loc.is_sm3 && rt == RT_INPUT && tok_rtype(ins.src[i].rel_tok) == RT_LOOP)) {
+                    return PS9_ERR_UNSUPPORTED;
+                }
+            }
             if (i == 1u) {
                 if (op == OP_M4x4 || op == OP_M3x4) mrows = 4u;
                 else if (op == OP_M4x3 || op == OP_M3x3) mrows = 3u;
@@ -884,7 +906,7 @@ int viogpu_ps9_prescan(const uint32_t *code, uint32_t code_dwords,
             } else if (rt == RT_SAMPLER) {
                 if (rn >= PS9_MAX_SAMPS) return PS9_ERR_BYTECODE;
                 loc.samp_used_mask |= (uint16_t)(1u << rn);
-            } else if (rt == RT_INPUT) {
+            } else if (rt == RT_INPUT && !ins.src[i].has_rel) {
                 for (r = rn; r < rn + mrows; r++) {
                     if (!loc.is_sm3) {
                         if (r == 0u) loc.uses_v0 = 1u; else if (r == 1u) loc.uses_v1 = 1u;
@@ -961,7 +983,17 @@ static void ps9_emit_raw_src(ps9_ctx_t *c, const ps9_param_t *p, uint32_t const_
             sb_puts(&c->sb, "IN["); sb_putu(&c->sb, (uint32_t)sl); sb_putc(&c->sb, ']');
             sb_put_swiz(&c->sb, sw);
         } else {
-            emit_imm(&c->sb, 0u); sb_puts(&c->sb, ".xxxx");
+            /* Unmatched SM 3.0 input: COLOR defaults to (0,0,0,1), others to (0,0,0,0) */
+            if (c->is_sm3 && rn < PS9_MAX_INS && c->info.sm3_ins[rn].usage == 10u) {
+                uint32_t s2 = 0u, ci;
+                for (ci = 0u; ci < 4u; ci++) {
+                    uint32_t ch = (sw >> (ci * 2u)) & 3u;
+                    s2 |= ((ch == 3u) ? 1u : 0u) << (ci * 2u);
+                }
+                emit_imm(&c->sb, 0u); sb_put_swiz(&c->sb, s2);
+            } else {
+                emit_imm(&c->sb, 0u); sb_puts(&c->sb, ".xxxx");
+            }
         }
     } else if (rt == RT_TEXTURE && !c->is_sm3 && rn < 8u && c->in_tc_slot[rn] >= 0) {
         sb_puts(&c->sb, "IN["); sb_putu(&c->sb, (uint32_t)c->in_tc_slot[rn]); sb_putc(&c->sb, ']');
@@ -1019,6 +1051,101 @@ static void ps9_emit_raw_src(ps9_ctx_t *c, const ps9_param_t *p, uint32_t const_
 static int ps9_prep_src(ps9_ctx_t *c, const ps9_param_t *p, uint32_t const_row_off,
                         uint32_t scratch_t, uint32_t swiz_override, int use_swiz_override) {
     uint32_t sm = tok_srcmod(p->tok);
+    uint32_t rt = tok_rtype(p->tok);
+
+    /* SM 3.0 relative input indexing v#[aL] via bounds-clamped TEMP ARRAY(1) */
+    if (p->has_rel && c->is_sm3 && rt == RT_INPUT) {
+        uint32_t rn = tok_rnum(p->tok) + const_row_off;
+        uint32_t sw = use_swiz_override ? swiz_override : ((p->tok >> 16) & 0xFFu);
+        if (rn >= PS9_MAX_INS) {
+            sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", IMM[0].xxxx\n");
+        } else {
+            if (c->active_al_depth >= 0) {
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".x, ");
+                emit_temp(&c->sb, c->loop_al_temp[c->active_al_depth]); sb_puts(&c->sb, ".xxxx\n");
+            } else {
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".x, IMM[0].xxxx\n");
+            }
+            if (rn > 0u && c->rel_in_off_imm[rn] >= 0) {
+                sb_puts(&c->sb, "ADD "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".x, ");
+                emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".xxxx, ");
+                emit_imm(&c->sb, (uint32_t)c->rel_in_off_imm[rn]); sb_puts(&c->sb, ".xxxx\n");
+            }
+            sb_puts(&c->sb, "MAX "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".y, ");
+            emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".xxxx, IMM[0].xxxx\n");
+            sb_puts(&c->sb, "MIN "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".y, ");
+            emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".yyyy, IMM[3].yyyy\n");
+            sb_puts(&c->sb, "ARL ADDR[0].x, "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".yyyy\n");
+            if (sm == SM_DZ || sm == SM_DW) {
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", TEMP[ADDR[0].x+");
+                sb_putu(&c->sb, c->v_arr_base); sb_puts(&c->sb, "].xyzw\n");
+            } else {
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", TEMP[ADDR[0].x+");
+                sb_putu(&c->sb, c->v_arr_base); sb_putc(&c->sb, ']'); sb_put_swiz(&c->sb, sw); sb_putc(&c->sb, '\n');
+            }
+            sb_puts(&c->sb, "SGE "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".z, ");
+            emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".xxxx, IMM[0].xxxx\n");
+            sb_puts(&c->sb, "SLE "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".w, ");
+            emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".xxxx, IMM[3].yyyy\n");
+            sb_puts(&c->sb, "MUL "); emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".z, ");
+            emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".zzzz, ");
+            emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".wwww\n");
+            sb_puts(&c->sb, "CMP "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", -");
+            emit_temp(&c->sb, c->rel_temp); sb_puts(&c->sb, ".zzzz, ");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw, IMM[0].xxxx\n");
+        }
+        /* Apply source modifier in-place on scratch_t */
+        if (sm == SM_NEG) {
+            sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", -");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw\n");
+        } else if (sm == SM_ABS) {
+            sb_puts(&c->sb, "ABS "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", ");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw\n");
+        } else if (sm == SM_ABSNEG) {
+            sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", -|");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw|\n");
+        } else if (sm == SM_NOT) {
+            sb_puts(&c->sb, "SEQ "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", ");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw, IMM[0].xxxx\n");
+        } else if (sm == SM_COMP) {
+            sb_puts(&c->sb, "SUB "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", IMM[0].yyyy, ");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw\n");
+        } else if (sm == SM_BIAS || sm == SM_BIASNEG) {
+            sb_puts(&c->sb, "SUB "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", ");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw, IMM[0].zzzz\n");
+            if (sm == SM_BIASNEG) {
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", -");
+                emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw\n");
+            }
+        } else if (sm == SM_SIGN || sm == SM_SIGNNEG) {
+            sb_puts(&c->sb, "MAD "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", ");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw, IMM[0].wwww, IMM[1].xxxx\n");
+            if (sm == SM_SIGNNEG) {
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", -");
+                emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw\n");
+            }
+        } else if (sm == SM_X2 || sm == SM_X2NEG) {
+            sb_puts(&c->sb, "MUL "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", ");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw, IMM[0].wwww\n");
+            if (sm == SM_X2NEG) {
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", -");
+                emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw\n");
+            }
+        } else if (sm == SM_DZ || sm == SM_DW) {
+            sb_puts(&c->sb, "RCP "); emit_temp(&c->sb, c->scratch_t3); sb_puts(&c->sb, ".x, ");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, (sm == SM_DZ) ? ".zzzz\n" : ".wwww\n");
+            sb_puts(&c->sb, "MUL "); emit_temp(&c->sb, scratch_t);
+            sb_puts(&c->sb, (sm == SM_DZ) ? ".xy, " : ".xyz, ");
+            emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ".xyzw, ");
+            emit_temp(&c->sb, c->scratch_t3); sb_puts(&c->sb, ".xxxx\n");
+            if (sw != 0xE4u) {
+                sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, scratch_t); sb_puts(&c->sb, ", ");
+                emit_temp(&c->sb, scratch_t); sb_put_swiz(&c->sb, sw); sb_putc(&c->sb, '\n');
+            }
+        }
+        return (int)scratch_t;
+    }
+
     if (sm == SM_NONE || sm == SM_NEG || sm == SM_ABS || sm == SM_ABSNEG) return -1;
 
     if (sm == SM_NOT) {
@@ -1502,7 +1629,7 @@ static int ps9_emit_block(ps9_ctx_t *c, uint32_t start_pc, int in_sub, int sub_w
             uint32_t c0 = tok_swiz_c(ins->src[0].tok, 0u);
             uint32_t r0 = c0 | (c0 << 2) | (c0 << 4) | (c0 << 6);
             int m0 = ps9_prep_src(c, &ins->src[0], 0u, c->scratch_t0, r0, 1);
-            sb_puts(&c->sb, "SCS "); emit_temp(&c->sb, c->scratch_t2); sb_puts(&c->sb, ".xy, ");
+            sb_puts(&c->sb, "SCS "); emit_temp(&c->sb, c->scratch_t2); sb_puts(&c->sb, ", ");
             ps9_emit_src(c, &ins->src[0], 0u, m0, r0, 1, 0); sb_putc(&c->sb, '\n');
             sb_puts(&c->sb, "MOV"); if (sat) sb_puts(&c->sb, "_SAT");
             sb_putc(&c->sb, ' '); emit_temp(&c->sb, (uint32_t)write_t); sb_put_wmask(&c->sb, wm);
@@ -1612,9 +1739,14 @@ static int ps9_emit_block(ps9_ctx_t *c, uint32_t start_pc, int in_sub, int sub_w
             const char *dp = (op == OP_M4x4 || op == OP_M4x3) ? "DP4" : "DP3";
             uint32_t nrows = (op == OP_M4x4 || op == OP_M3x4) ? 4u : ((op == OP_M3x2) ? 2u : 3u);
             uint32_t r;
-            int stage_dst = (tok_rtype(ins->src[1].tok) == RT_TEMP) ? 1 : 0;
-            uint32_t mat_dst = stage_dst ? c->scratch_t3 : (uint32_t)write_t;
-            int m0 = ps9_prep_src(c, &ins->src[0], 0u, c->scratch_t0, 0u, 0);
+            int stage_dst;
+            uint32_t mat_dst;
+            int m0;
+            wm &= ((1u << nrows) - 1u);
+            if (wm == 0u) continue;
+            stage_dst = (tok_rtype(ins->src[1].tok) == RT_TEMP) ? 1 : 0;
+            mat_dst   = stage_dst ? c->scratch_t3 : (uint32_t)write_t;
+            m0        = ps9_prep_src(c, &ins->src[0], 0u, c->scratch_t0, 0u, 0);
             sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->scratch_t2); sb_puts(&c->sb, ", ");
             ps9_emit_src(c, &ins->src[0], 0u, m0, 0u, 0, 0); sb_putc(&c->sb, '\n');
             for (r = 0u; r < nrows; r++) {
@@ -1786,6 +1918,14 @@ int viogpu_ps9_compile(const uint32_t *code, uint32_t code_dwords,
             }
         }
     }
+    if (c->uses_rel_in) {
+        for (i = 1u; i < PS9_MAX_INS; i++) {
+            if (c->rel_in_off_mask & (1u << i)) {
+                int idx = ps9_add_imm(c, f2u32((float)i), 0u, 0u, 0u);
+                if (idx >= 0) c->rel_in_off_imm[i] = (int16_t)idx;
+            }
+        }
+    }
 
     /* Compute CONST[0] layout: optional i0..15, optional packed b0..15, optional fog_color/params */
     {
@@ -1801,6 +1941,7 @@ int viogpu_ps9_compile(const uint32_t *code, uint32_t code_dwords,
     /* Allocate TEMP register indices */
     next_t = c->max_user_temp;
     c->p0_temp    = c->uses_p0 ? next_t++ : 0u;
+    c->rel_temp   = c->uses_rel_in ? next_t++ : 0u;
     c->vface_temp = (c->is_sm3 && c->info.uses_vface) ? next_t++ : 0u;
     c->vpos_temp  = (c->is_sm3 && c->info.uses_vpos)  ? next_t++ : 0u;
     for (i = 0u; i < PS9_MAX_MRTS; i++) {
@@ -1821,6 +1962,7 @@ int viogpu_ps9_compile(const uint32_t *code, uint32_t code_dwords,
     c->pred_val_temp = c->uses_p0 ? next_t++ : 0u;
     c->pred_msk_temp = c->uses_p0 ? next_t++ : 0u;
     c->total_temps   = next_t;
+    c->v_arr_base    = next_t;
 
     c->in_v0_slot = -1; c->in_v1_slot = -1;
     c->in_pos_slot = -1; c->in_fog_slot = -1; c->in_face_slot = -1;
@@ -1881,17 +2023,40 @@ int viogpu_ps9_compile(const uint32_t *code, uint32_t code_dwords,
             }
         }
     } else {
+        int8_t gen_to_slot[32];
+        int8_t col_to_slot[2];
+        uint32_t k;
+        for (k = 0u; k < 32u; k++) gen_to_slot[k] = -1;
+        col_to_slot[0] = -1; col_to_slot[1] = -1;
         for (i = 0u; i < PS9_MAX_INS; i++) {
             uint8_t gidx;
             if (!c->info.sm3_ins[i].declared) continue;
             gidx = (opts && opts->has_sm3_link) ? opts->sm3_in_generic[i] : (uint8_t)i;
-            if (gidx == 0xFFu || gidx >= 32u) continue;
-            c->in_sm3_slot[i] = (int8_t)in_idx++;
-            sb_puts(&c->sb, "DCL IN["); sb_putu(&c->sb, (uint32_t)c->in_sm3_slot[i]);
-            sb_puts(&c->sb, "], GENERIC["); sb_putu(&c->sb, gidx);
-            sb_puts(&c->sb, (c->info.sm3_ins[i].usage == 10u /* COLOR */) ? "], COLOR" : "], PERSPECTIVE");
-            if (c->info.sm3_ins[i].centroid) sb_puts(&c->sb, ", CENTROID");
-            sb_putc(&c->sb, '\n');
+            if (gidx == 0x80u || gidx == 0x81u) {
+                uint32_t ci = (uint32_t)(gidx - 0x80u);
+                if (col_to_slot[ci] >= 0) {
+                    c->in_sm3_slot[i] = col_to_slot[ci];
+                } else {
+                    c->in_sm3_slot[i] = (int8_t)in_idx++;
+                    col_to_slot[ci]   = c->in_sm3_slot[i];
+                    sb_puts(&c->sb, "DCL IN["); sb_putu(&c->sb, (uint32_t)c->in_sm3_slot[i]);
+                    sb_puts(&c->sb, "], COLOR["); sb_putu(&c->sb, ci); sb_puts(&c->sb, "], COLOR");
+                    if (c->info.sm3_ins[i].centroid) sb_puts(&c->sb, ", CENTROID");
+                    sb_putc(&c->sb, '\n');
+                }
+            } else if (gidx < 32u) {
+                if (gen_to_slot[gidx] >= 0) {
+                    c->in_sm3_slot[i] = gen_to_slot[gidx];
+                } else {
+                    c->in_sm3_slot[i] = (int8_t)in_idx++;
+                    gen_to_slot[gidx] = c->in_sm3_slot[i];
+                    sb_puts(&c->sb, "DCL IN["); sb_putu(&c->sb, (uint32_t)c->in_sm3_slot[i]);
+                    sb_puts(&c->sb, "], GENERIC["); sb_putu(&c->sb, gidx);
+                    sb_puts(&c->sb, (c->info.sm3_ins[i].usage == 10u /* COLOR */) ? "], COLOR" : "], PERSPECTIVE");
+                    if (c->info.sm3_ins[i].centroid) sb_puts(&c->sb, ", CENTROID");
+                    sb_putc(&c->sb, '\n');
+                }
+            }
         }
         if (c->info.uses_vpos) {
             c->in_pos_slot = (int8_t)in_idx++;
@@ -1950,6 +2115,12 @@ int viogpu_ps9_compile(const uint32_t *code, uint32_t code_dwords,
     }
 
     sb_puts(&c->sb, "DCL TEMP[0.."); sb_putu(&c->sb, c->total_temps - 1u); sb_puts(&c->sb, "]\n");
+    if (c->uses_rel_in) {
+        sb_puts(&c->sb, "DCL TEMP["); sb_putu(&c->sb, c->v_arr_base);
+        sb_puts(&c->sb, ".."); sb_putu(&c->sb, c->v_arr_base + PS9_MAX_INS - 1u);
+        sb_puts(&c->sb, "], ARRAY(1)\n");
+        sb_puts(&c->sb, "DCL ADDR[0]\n");
+    }
 
     for (i = 0u; i < c->num_imms; i++) {
         sb_puts(&c->sb, "IMM["); sb_putu(&c->sb, i); sb_puts(&c->sb, "] FLT32 { ");
@@ -1967,6 +2138,19 @@ int viogpu_ps9_compile(const uint32_t *code, uint32_t code_dwords,
     }
     if (c->uses_p0) {
         sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->p0_temp); sb_puts(&c->sb, ", IMM[0].xxxx\n");
+    }
+    if (c->uses_rel_in) {
+        for (i = 0u; i < PS9_MAX_INS; i++) {
+            int8_t sl = c->in_sm3_slot[i];
+            sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->v_arr_base + i);
+            if (sl >= 0) {
+                sb_puts(&c->sb, ", IN["); sb_putu(&c->sb, (uint32_t)sl); sb_puts(&c->sb, "].xyzw\n");
+            } else if (c->info.sm3_ins[i].declared && c->info.sm3_ins[i].usage == 10u) {
+                sb_puts(&c->sb, ", IMM[0].xxxy\n");
+            } else {
+                sb_puts(&c->sb, ", IMM[0].xxxx\n");
+            }
+        }
     }
     if (c->is_sm3 && c->info.uses_vpos && c->in_pos_slot >= 0) {
         sb_puts(&c->sb, "MOV "); emit_temp(&c->sb, c->vpos_temp);

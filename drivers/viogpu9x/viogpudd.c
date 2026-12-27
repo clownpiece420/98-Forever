@@ -2242,18 +2242,19 @@ static DWORD WINAPI CreateSurface32(LPDDHAL_CREATESURFACEDATA pd) {
             is_volume_surf(pd->lplpSList[0])) {
             return create_volume_surface32(pd);
         }
-        /* [DX9] Allocate D3DFMT_NULL sentinels, ATI1/ATI2 private FourCCs (both VIDMEM & SYSMEM,
-         * since Win98 DDRAW cannot allocate unknown FourCCs!), and 64/128-bpp HDR/FP32 VIDMEM surfaces via VirtualAlloc */
+        /* [DX9] Allocate D3DFMT_NULL sentinels, ATI1/ATI2 private FourCCs, 64/128-bpp HDR/FP32 surfaces,
+         * and SYSMEM DDPF_D3DFORMAT surfaces (Win98 DDRAW cannot allocate unknown FourCC/DDPF_D3DFORMAT!) via VirtualAlloc */
         if (pd->lplpSList[0] && pd->lplpSList[0]->lpGbl &&
             !(pd->lplpSList[0]->ddsCaps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP)) &&
+            !is_volume_surf(pd->lplpSList[0]) &&
             lcl_has_pf(pd->lplpSList[0])) {
             const DDPIXELFORMAT *pf0 = &pd->lplpSList[0]->lpGbl->ddpfSurface;
             int is_sys = (pd->lplpSList[0]->ddsCaps.dwCaps & DDSCAPS_SYSTEMMEMORY) ? 1 : 0;
             if (pf0->dwFlags & (DDPF_D3DFORMAT | DDPF_FOURCC)) {
-                if (pf0->dwFourCC == MY_D3DFMT_ATI1 || pf0->dwFourCC == MY_D3DFMT_ATI2) {
-                    return create_dx9_valloc_surfaces32(pd);
-                }
-                if (!is_sys && (pf0->dwFourCC == MY_D3DFMT_NULL || d3dfmt_bpp(pf0->dwFourCC) > 32u)) {
+                if (pf0->dwFourCC == MY_D3DFMT_ATI1 || pf0->dwFourCC == MY_D3DFMT_ATI2 ||
+                    d3dfmt_bpp(pf0->dwFourCC) > 32u ||
+                    (is_sys && (pf0->dwFlags & DDPF_D3DFORMAT) && d3dfmt_bpp(pf0->dwFourCC) > 0u) ||
+                    (!is_sys && pf0->dwFourCC == MY_D3DFMT_NULL)) {
                     return create_dx9_valloc_surfaces32(pd);
                 }
             }
