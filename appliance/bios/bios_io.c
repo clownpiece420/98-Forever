@@ -127,6 +127,19 @@ static void enable_raw_tty(bios_io_t *io) {
     }
 }
 
+void bios_io_ensure_raw_tty(bios_io_t *io) {
+    if (!io || !io->raw_active || io->tty_fd < 0) return;
+    struct termios cur;
+    if (tcgetattr(io->tty_fd, &cur) != 0) return;
+    if ((cur.c_lflag & (ECHO | ICANON)) != 0) {
+        cur.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+        cur.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | IEXTEN);
+        cur.c_cc[VMIN]  = 0;
+        cur.c_cc[VTIME] = 0;
+        (void)tcsetattr(io->tty_fd, TCSANOW, &cur);
+    }
+}
+
 static int pwrite_all_fb(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {

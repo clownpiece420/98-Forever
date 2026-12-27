@@ -21,10 +21,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
+#include <linux/kd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -263,6 +265,14 @@ static bool host_boot_gpu_ready(uint64_t elapsed_ms) {
     return false;
 }
 
+static void restore_vt_text_fallback(const char *tty_path) {
+    int fd = open(tty_path ? tty_path : "/dev/tty1", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)ioctl(fd, KDSETMODE, KD_TEXT);
+        close(fd);
+    }
+}
+
 static void print_usage(void) {
     fprintf(stderr,
             "Usage: cirno-bios [--post | --menu | --early-boot | --boot-handoff] [--tui | --fb] [--conf PATH]\n"
@@ -449,12 +459,22 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (boot_handoff) {
+        /* Stop initramfs --early-boot FIRST (with SIGUSR1 so it preserves /dev/fb0 & KD_GRAPHICS
+         * for zero flicker, while restoring clean canonical termios BEFORE we open & configure
+         * raw mode on /dev/tty1 — eliminating the termios clobber race!). */
+        handoff_stop_early_daemon();
+        if (consume_flag_file(EARLY_SETUP_FLAG)) {
+            start_post = false;
+        }
+    }
+
     bios_io_t io;
     const char *tty_override = early_boot ? "/dev/tty1" : NULL;
     if (bios_io_open_tty(&io, io_mode, fb_dev, tty_override) != 0) {
         if (early_boot) return 0;
         if (boot_handoff) {
-            handoff_stop_early_daemon();
+            restore_vt_text_fallback("/dev/tty1");
             return 0;
         }
         fprintf(stderr, "cirno-bios: failed to open display backend\n");
@@ -463,12 +483,6 @@ int main(int argc, char **argv) {
 
     if (early_boot) {
         write_pid_file(EARLY_PID_PATH);
-    } else if (boot_handoff) {
-        /* Now that we hold /dev/fb0 + KD_GRAPHICS on tty1, dismiss initramfs splash seamlessly */
-        handoff_stop_early_daemon();
-        if (consume_flag_file(EARLY_SETUP_FLAG)) {
-            start_post = false;
-        }
     }
 
     bios_state_t st;
@@ -495,6 +509,7 @@ int main(int argc, char **argv) {
         }
         if (t_now - last_probe_ms >= 250ULL) {
             last_probe_ms = t_now;
+            bios_io_ensure_raw_tty(&io);
             if (io.active_mode == BIO_MODE_FB) {
                 if (bios_io_check_fb_reopen(&io, fb_dev)) {
                     first_frame = true;

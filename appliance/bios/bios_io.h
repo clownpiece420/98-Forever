@@ -50,6 +50,9 @@ bios_key_t bios_io_poll_key(bios_io_t *io, int timeout_ms);
  * and cleanly reopen/remap the framebuffer. Returns true if geometry changed. */
 bool       bios_io_check_fb_reopen(bios_io_t *io, const char *fb_dev);
 
+/* Self-heal raw TTY mode if an external boot service (e.g. setupcon) resets ICANON/ECHO. */
+void       bios_io_ensure_raw_tty(bios_io_t *io);
+
 /* Pure escape-sequence decoder (exposed for unit tests) */
 bios_key_t bios_io_parse_seq(const uint8_t *buf, size_t len);
 

@@ -1,7 +1,7 @@
 [Unit]
 Description=CIRNO-9 (⑨-BIOS) Early Pre-Boot POST & CMOS Setup
 DefaultDependencies=no
-After=local-fs.target keyboard-setup.service
+After=local-fs.target keyboard-setup.service console-setup.service
 Before=win98-appliance.service getty@tty1.service
 Conflicts=getty@tty1.service
 
