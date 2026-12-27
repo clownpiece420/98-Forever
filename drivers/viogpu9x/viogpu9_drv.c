@@ -1044,8 +1044,7 @@ static int dd_create_driver_object(WORD bReset) {
     g_ddHalInfo.ddCaps.dwCaps2       = DDCAPS2_WIDESURFACES | DDCAPS2_COPYFOURCC |
                                        DDCAPS2_PRIMARYGAMMA |
                                        DDCAPS2_CANRENDERWINDOWED | DDCAPS2_FLIPNOVSYNC;
-    g_ddHalInfo.ddCaps.dwCKeyCaps    = DDCKEYCAPS_SRCBLT | DDCKEYCAPS_SRCBLTCLRSPACE |
-                                       DDCKEYCAPS_DESTBLT | DDCKEYCAPS_DESTBLTCLRSPACE;
+    g_ddHalInfo.ddCaps.dwCKeyCaps    = DDCKEYCAPS_SRCBLT | DDCKEYCAPS_DESTBLT;
     g_ddHalInfo.ddCaps.dwFXCaps      = fx_caps;
     g_ddHalInfo.ddCaps.dwPalCaps     = DDPCAPS_8BIT | DDPCAPS_PRIMARYSURFACE |
                                        DDPCAPS_ALLOW256 | DDPCAPS_VSYNC | DDPCAPS_ALPHA;
@@ -1059,8 +1058,7 @@ static int dd_create_driver_object(WORD bReset) {
                                        DDSCAPS_PALETTE | DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM;
     g_ddHalInfo.ddCaps.dwSVBCaps     = DDCAPS_BLT | DDCAPS_BLTFOURCC | DDCAPS_BLTCOLORFILL |
                                        DDCAPS_BLTSTRETCH | DDCAPS_COLORKEY;
-    g_ddHalInfo.ddCaps.dwSVBCKeyCaps = DDCKEYCAPS_SRCBLT | DDCKEYCAPS_SRCBLTCLRSPACE |
-                                       DDCKEYCAPS_DESTBLT | DDCKEYCAPS_DESTBLTCLRSPACE;
+    g_ddHalInfo.ddCaps.dwSVBCKeyCaps = DDCKEYCAPS_SRCBLT | DDCKEYCAPS_DESTBLT;
     g_ddHalInfo.ddCaps.dwSVBFXCaps   = fx_caps;
     g_ddHalInfo.ddCaps.dwSVBRops[6]  = 0x00001000UL;
     g_ddHalInfo.ddCaps.dwSVBCaps2    = DDCAPS2_COPYFOURCC;

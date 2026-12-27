@@ -857,6 +857,17 @@ static uint32_t surf_bpp(LPDDRAWI_DDRAWSURFACE_LCL lcl) {
             return (uint32_t)pf->dwRGBBitCount;
         }
     }
+    /* DirectDraw 1/2 Z-buffers created with DDSD_ZBUFFERBITDEPTH may omit DDRAWISURF_HASPIXELFORMAT */
+    if (lcl->ddsCaps.dwCaps & DDSCAPS_ZBUFFER) {
+        const DDPIXELFORMAT *pf = &lcl->lpGbl->ddpfSurface;
+        if (pf->dwZBufferBitDepth == 16u || pf->dwZBufferBitDepth == 24u || pf->dwZBufferBitDepth == 32u) {
+            return (uint32_t)pf->dwZBufferBitDepth;
+        }
+        if (lcl->lpGbl->wWidth > 0u && lcl->lpGbl->lPitch > 0) {
+            uint32_t bpp_est = ((uint32_t)lcl->lpGbl->lPitch / (uint32_t)lcl->lpGbl->wWidth) * 8u;
+            if (bpp_est == 16u || bpp_est == 24u || bpp_est == 32u) return bpp_est;
+        }
+    }
     return g_shm ? g_shm->bpp : 32u;
 }
 
@@ -2608,7 +2619,11 @@ static void copy_plane_2d(uint8_t *dst_base, uint32_t dpitch,
     }
 }
 
-/* [2.9] Same-FourCC YUV -> YUV 1:1 copy (DDCAPS2_COPYFOURCC) */
+#ifndef DDBLT_DEPTHFILL
+#define DDBLT_DEPTHFILL 0x02000000UL
+#endif
+
+/* [2.9] Same-FourCC YUV -> YUV 1:1 copy (DDCAPS2_COPYFOURCC) & packed YUV colorfill */
 static __attribute__((noinline)) DWORD blt_copy_yuv_same(
     LPDDHAL_BLTDATA pd, LPDDRAWI_DDRAWSURFACE_LCL dstLcl, DWORD fcc,
     int orig_dx, int orig_dy, int orig_dw, int orig_dh,
@@ -2622,6 +2637,34 @@ static __attribute__((noinline)) DWORD blt_copy_yuv_same(
     int64_t sw64, sh64;
     int orig_sx, orig_sy;
     int srcW, srcH, clip_l, clip_t, sx, sy, same_buf;
+
+    /* Packed 4:2:2 YUY2 / UYVY DDBLT_COLORFILL (matches DX7/DX8 ATI r200 behavior) */
+    if ((flags & DDBLT_COLORFILL) && (fcc == FOURCC_YUY2 || fcc == FOURCC_UYVY) &&
+        !(flags & (DDBLT_KEYDEST | DDBLT_KEYDESTOVERRIDE))) {
+        uint32_t dpitch = (dstGbl->lPitch > 0) ? (uint32_t)dstGbl->lPitch : ((uint32_t)dstGbl->wWidth * 2u);
+        uint8_t *dst_base = (uint8_t *)(uintptr_t)dstGbl->fpVidMem;
+        uint32_t color = (uint32_t)pd->bltFX.dwFillColor;
+        int y;
+        for (y = 0; y < cdh; y++) {
+            uint8_t *d = dst_base + (uint32_t)(cdy0 + y) * dpitch + (uint32_t)cdx0 * 2u;
+            if (((cdx0 | cdw) & 1) == 0) {
+                fill_dwords(d, color, (uint32_t)cdw >> 1);
+            } else {
+                fill_words(d, (uint16_t)color, (uint32_t)cdw);
+            }
+        }
+        if (g_shm) g_shm->blt_count++;
+        {
+            RECT dirty_rc;
+            dirty_rc.left   = cdx0;
+            dirty_rc.top    = cdy0;
+            dirty_rc.right  = cdx0 + cdw;
+            dirty_rc.bottom = cdy0 + cdh;
+            viogpu_d3d_on_surface_modified_rect(dstLcl, &dirty_rc, 0u, 0u);
+        }
+        pd->ddRVal = DD_OK;
+        return DDHAL_DRIVER_HANDLED;
+    }
 
     if (!srcLcl || !srcLcl->lpGbl || srcLcl->lpGbl->fpVidMem == 0) {
         viogpu_d3d_on_surface_modified(dstLcl);
@@ -3166,8 +3209,39 @@ static DWORD WINAPI Blt32(LPDDHAL_BLTDATA pd) {
                                  cdx0, cdy0, cdw, cdh);
     }
 
-    /* [P0-7] Reject non-YUV DDPF_FOURCC (bpp == 0) & non-8/16/32 bpp cleanly */
+    /* [P0-7] Reject non-YUV DDPF_FOURCC (bpp == 0) & non-8/16/32 bpp cleanly
+     * (except 24-bpp Z-buffer DDBLT_DEPTHFILL so GPU depth upload tracks it!) */
     bpp = surf_bpp(dstLcl);
+    if (bpp == 24u && (flags & DDBLT_DEPTHFILL) &&
+        !(flags & (DDBLT_KEYDEST | DDBLT_KEYDESTOVERRIDE))) {
+        uint32_t color = (uint32_t)pd->bltFX.dwFillDepth;
+        uint8_t c0 = (uint8_t)(color & 0xFFu);
+        uint8_t c1 = (uint8_t)((color >> 8) & 0xFFu);
+        uint8_t c2 = (uint8_t)((color >> 16) & 0xFFu);
+        uint8_t *base = (uint8_t *)(uintptr_t)dstGbl->fpVidMem +
+                        (uint32_t)cdy0 * (uint32_t)dstGbl->lPitch +
+                        (uint32_t)cdx0 * 3u;
+        int y, x;
+        for (y = 0; y < cdh; y++) {
+            for (x = 0; x < cdw; x++) {
+                base[x * 3 + 0] = c0;
+                base[x * 3 + 1] = c1;
+                base[x * 3 + 2] = c2;
+            }
+            base += (uint32_t)dstGbl->lPitch;
+        }
+        if (g_shm) g_shm->blt_count++;
+        {
+            RECT dirty_rc;
+            dirty_rc.left   = cdx0;
+            dirty_rc.top    = cdy0;
+            dirty_rc.right  = cdx0 + cdw;
+            dirty_rc.bottom = cdy0 + cdh;
+            viogpu_d3d_on_surface_modified_rect(dstLcl, &dirty_rc, 0u, 0u);
+        }
+        pd->ddRVal = DD_OK;
+        return DDHAL_DRIVER_HANDLED;
+    }
     if (bpp != 32u && bpp != 16u && bpp != 8u) {
         viogpu_d3d_on_surface_modified(dstLcl);
         return DDHAL_DRIVER_NOTHANDLED;
@@ -3175,13 +3249,16 @@ static DWORD WINAPI Blt32(LPDDHAL_BLTDATA pd) {
     bpp_bytes = bpp >> 3;
     px_mask   = (bpp == 32u) ? 0x00FFFFFFu : ((bpp == 16u) ? 0xFFFFu : 0xFFu);
 
-    /* 1. Fast 8/16/32-bit Solid Fill (DDBLT_COLORFILL or ROP BLACKNESS/WHITENESS) */
+    /* 1. Fast 8/16/32-bit Solid Fill (DDBLT_COLORFILL, DDBLT_DEPTHFILL, or ROP BLACKNESS/WHITENESS) */
     {
         BOOL is_fill = FALSE;
         uint32_t color = 0u;
         if (flags & DDBLT_COLORFILL) {
             is_fill = TRUE;
             color = (uint32_t)pd->bltFX.dwFillColor;
+        } else if (flags & DDBLT_DEPTHFILL) {
+            is_fill = TRUE;
+            color = (uint32_t)pd->bltFX.dwFillDepth;
         } else if ((flags & DDBLT_ROP) && (pd->bltFX.dwROP == BLACKNESS || pd->bltFX.dwROP == WHITENESS)) {
             is_fill = TRUE;
             color = (pd->bltFX.dwROP == WHITENESS) ? 0xFFFFFFFFu : 0u;
@@ -3216,12 +3293,8 @@ static DWORD WINAPI Blt32(LPDDHAL_BLTDATA pd) {
         }
     }
 
-    /* 2. Source Blits: verify ROP & alpha flags */
+    /* 2. Source Blits: verify ROP (DDBLT_ALPHADEST/ALPHASRC/ALPHAEDGEBLEND ignored like native Windows drivers) */
     if ((flags & DDBLT_ROP) && pd->bltFX.dwROP != SRCCOPY) {
-        viogpu_d3d_on_surface_modified(dstLcl);
-        return DDHAL_DRIVER_NOTHANDLED;
-    }
-    if (flags & (DDBLT_ALPHADEST | DDBLT_ALPHASRC | DDBLT_ALPHAEDGEBLEND)) {
         viogpu_d3d_on_surface_modified(dstLcl);
         return DDHAL_DRIVER_NOTHANDLED;
     }
@@ -3355,9 +3428,13 @@ static DWORD WINAPI Blt32(LPDDHAL_BLTDATA pd) {
                 }
             }
         } else {
-            /* General 8/16/32-bit Stretch / Shrink / Transparent Sprite / DestKey / Mirror Blitter */
+            /* General 8/16/32-bit Stretch / Shrink / Transparent Sprite / DestKey / Mirror Blitter
+             * (overlap-safe via temporary source snapshot when src == dst and rects overlap!) */
             uint32_t dpitch = (uint32_t)dstGbl->lPitch;
             uint32_t spitch = (uint32_t)srcGbl->lPitch;
+            const uint8_t *src_base = (const uint8_t *)(uintptr_t)srcGbl->fpVidMem;
+            uint8_t *tmp_src = NULL;
+            int src_ox = orig_sx, src_oy = orig_sy;
             uint32_t x_step, y_step, fx_start, fy;
             int y, x;
             if (orig_sx < 0 || orig_sy < 0 ||
@@ -3365,9 +3442,32 @@ static DWORD WINAPI Blt32(LPDDHAL_BLTDATA pd) {
                 viogpu_d3d_on_surface_modified(dstLcl);
                 return DDHAL_DRIVER_NOTHANDLED;
             }
-            if (dstGbl->fpVidMem == srcGbl->fpVidMem) {
-                viogpu_d3d_on_surface_modified(dstLcl);
-                return DDHAL_DRIVER_NOTHANDLED;
+            if (dstGbl->fpVidMem == srcGbl->fpVidMem &&
+                cdx0 < orig_sx + orig_sw && cdx0 + cdw > orig_sx &&
+                cdy0 < orig_sy + orig_sh && cdy0 + cdh > orig_sy) {
+                uint64_t row_bytes = (uint64_t)(uint32_t)orig_sw * (uint64_t)bpp_bytes;
+                uint64_t tmp_bytes = row_bytes * (uint64_t)(uint32_t)orig_sh;
+                if (tmp_bytes == 0ULL || tmp_bytes > (64ULL * 1024ULL * 1024ULL)) {
+                    viogpu_d3d_on_surface_modified(dstLcl);
+                    return DDHAL_DRIVER_NOTHANDLED;
+                }
+                tmp_src = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)tmp_bytes);
+                if (!tmp_src) {
+                    viogpu_d3d_on_surface_modified(dstLcl);
+                    return DDHAL_DRIVER_NOTHANDLED;
+                }
+                for (y = 0; y < orig_sh; y++) {
+                    const uint8_t *srow = src_base + (uint32_t)(orig_sy + y) * spitch +
+                                          (uint32_t)orig_sx * bpp_bytes;
+                    uint8_t *drow = tmp_src + (uint32_t)y * (uint32_t)row_bytes;
+                    if (bpp == 32u)      copy_dwords(drow, srow, (uint32_t)orig_sw);
+                    else if (bpp == 16u) copy_words(drow, srow, (uint32_t)orig_sw);
+                    else                 copy_bytes(drow, srow, (uint32_t)orig_sw);
+                }
+                src_base = tmp_src;
+                spitch   = (uint32_t)row_bytes;
+                src_ox   = 0;
+                src_oy   = 0;
             }
             x_step   = (uint32_t)(((uint64_t)(uint32_t)orig_sw << 16) / (uint32_t)orig_dw);
             y_step   = (uint32_t)(((uint64_t)(uint32_t)orig_sh << 16) / (uint32_t)orig_dh);
@@ -3380,7 +3480,7 @@ static DWORD WINAPI Blt32(LPDDHAL_BLTDATA pd) {
                 uint8_t *db;
                 if (src_off_y >= (uint32_t)orig_sh) src_off_y = (uint32_t)(orig_sh - 1);
                 if (mir_y) src_off_y = (uint32_t)(orig_sh - 1) - src_off_y;
-                sb = (const uint8_t *)(uintptr_t)srcGbl->fpVidMem + (uint32_t)(orig_sy + (int)src_off_y) * spitch + (uint32_t)orig_sx * bpp_bytes;
+                sb = src_base + (uint32_t)(src_oy + (int)src_off_y) * spitch + (uint32_t)src_ox * bpp_bytes;
                 db = (uint8_t *)(uintptr_t)dstGbl->fpVidMem + (uint32_t)(cdy0 + y) * dpitch + (uint32_t)cdx0 * bpp_bytes;
 
                 if (bpp == 32u) {
@@ -3428,6 +3528,7 @@ static DWORD WINAPI Blt32(LPDDHAL_BLTDATA pd) {
                 }
                 fy += y_step;
             }
+            if (tmp_src) HeapFree(GetProcessHeap(), 0, tmp_src);
         }
 
         if (g_shm) g_shm->blt_count++;
@@ -3451,9 +3552,22 @@ static DWORD WINAPI Blt32(LPDDHAL_BLTDATA pd) {
 }
 
 static DWORD WINAPI Flip32(LPDDHAL_FLIPDATA pd) {
+    LPDDRAWI_DDRAWSURFACE_LCL curr = pd->lpSurfCurr;
     LPDDRAWI_DDRAWSURFACE_LCL targ = pd->lpSurfTarg;
+    int is_primary;
     if (!g_shm || !targ || !targ->lpGbl || targ->lpGbl->fpVidMem == 0) {
         pd->ddRVal = DDERR_INVALIDPARAMS;
+        return DDHAL_DRIVER_HANDLED;
+    }
+
+    is_primary = (!curr || (curr->ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE)) ? 1 : 0;
+    if (!is_primary) {
+        /* Offscreen flip chain: sync GPU contents into fpVidMem BEFORE DDRAW rotates buffers,
+         * and never touch desktop scanout front_fp! */
+        viogpu_d3d_sync_surface(curr);
+        if (targ != curr) viogpu_d3d_sync_surface(targ);
+        g_shm->flip_count++;
+        pd->ddRVal = DD_OK;
         return DDHAL_DRIVER_HANDLED;
     }
 
