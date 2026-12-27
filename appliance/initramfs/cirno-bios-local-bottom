@@ -1,0 +1,24 @@
+#!/bin/sh
+# /etc/initramfs-tools/scripts/local-bottom/cirno-bios
+# Publishes the live rootfs /etc/win98-appliance.conf into /run tmpfs the exact
+# moment / mounts so --early-boot runs the real live Memory Test immediately!
+
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+  prereqs) prereqs; exit 0 ;;
+esac
+
+ROOTMNT="${rootmnt:-/root}"
+
+if [ -f "${ROOTMNT}/etc/win98-appliance.conf" ] && [ ! -L "${ROOTMNT}/etc/win98-appliance.conf" ]; then
+  if cp -p "${ROOTMNT}/etc/win98-appliance.conf" /run/.cirno-bios-live.conf.tmp 2>/dev/null; then
+    mv -f /run/.cirno-bios-live.conf.tmp /run/cirno-bios-live.conf 2>/dev/null || rm -f /run/.cirno-bios-live.conf.tmp
+  fi
+fi
+
+# Check default sealed golden backup so Baka-Proof Backup(R) On Guard lights up immediately
+if [ -s "${ROOTMNT}/var/lib/win98-disks/win98-golden.qcow2.bak" ]; then
+  : > /run/cirno-bios.golden-ok 2>/dev/null || true
+fi
+exit 0

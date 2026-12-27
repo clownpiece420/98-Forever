@@ -36,6 +36,9 @@
 #define STAGED_PENDING_PATH  "/run/win98-appliance/bios-pending.conf"
 #define EARLY_PID_PATH       "/run/cirno-bios-early.pid"
 #define EARLY_SETUP_FLAG     "/run/cirno-bios.enter-setup"
+#define EARLY_LIVE_CONF_PATH "/run/cirno-bios-live.conf"
+#define EARLY_GOLDEN_FLAG    "/run/cirno-bios.golden-ok"
+#define EARLY_MEM_DONE_FLAG  "/run/cirno-bios.mem-done"
 #define BIOS_EXIT_BOOT       0
 #define BIOS_EXIT_SHELL      10
 
@@ -479,6 +482,7 @@ int main(int argc, char **argv) {
     }
 
     bool queued_setup = false;
+    bool early_mem_done = false;
     if (boot_handoff) {
         /* Stop initramfs --early-boot FIRST (with SIGUSR1 so it preserves /dev/fb0 & KD_GRAPHICS
          * for zero flicker, while restoring clean canonical termios BEFORE we open & configure
@@ -487,6 +491,9 @@ int main(int argc, char **argv) {
         if (consume_flag_file(EARLY_SETUP_FLAG)) {
             queued_setup = true;
         }
+        early_mem_done = consume_flag_file(EARLY_MEM_DONE_FLAG);
+        (void)unlink(EARLY_LIVE_CONF_PATH);
+        (void)unlink(EARLY_GOLDEN_FLAG);
     }
 
     bios_io_t io;
@@ -522,8 +529,9 @@ int main(int argc, char **argv) {
         st.post_hold_boot   = true;
         st.post_wait_config = true;
     } else if (boot_handoff && start_post) {
-        /* Real rootfs config is now loaded -> play authentic live memory count-up! */
-        st.post_elapsed_ms     = 0u;
+        /* If --early-boot already played the real live memory count-up after local-bottom
+         * mounted /, don't replay it; otherwise animate cleanly now with live rootfs conf. */
+        st.post_elapsed_ms     = early_mem_done ? 500u : 0u;
         st.post_wait_config    = false;
         st.post_hold_boot      = !gpu_ready_now;
         st.post_entering_setup = queued_setup;
@@ -556,7 +564,23 @@ int main(int argc, char **argv) {
                 }
             }
             if (st.screen == BSCR_POST) {
+                if (early_boot && st.post_wait_config && access(EARLY_LIVE_CONF_PATH, R_OK) == 0) {
+                    bios_config_t live_cfg;
+                    if (bios_config_load(&live_cfg, EARLY_LIVE_CONF_PATH) == 0) {
+                        int r_idx = bios_find_item_by_key("WIN98_RAM_MB");
+                        if (r_idx >= 0) {
+                            guest_ram_mb = atoi(bios_config_get_value(&live_cfg, r_idx));
+                        }
+                        st.cfg = live_cfg;
+                        st.post_wait_config = false;
+                        st.post_elapsed_ms  = 0u; /* Start real Award RAM count-up right now! */
+                        touch_flag_file(EARLY_MEM_DONE_FLAG);
+                    }
+                }
                 bios_sysinfo_probe(&st.sys, guest_ram_mb, disk_path, golden_path);
+                if (early_boot && !st.sys.golden_backup_ok && access(EARLY_GOLDEN_FLAG, F_OK) == 0) {
+                    st.sys.golden_backup_ok = true;
+                }
                 if (boot_handoff && st.post_hold_boot && host_boot_gpu_ready(t_now - start_ms)) {
                     if (io.active_mode == BIO_MODE_FB && bios_io_check_fb_reopen(&io, fb_dev)) {
                         first_frame = true;
