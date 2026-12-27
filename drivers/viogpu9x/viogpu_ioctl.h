@@ -38,7 +38,11 @@
 #define IOCTL_VIOGPU_SUBMIT_3D          0x2Au  /* In: viogpu_submit_3d_t + DWORD stream */
 #define IOCTL_VIOGPU_SET_SCANOUT_RES    0x2Bu  /* In: viogpu_scanout_req_t (bind any 2D/3D res to scanout) */
 #define IOCTL_VIOGPU_FLUSH_RES          0x2Cu  /* In: viogpu_flush_res_t (flush any 2D/3D res) */
-#define IOCTL_VIOGPU_PRESENT_3D         0x2Du  /* In: viogpu_scanout_req_t (zero-readback scanout+flush!) */
+#define IOCTL_VIOGPU_PRESENT_3D             0x2Du  /* In: viogpu_scanout_req_t (zero-readback scanout+flush!) */
+#define IOCTL_VIOGPU_SUBMIT_AND_PRESENT_3D  0x2Eu  /* In: viogpu_submit_present_3d_t + DWORD stream (1-kick frame!) */
+
+/* High-bit flag in viogpu_submit_3d_t.ctx_id / viogpu_submit_present_3d_t.ctx_id */
+#define VIOGPU_SUBMIT_F_SYNC                0x80000000UL /* Drain all in-flight async 3D before return (sz=0 allowed) */
 
 /* Stage-2 Zero-Copy Linux Portal IVSHMEM Bridge (0x30) & Debug Log (0x31) */
 #define IOCTL_VIOGPU_MAP_PORTAL_SHM     0x30u  /* Out: viogpu_portal_shm_t (maps PCI 1AF4:1110 BAR2 -> PR_SHARED) */
@@ -65,7 +69,8 @@
 #define VIOGPU_FLAG_SCANOUT_ACTIVE      (1UL << 4)
 #define VIOGPU_FLAG_VTD_TSC_RT          (1UL << 5)  /* Ring-0 RDTSC VTD_Get_Real_Time (QPC) active */
 #define VIOGPU_FLAG_VTD_TSC_USC         (1UL << 6)  /* Ring-0 RDTSC VTD_Update_System_Clock (timeGetTime) active */
-#define VIOGPU_FLAG_ASYNC_3D            (1UL << 7)  /* Double-buffered Async SUBMIT_3D / PRESENT_3D active */
+#define VIOGPU_FLAG_ASYNC_3D            (1UL << 7)  /* Multi-buffered Async SUBMIT_3D / PRESENT_3D active */
+#define VIOGPU_FLAG_ASYNC_3D_256K       (1UL << 8)  /* 4x256 KB Async SUBMIT_3D ring active (up to 65000 DW/batch) */
 
 #pragma pack(push, 1)
 
@@ -199,6 +204,15 @@ typedef struct viogpu_submit_3d {
     u32 size;                   /* Byte length of VirGL DWORD stream immediately following */
     /* u32 cmds[]; */
 } viogpu_submit_3d_t;
+
+typedef struct viogpu_submit_present_3d {
+    u32 ctx_id;                 /* VirGL ctx_id (may OR VIOGPU_SUBMIT_F_SYNC) */
+    u32 size;                   /* Byte length of VirGL DWORD stream immediately following (0 = present only) */
+    u32 scanout_id;
+    u32 res_id;
+    u32 x, y, width, height;
+    /* u32 cmds[]; */
+} viogpu_submit_present_3d_t;
 
 typedef struct viogpu_scanout_req {
     u32 scanout_id;

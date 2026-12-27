@@ -37,6 +37,8 @@
 #define VIRGL_CCMD_TRANSFER3D               43u
 #define VIRGL_CCMD_COPY_TRANSFER3D          45u
 
+#define VIRGL_TRANSFER_TO_HOST              1u
+#define VIRGL_TRANSFER_FROM_HOST            2u
 #define VIRGL_COPY_TRANSFER3D_FLAGS_SYNCHRONIZED (1u << 0)
 
 /* VirGL Object Types */
