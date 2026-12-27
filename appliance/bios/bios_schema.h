@@ -64,8 +64,11 @@ typedef struct {
     bool present[BIOS_MAX_ITEMS];   /* Was key present in loaded config file? */
     bool custom[BIOS_MAX_ITEMS];    /* Untouched custom value (e.g. /dev/sr1) or active PATH value */
     bool sanitized[BIOS_MAX_ITEMS]; /* Invalid on-disk value was sanitized to default on load */
-    bool dirty[BIOS_MAX_ITEMS];     /* Modified since load or last save */
+    bool dirty[BIOS_MAX_ITEMS];     /* Modified relative to loaded/saved baseline */
     char custom_raw[BIOS_MAX_ITEMS][BIOS_MAX_VAL_LEN];
+    int  orig_val_idx[BIOS_MAX_ITEMS]; /* Baseline value at load or last save */
+    bool orig_custom[BIOS_MAX_ITEMS];
+    char orig_custom_raw[BIOS_MAX_ITEMS][BIOS_MAX_VAL_LEN];
     int  load_warnings;             /* Count of invalid/out-of-schema values sanitized on load */
 } bios_config_t;
 
@@ -87,6 +90,7 @@ int                     bios_items_in_category(bios_cat_t cat, int *out_indices,
 void bios_config_init_defaults(bios_config_t *cfg);
 void bios_config_load_optimized(bios_config_t *cfg);
 void bios_config_load_safe(bios_config_t *cfg);
+void bios_config_mark_saved(bios_config_t *cfg);
 bool bios_config_is_dirty(const bios_config_t *cfg);
 int  bios_config_dirty_count(const bios_config_t *cfg);
 void bios_config_set_idx(bios_config_t *cfg, int item_idx, int opt_idx);

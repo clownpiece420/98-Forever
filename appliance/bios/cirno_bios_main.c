@@ -134,14 +134,7 @@ static int persist_config(bios_config_t *cfg, const char *conf_path,
         int hrc = run_sudo_apply_helper(err_buf, err_sz);
         unlink(STAGED_PENDING_PATH);
         if (hrc == 0) {
-            int n = bios_item_count();
-            for (int i = 0; i < n; i++) {
-                if (cfg->dirty[i]) {
-                    cfg->present[i]   = true;
-                    cfg->dirty[i]     = false;
-                    cfg->sanitized[i] = false;
-                }
-            }
+            bios_config_mark_saved(cfg);
             return 0;
         }
         return hrc;

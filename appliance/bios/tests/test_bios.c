@@ -1397,6 +1397,55 @@ static void test_early_boot_post_hold_and_entering_setup(void) {
     CHECK(bios_ui_handle_key(&st, BKEY_ENTER) == BACT_BOOT);
 }
 
+/* ==================== 26. Dirty Flag Clears When Reverted to Loaded Baseline ==================== */
+static void test_dirty_clears_when_reverted_to_baseline(void) {
+    char dir[128], path[256];
+    make_temp_dir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/conf", dir);
+    write_text(path, "WIN98_RAM_MB=\"3072\"\nWIN98_CPU_PIN=\"auto\"\n");
+
+    bios_config_t cfg;
+    CHECK(bios_config_load(&cfg, path) == 0);
+    CHECK(!bios_config_is_dirty(&cfg) && bios_config_dirty_count(&cfg) == 0);
+
+    int ram_idx = bios_find_item_by_key("WIN98_RAM_MB");
+    int pin_idx = bios_find_item_by_key("WIN98_CPU_PIN");
+    int iso_idx = bios_find_item_by_key("WIN98_BOOT_ISO");
+    int orig_ram = cfg.val_idx[ram_idx];
+
+    /* Cycle away then back -> dirty must clear to 0 */
+    bios_config_cycle(&cfg, ram_idx, +1);
+    CHECK(cfg.dirty[ram_idx] && bios_config_dirty_count(&cfg) == 1);
+    bios_config_set_idx(&cfg, ram_idx, orig_ram);
+    CHECK(!cfg.dirty[ram_idx] && bios_config_dirty_count(&cfg) == 0);
+
+    /* Mount ISO then eject back to empty -> dirty must clear to 0 */
+    CHECK(bios_config_set_path(&cfg, iso_idx, "/home/test/Downloads/test.iso"));
+    CHECK(cfg.dirty[iso_idx] && bios_config_dirty_count(&cfg) == 1);
+    CHECK(bios_config_set_path(&cfg, iso_idx, ""));
+    CHECK(!cfg.dirty[iso_idx] && bios_config_dirty_count(&cfg) == 0);
+
+    /* Change item then Load Optimized Defaults back to original -> dirty clears to 0 */
+    bios_config_cycle(&cfg, pin_idx, +1);
+    CHECK(cfg.dirty[pin_idx] && bios_config_dirty_count(&cfg) == 1);
+    bios_config_load_optimized(&cfg);
+    CHECK(!cfg.dirty[pin_idx] && bios_config_dirty_count(&cfg) == 0);
+
+    /* Save a non-default value -> new baseline updates cleanly */
+    char err[128] = { 0 };
+    bios_config_cycle(&cfg, pin_idx, +1);
+    int saved_pin = cfg.val_idx[pin_idx];
+    CHECK(bios_config_save_atomic(&cfg, path, err, sizeof(err)) == 0);
+    CHECK(!bios_config_is_dirty(&cfg));
+    bios_config_cycle(&cfg, pin_idx, +1);
+    CHECK(cfg.dirty[pin_idx]);
+    bios_config_set_idx(&cfg, pin_idx, saved_pin);
+    CHECK(!cfg.dirty[pin_idx] && bios_config_dirty_count(&cfg) == 0);
+
+    unlink(path);
+    rmdir(dir);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--qemu-img-e2e") == 0) {
         return run_qemu_img_e2e(argv[2]);
@@ -1428,6 +1477,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_network_screen_and_cpu_topology_render);
     RUN_TEST(test_io_extended_keys);
     RUN_TEST(test_early_boot_post_hold_and_entering_setup);
+    RUN_TEST(test_dirty_clears_when_reverted_to_baseline);
     printf("Result: %d/%d tests passed\n", g_tests_run - g_tests_failed, g_tests_run);
     return g_tests_failed == 0 ? 0 : 1;
 }

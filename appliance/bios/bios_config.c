@@ -1083,11 +1083,51 @@ static bool item_value_is_valid_for_save(const bios_item_spec_t *it, const char 
     return bios_path_is_valid_media(v, it->kind);
 }
 
+static void snapshot_baseline(bios_config_t *cfg) {
+    for (int i = 0; i < K_NUM_ITEMS; i++) {
+        cfg->orig_val_idx[i] = cfg->val_idx[i];
+        cfg->orig_custom[i]  = cfg->custom[i];
+        memcpy(cfg->orig_custom_raw[i], cfg->custom_raw[i], sizeof(cfg->orig_custom_raw[i]));
+    }
+}
+
+static void sync_item_dirty(bios_config_t *cfg, int i) {
+    const bios_item_spec_t *it = bios_get_item(i);
+    if (!it) return;
+    if (cfg->sanitized[i]) {
+        /* Corrupt on-disk entry explicitly touched/defaulted stays dirty so save repairs it */
+        cfg->dirty[i] = true;
+        return;
+    }
+    if (it->kind == BIOS_KIND_ENUM) {
+        bool same = (cfg->custom[i] == cfg->orig_custom[i]) &&
+                    (cfg->custom[i]
+                         ? strcmp(cfg->custom_raw[i], cfg->orig_custom_raw[i]) == 0
+                         : cfg->val_idx[i] == cfg->orig_val_idx[i]);
+        cfg->dirty[i] = !same;
+    } else {
+        cfg->dirty[i] = (strcmp(cfg->custom_raw[i], cfg->orig_custom_raw[i]) != 0);
+    }
+}
+
 void bios_config_init_defaults(bios_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     for (int i = 0; i < K_NUM_ITEMS; i++) {
         cfg->val_idx[i] = k_bios_items[i].default_idx;
     }
+    snapshot_baseline(cfg);
+}
+
+void bios_config_mark_saved(bios_config_t *cfg) {
+    if (!cfg) return;
+    for (int i = 0; i < K_NUM_ITEMS; i++) {
+        if (cfg->dirty[i]) {
+            cfg->present[i]   = true;
+            cfg->dirty[i]     = false;
+            cfg->sanitized[i] = false;
+        }
+    }
+    snapshot_baseline(cfg);
 }
 
 void bios_config_load_optimized(bios_config_t *cfg) {
@@ -1098,13 +1138,13 @@ void bios_config_load_optimized(bios_config_t *cfg) {
                 cfg->val_idx[i] = it->default_idx;
                 cfg->custom[i]  = false;
                 cfg->custom_raw[i][0] = '\0';
-                cfg->dirty[i]   = true;
+                sync_item_dirty(cfg, i);
             }
         } else {
             if (cfg->custom_raw[i][0] != '\0' || cfg->sanitized[i]) {
                 cfg->custom[i]        = false;
                 cfg->custom_raw[i][0] = '\0';
-                cfg->dirty[i]         = true;
+                sync_item_dirty(cfg, i);
             }
         }
     }
@@ -1118,13 +1158,13 @@ void bios_config_load_safe(bios_config_t *cfg) {
                 cfg->val_idx[i] = it->safe_idx;
                 cfg->custom[i]  = false;
                 cfg->custom_raw[i][0] = '\0';
-                cfg->dirty[i]   = true;
+                sync_item_dirty(cfg, i);
             }
         } else {
             if (cfg->custom_raw[i][0] != '\0' || cfg->sanitized[i]) {
                 cfg->custom[i]        = false;
                 cfg->custom_raw[i][0] = '\0';
-                cfg->dirty[i]         = true;
+                sync_item_dirty(cfg, i);
             }
         }
     }
@@ -1148,11 +1188,11 @@ int bios_config_dirty_count(const bios_config_t *cfg) {
 void bios_config_set_idx(bios_config_t *cfg, int item_idx, int opt_idx) {
     const bios_item_spec_t *it = bios_get_item(item_idx);
     if (!it || it->kind != BIOS_KIND_ENUM || opt_idx < 0 || opt_idx >= it->opt_count) return;
-    if (cfg->val_idx[item_idx] != opt_idx || cfg->custom[item_idx]) {
+    if (cfg->val_idx[item_idx] != opt_idx || cfg->custom[item_idx] || cfg->sanitized[item_idx]) {
         cfg->val_idx[item_idx] = opt_idx;
         cfg->custom[item_idx]  = false;
         cfg->custom_raw[item_idx][0] = '\0';
-        cfg->dirty[item_idx]   = true;
+        sync_item_dirty(cfg, item_idx);
     }
 }
 
@@ -1161,10 +1201,10 @@ bool bios_config_set_path(bios_config_t *cfg, int item_idx, const char *path) {
     if (!it || it->kind == BIOS_KIND_ENUM) return false;
     const char *p = path ? path : "";
     if (!bios_path_is_valid_media(p, it->kind)) return false;
-    if (strcmp(cfg->custom_raw[item_idx], p) != 0) {
+    if (strcmp(cfg->custom_raw[item_idx], p) != 0 || cfg->sanitized[item_idx]) {
         snprintf(cfg->custom_raw[item_idx], sizeof(cfg->custom_raw[item_idx]), "%s", p);
         cfg->custom[item_idx] = (p[0] != '\0');
-        cfg->dirty[item_idx]  = true;
+        sync_item_dirty(cfg, item_idx);
     }
     return true;
 }
@@ -1396,6 +1436,7 @@ int bios_config_load(bios_config_t *cfg, const char *conf_path) {
         int oi = bios_find_opt_by_value(sd, legacy_auto_poweroff == 0 ? "stay" : "poweroff");
         if (oi >= 0) cfg->val_idx[sd_idx] = oi;
     }
+    snapshot_baseline(cfg);
     return 0;
 }
 
@@ -1762,14 +1803,8 @@ int bios_config_save_atomic(bios_config_t *cfg, const char *conf_path,
     close(dirfd);
     free(p2);
 
-    /* Clear dirty & sanitized flags on success */
-    for (int i = 0; i < K_NUM_ITEMS; i++) {
-        if (cfg->dirty[i]) {
-            cfg->present[i]   = true;
-            cfg->dirty[i]     = false;
-            cfg->sanitized[i] = false;
-        }
-    }
+    /* Clear dirty & sanitized flags and update baseline on success */
+    bios_config_mark_saved(cfg);
     return 0;
 }
 
