@@ -736,13 +736,24 @@ menuentry 'Debian 13 Host Shell Only (Win98 Stopped)' --class debian --class gnu
     insmod part_msdos
     insmod ext2
 ${SEARCH_LINE}
-${LINUX_LINE} systemd.mask=win98-appliance.service
+${LINUX_LINE} win98.nobios=1 systemd.mask=cirno-bios.service systemd.mask=win98-appliance.service
 ${INITRD_LINE}
 }
 GRUBEOF
     chmod 0755 /target/etc/grub.d/45_win98_debug
-    run_in_target update-grub || true
   fi
+  if [ -f /target/etc/default/grub ]; then
+    sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' /target/etc/default/grub
+    if grep -q '^GRUB_TIMEOUT_STYLE=' /target/etc/default/grub; then
+      sed -i 's/^GRUB_TIMEOUT_STYLE=.*/GRUB_TIMEOUT_STYLE=hidden/' /target/etc/default/grub
+    else
+      sed -i '/^GRUB_TIMEOUT=/a GRUB_TIMEOUT_STYLE=hidden' /target/etc/default/grub
+    fi
+    if ! grep -q 'vt.global_cursor_default=0' /target/etc/default/grub; then
+      sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="quiet"/GRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3 vt.global_cursor_default=0"/' /target/etc/default/grub
+    fi
+  fi
+  run_in_target update-grub || true
 fi
 
 # If user booted the installer in debug mode (win98.debug=1) or ISO has debug.flag, carry WIN98_DEBUG=1 into installed config
