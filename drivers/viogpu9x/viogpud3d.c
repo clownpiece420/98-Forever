@@ -550,13 +550,13 @@ static inline float d3d_fabsf(float x) {
 #define MAX_DP2_PALS       256
 #define CB_MAX_DWORDS_STD  32768u               /* 128 KB VirGL batch buffer (144 KB VxD fallback) */
 #define CB_MAX_DWORDS_256K 65000u               /* ~254 KB VirGL batch buffer (4x256 KB VxD ring) */
-#define CB_PREFIX_DWORDS   42u                  /* Reserved prefix: up to 3x 14-DW TRANSFER3D (VB + IB + UBO) */
+#define CB_PREFIX_DWORDS   48u                  /* Reserved prefix: up to 3x 15-DW COPY_TRANSFER3D (VB + IB + UBO), 16B-aligned */
 #define CB_HDR_BYTES       32u                  /* >= sizeof(viogpu_submit_present_3d_t) == 32 */
 #define INLINE_WRITE_MAX   32768u               /* <= 32 KB static/fallback writes go inline in cb[] */
 #define DYN_RING_SLOTS     3u                   /* Triple-buffered ring VB/IB/UBO (0-stall mid-frame wrap!) */
 #define DYN_VB_BYTES       (4u * 1024u * 1024u) /* 4 MB triple-buffered ring VB */
 #define DYN_IB_BYTES       (1u * 1024u * 1024u) /* 1 MB triple-buffered ring IBO */
-#define DYN_UBO_BYTES      (1u * 1024u * 1024u) /* 1 MB triple-buffered ring UBO (vs_1_1 CONST[1]) */
+#define DYN_UBO_BYTES      (2u * 1024u * 1024u) /* 2 MB triple-buffered ring UBO (FFP VS + vs_1_1 CONST[1]) */
 #define MAX_ZOMBIE_RES     256u                 /* Deferred GPU resource destruction queue */
 #define ZOMBIE_BYTES_LIMIT (16u * 1024u * 1024u)/* Force-drain if deferred PR_SHARED backing >= 16 MB */
 #define STATE_CACHE_SIZE   1024u                /* O(1) power-of-2 open-addressed CSO hash tables */
@@ -1081,6 +1081,10 @@ struct d3d_ctx {
     uint32_t       bound_ubo_res;
     uint32_t       bound_ubo_off;
     uint32_t       bound_ubo_len;
+    uint8_t        bound_ubo_owner; /* 0=none, 1=FFP_VS, 2=DX8_VS */
+    uint8_t        last_fs_has_bump;
+    uint8_t        last_fs_has_fog;
+    uint8_t        lights_list_dirty;
     uint32_t       vb_gen;
 
     /* Currently bound VirGL pipeline handles */
@@ -1312,6 +1316,8 @@ struct d3d_ctx {
     d3d_light_slot_t lights[MAX_LIGHT_SLOTS];
     uint16_t         active_lights[MAX_LIGHT_SLOTS];
     int              num_active_lights;
+    int              prev_active_light_n;
+    uint32_t         prev_active_light_sig;
 
     /* [Wave C] O(1) Open-addressed power-of-2 VirGL state object hash caches */
     cache_blend_t  blend_cache[STATE_CACHE_SIZE];
@@ -1694,7 +1700,8 @@ static inline uint32_t light_type_rank(DWORD lt) {
 }
 
 static void ctx_rebuild_active_lights(d3d_ctx_t *ctx) {
-    int i, j, n = 0;
+    int i, j, n = 0, eff_n;
+    uint32_t sig = 0u;
     for (i = 0; i < MAX_LIGHT_SLOTS; i++) {
         if (ctx->lights[i].used && ctx->lights[i].enabled && ctx->lights[i].defined) {
             ctx->active_lights[n++] = (uint16_t)i;
@@ -1716,29 +1723,50 @@ static void ctx_rebuild_active_lights(d3d_ctx_t *ctx) {
         }
         ctx->active_lights[j + 1] = cur;
     }
+    eff_n = (n > MAX_LIGHTS) ? MAX_LIGHTS : n;
+    for (i = 0; i < eff_n; i++) {
+        DWORD lt = ctx->lights[ctx->active_lights[i]].data.dltType;
+        uint32_t tc = (lt == D3DLIGHT_POINT) ? 1u : ((lt == D3DLIGHT_SPOT) ? 2u : 0u);
+        sig |= (tc << ((uint32_t)i * 2u));
+    }
     ctx->num_active_lights = n;
+    ctx->lights_list_dirty = 0u;
     ctx->vs_const_dirty    = 1;
     ctx->vs_dirty_mask    |= VS_DIRTY_LIGHTS;
-    ctx->dirty            |= CTX_DIRTY_FFP_VS;
+    if (eff_n != ctx->prev_active_light_n || sig != ctx->prev_active_light_sig) {
+        ctx->prev_active_light_n   = eff_n;
+        ctx->prev_active_light_sig = sig;
+        ctx->dirty                |= CTX_DIRTY_FFP_VS;
+    } else {
+        ctx->dirty                |= CTX_DIRTY_FFP_VS_CONST;
+    }
 }
 
 static void ctx_set_light_data(d3d_ctx_t *ctx, DWORD idx, const D3DLIGHT7 *src) {
     int slot = ctx_find_light_slot(ctx, idx, 1);
     d3d_light_slot_t *ls;
-    float dx, dy, dz, len;
+    DWORD prev_type;
     if (slot < 0) return;
     ls = &ctx->lights[slot];
+    if (ls->defined && d3d_memeq_dw(&ls->data, src, (uint32_t)(sizeof(D3DLIGHT7) >> 2))) {
+        return;
+    }
+    prev_type = ls->defined ? ls->data.dltType : 0xFFFFFFFFu;
     ls->data = *src;
     ls->defined = 1;
-    dx = src->dvDirection.x;
-    dy = src->dvDirection.y;
-    dz = src->dvDirection.z;
-    len = d3d_sqrtf(dx * dx + dy * dy + dz * dz);
-    if (len > 1e-6f) {
-        float inv = 1.0f / len;
-        ls->dir_x = dx * inv;
-        ls->dir_y = dy * inv;
-        ls->dir_z = dz * inv;
+    if (src->dltType != D3DLIGHT_POINT) {
+        float dx = src->dvDirection.x;
+        float dy = src->dvDirection.y;
+        float dz = src->dvDirection.z;
+        float len = d3d_sqrtf(dx * dx + dy * dy + dz * dz);
+        if (len > 1e-6f) {
+            float inv = 1.0f / len;
+            ls->dir_x = dx * inv;
+            ls->dir_y = dy * inv;
+            ls->dir_z = dz * inv;
+        } else {
+            ls->dir_x = 0.0f; ls->dir_y = 0.0f; ls->dir_z = 1.0f;
+        }
     } else {
         ls->dir_x = 0.0f; ls->dir_y = 0.0f; ls->dir_z = 1.0f;
     }
@@ -1749,13 +1777,24 @@ static void ctx_set_light_data(d3d_ctx_t *ctx, DWORD idx, const D3DLIGHT7 *src) 
         ls->cos_half_phi   = -1.0f;
         ls->cos_half_theta = -1.0f;
     }
-    ctx_rebuild_active_lights(ctx);
+    if (!ls->enabled) return;
+    ctx->vs_const_dirty = 1;
+    ctx->vs_dirty_mask |= VS_DIRTY_LIGHTS;
+    if (prev_type != src->dltType) {
+        ctx->lights_list_dirty = 1u;
+    } else {
+        ctx->dirty |= CTX_DIRTY_FFP_VS_CONST;
+    }
 }
 
 static void ctx_set_light_enable(d3d_ctx_t *ctx, DWORD idx, int en) {
+    uint8_t new_en = en ? 1u : 0u;
     int slot = ctx_find_light_slot(ctx, idx, en ? 1 : 0);
     if (slot < 0) return;
-    if (en && !ctx->lights[slot].defined) {
+    if (ctx->lights[slot].defined && ctx->lights[slot].enabled == new_en) {
+        return;
+    }
+    if (new_en && !ctx->lights[slot].defined) {
         /* Per DX8 spec: enabling an undefined light materializes a default directional light
          * with Diffuse=(1,1,1,0), Direction=(0,0,1), all other fields zero. */
         D3DLIGHT7 def_l;
@@ -1768,8 +1807,10 @@ static void ctx_set_light_enable(d3d_ctx_t *ctx, DWORD idx, int en) {
         def_l.dvDirection.z = 1.0f;
         ctx_set_light_data(ctx, idx, &def_l);
     }
-    ctx->lights[slot].enabled = en ? 1u : 0u;
-    ctx_rebuild_active_lights(ctx);
+    ctx->lights[slot].enabled = new_en;
+    ctx->lights_list_dirty    = 1u;
+    ctx->vs_const_dirty       = 1;
+    ctx->vs_dirty_mask       |= VS_DIRTY_LIGHTS;
 }
 
 /* ============================================================================
@@ -1790,8 +1831,13 @@ static inline void ctx_mark_all_slots_idle(d3d_ctx_t *ctx) {
 
 static inline uint32_t cb_write_transfer3d(uint32_t *p, uint32_t res_id,
                                            uint32_t off, uint32_t bytes) {
-    p[0]  = VIRGL_CMD0(VIRGL_CCMD_TRANSFER3D, 0u, 13u);
-    p[1]  = res_id;
+    /* Use VIRGL_CCMD_COPY_TRANSFER3D with SYNCHRONIZED (self-copy from attached PR_SHARED backing):
+     * VIRGL_CCMD_TRANSFER3D always leaves info.synchronized=0, causing virglrenderer to map GL
+     * buffers with GL_MAP_UNSYNCHRONIZED_BIT and race against in-flight GPU draws at high FPS!
+     * COPY_TRANSFER3D+SYNCHRONIZED drops UNSYNCHRONIZED so the host GL driver preserves strict
+     * GPU FIFO ordering via pipelined staging/renaming with zero visual corruption. */
+    p[0]  = VIRGL_CMD0(VIRGL_CCMD_COPY_TRANSFER3D, 0u, 14u);
+    p[1]  = res_id; /* dst_handle */
     p[2]  = 0u;     /* level */
     p[3]  = 0u;     /* usage */
     p[4]  = bytes;  /* stride */
@@ -1802,12 +1848,13 @@ static inline uint32_t cb_write_transfer3d(uint32_t *p, uint32_t res_id,
     p[9]  = bytes;  /* box.w */
     p[10] = 1u;     /* box.h */
     p[11] = 1u;     /* box.d */
-    p[12] = off;    /* data_offset into attached guest PR_SHARED backing */
-    p[13] = VIRGL_TRANSFER_TO_HOST;
-    return 14u;
+    p[12] = res_id; /* src_res_handle (same resource's guest PR_SHARED backing iovec) */
+    p[13] = off;    /* src_res_offset */
+    p[14] = VIRGL_COPY_TRANSFER3D_FLAGS_SYNCHRONIZED;
+    return 15u;
 }
 
-/* Prepend up to 3 coalesced VIRGL_CCMD_TRANSFER3D commands right before ctx->cb (0 memmove!) */
+/* Prepend up to 3 coalesced synchronized VIRGL_CCMD_COPY_TRANSFER3D commands right before ctx->cb (0 memmove!) */
 static uint32_t cb_build_transfer_prefix(d3d_ctx_t *ctx, int *out_vb_xfer,
                                          int *out_ib_xfer, int *out_ubo_xfer) {
     uint8_t vbi  = ctx->vb_buf_idx;
@@ -1816,7 +1863,7 @@ static uint32_t cb_build_transfer_prefix(d3d_ctx_t *ctx, int *out_vb_xfer,
     int do_vb  = (ctx->vb_backing[vbi]   != NULL && ctx->vb_cursor  > ctx->vb_batch_start)  ? 1 : 0;
     int do_ib  = (ctx->ib_backing[ibi]   != NULL && ctx->ib_cursor  > ctx->ib_batch_start)  ? 1 : 0;
     int do_ubo = (ctx->ubo_backing[uboi] != NULL && ctx->ubo_cursor > ctx->ubo_batch_start) ? 1 : 0;
-    uint32_t prefix_dw = (uint32_t)(do_vb + do_ib + do_ubo) * 14u;
+    uint32_t prefix_dw = (uint32_t)(do_vb + do_ib + do_ubo) * 15u;
     uint32_t *p = ctx->cb - prefix_dw;
     if (do_vb) {
         p += cb_write_transfer3d(p, ctx->vb_res_id[vbi],
@@ -1836,11 +1883,164 @@ static uint32_t cb_build_transfer_prefix(d3d_ctx_t *ctx, int *out_vb_xfer,
     return prefix_dw;
 }
 
+static void cb_flush_ex(d3d_ctx_t *ctx, int sync_drain);
+
+#ifdef VIOGPU_PROF
+typedef struct {
+    uint64_t win_start_tsc;
+    uint64_t last_pres_tsc;
+    uint64_t frame_cyc;
+    uint64_t dp2_cyc;
+    uint64_t bind_slow_cyc;
+    uint64_t tex_cyc;
+    uint64_t ffp_vs_cyc;
+    uint64_t ffp_vsc_cyc;
+    uint64_t ffp_fs_cyc;
+    uint64_t draw_idx_cyc;
+    uint64_t draw_non_cyc;
+    uint64_t vb_lock_cyc;
+    uint64_t cb_flush_cyc;
+    uint64_t pres_cyc;
+    uint32_t frames;
+    uint32_t dp2_calls;
+    uint32_t draws_idx, draws_nonidx, draws_prim2, draws_vs_prog;
+    uint32_t bind_fast, bind_slow;
+    uint32_t ffp_vs_full, ffp_vs_const, ffp_fs, vs_prog_bind, vs_ubo, ps_prog;
+    uint32_t tex_bind, samp_bind, blend_bind, dsa_bind, rast_bind;
+    uint32_t vb_locks, vb_disc, vb_noov, vb_append;
+    uint32_t dyn_vb_bytes, dyn_ib_bytes, ubo_bytes, cb_dwords;
+    uint32_t cb_flushes, cb_sync_flushes;
+    uint32_t op_rs, op_tss, op_xform, op_light, op_mat, op_vsc, op_stream, op_ib;
+} d3d_prof_t;
+
+static d3d_prof_t g_prof;
+
+static inline uint64_t prof_rdtsc(void) {
+    uint64_t t;
+    __asm__ volatile ("rdtsc" : "=A"(t));
+    return t;
+}
+
+static void prof_cat_u32(char *dst, uint32_t maxn, uint32_t v) {
+    char tmp[12];
+    int i = 0, j;
+    if (v == 0u) { d3d_strcat(dst, maxn, "0"); return; }
+    while (v > 0u && i < 11) { tmp[i++] = (char)('0' + (v % 10u)); v /= 10u; }
+    for (j = 0; j < i / 2; j++) { char c = tmp[j]; tmp[j] = tmp[i - 1 - j]; tmp[i - 1 - j] = c; }
+    tmp[i] = '\0';
+    d3d_strcat(dst, maxn, tmp);
+}
+
+static uint32_t prof_pct(uint64_t part, uint64_t tot) {
+    if (tot == 0u) return 0u;
+    /* shift down so 32-bit div avoids libgcc udivdi3 bloat */
+    while (tot > 0x00FFFFFFULL) { part >>= 4; tot >>= 4; }
+    if (tot == 0u) return 0u;
+    return (uint32_t)((part * 100u) / tot);
+}
+
+static __attribute__((noinline)) void prof_emit_line(HANDLE hGpu, const char *s) {
+    DWORD br = 0;
+    uint32_t n = d3d_strlen(s) + 1u;
+    if (n > 256u) n = 256u;
+    DeviceIoControl(hGpu, IOCTL_VIOGPU_DBG_LOG, (LPVOID)s, n, NULL, 0, &br, NULL);
+}
+
+static __attribute__((noinline)) void prof_maybe_dump(HANDLE hGpu, uint64_t now_tsc) {
+    uint64_t dt;
+    uint32_t f;
+    if (g_prof.win_start_tsc == 0u) {
+        g_prof.win_start_tsc = now_tsc;
+        return;
+    }
+    dt = now_tsc - g_prof.win_start_tsc;
+    f  = g_prof.frames;
+    if (f < 40u || (dt < 7000000000ULL && f < 1500u)) return;
+    {
+        char line[248];
+        uint64_t fc = g_prof.frame_cyc ? g_prof.frame_cyc : dt;
+        uint32_t cyc_per_f_k = (uint32_t)((fc >> 10) / f);
+        uint32_t fps_est = cyc_per_f_k ? (uint32_t)(3418000u / cyc_per_f_k) : 0u;
+        uint64_t drv = g_prof.dp2_cyc + g_prof.vb_lock_cyc + g_prof.pres_cyc;
+        uint64_t app = (fc > drv) ? (fc - drv) : 0u;
+
+        line[0] = '\0';
+        d3d_strcat(line, sizeof(line), "[PROF1] f="); prof_cat_u32(line, sizeof(line), f);
+        d3d_strcat(line, sizeof(line), " fps~"); prof_cat_u32(line, sizeof(line), fps_est);
+        d3d_strcat(line, sizeof(line), " kcyc/f="); prof_cat_u32(line, sizeof(line), cyc_per_f_k);
+        d3d_strcat(line, sizeof(line), " | dp2="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.dp2_cyc, fc));
+        d3d_strcat(line, sizeof(line), "%(bs="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.bind_slow_cyc, fc));
+        d3d_strcat(line, sizeof(line), "% tx="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.tex_cyc, fc));
+        d3d_strcat(line, sizeof(line), "% vs="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.ffp_vs_cyc, fc));
+        d3d_strcat(line, sizeof(line), "% vc="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.ffp_vsc_cyc, fc));
+        d3d_strcat(line, sizeof(line), "% fs="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.ffp_fs_cyc, fc));
+        d3d_strcat(line, sizeof(line), "% di="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.draw_idx_cyc, fc));
+        d3d_strcat(line, sizeof(line), "% dn="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.draw_non_cyc, fc));
+        d3d_strcat(line, sizeof(line), "%) vbl="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.vb_lock_cyc, fc));
+        d3d_strcat(line, sizeof(line), "% fl="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.cb_flush_cyc, fc));
+        d3d_strcat(line, sizeof(line), "% pr="); prof_cat_u32(line, sizeof(line), prof_pct(g_prof.pres_cyc, fc));
+        d3d_strcat(line, sizeof(line), "% app="); prof_cat_u32(line, sizeof(line), prof_pct(app, fc));
+        d3d_strcat(line, sizeof(line), "%\r\n");
+        prof_emit_line(hGpu, line);
+
+        line[0] = '\0';
+        d3d_strcat(line, sizeof(line), "[PROF2] /f: dp2="); prof_cat_u32(line, sizeof(line), g_prof.dp2_calls / f);
+        d3d_strcat(line, sizeof(line), " idx="); prof_cat_u32(line, sizeof(line), g_prof.draws_idx / f);
+        d3d_strcat(line, sizeof(line), " non="); prof_cat_u32(line, sizeof(line), g_prof.draws_nonidx / f);
+        d3d_strcat(line, sizeof(line), " p2="); prof_cat_u32(line, sizeof(line), g_prof.draws_prim2 / f);
+        d3d_strcat(line, sizeof(line), " vsp="); prof_cat_u32(line, sizeof(line), g_prof.draws_vs_prog / f);
+        d3d_strcat(line, sizeof(line), " bf="); prof_cat_u32(line, sizeof(line), g_prof.bind_fast / f);
+        d3d_strcat(line, sizeof(line), " bs="); prof_cat_u32(line, sizeof(line), g_prof.bind_slow / f);
+        d3d_strcat(line, sizeof(line), " fvf="); prof_cat_u32(line, sizeof(line), g_prof.ffp_vs_full / f);
+        d3d_strcat(line, sizeof(line), " fvc="); prof_cat_u32(line, sizeof(line), g_prof.ffp_vs_const / f);
+        d3d_strcat(line, sizeof(line), " ffs="); prof_cat_u32(line, sizeof(line), g_prof.ffp_fs / f);
+        d3d_strcat(line, sizeof(line), " vpb="); prof_cat_u32(line, sizeof(line), g_prof.vs_prog_bind / f);
+        d3d_strcat(line, sizeof(line), " ubo="); prof_cat_u32(line, sizeof(line), g_prof.vs_ubo / f);
+        d3d_strcat(line, sizeof(line), " ps="); prof_cat_u32(line, sizeof(line), g_prof.ps_prog / f);
+        d3d_strcat(line, sizeof(line), " tx="); prof_cat_u32(line, sizeof(line), g_prof.tex_bind / f);
+        d3d_strcat(line, sizeof(line), " sm="); prof_cat_u32(line, sizeof(line), g_prof.samp_bind / f);
+        d3d_strcat(line, sizeof(line), " bl="); prof_cat_u32(line, sizeof(line), g_prof.blend_bind / f);
+        d3d_strcat(line, sizeof(line), " ds="); prof_cat_u32(line, sizeof(line), g_prof.dsa_bind / f);
+        d3d_strcat(line, sizeof(line), " rs="); prof_cat_u32(line, sizeof(line), g_prof.rast_bind / f);
+        d3d_strcat(line, sizeof(line), "\r\n");
+        prof_emit_line(hGpu, line);
+
+        line[0] = '\0';
+        d3d_strcat(line, sizeof(line), "[PROF3] /f: vbl="); prof_cat_u32(line, sizeof(line), g_prof.vb_locks / f);
+        d3d_strcat(line, sizeof(line), "(d="); prof_cat_u32(line, sizeof(line), g_prof.vb_disc / f);
+        d3d_strcat(line, sizeof(line), " n="); prof_cat_u32(line, sizeof(line), g_prof.vb_noov / f);
+        d3d_strcat(line, sizeof(line), " a="); prof_cat_u32(line, sizeof(line), g_prof.vb_append / f);
+        d3d_strcat(line, sizeof(line), ") dvb="); prof_cat_u32(line, sizeof(line), (g_prof.dyn_vb_bytes / f) >> 10);
+        d3d_strcat(line, sizeof(line), "K dib="); prof_cat_u32(line, sizeof(line), (g_prof.dyn_ib_bytes / f) >> 10);
+        d3d_strcat(line, sizeof(line), "K ubo="); prof_cat_u32(line, sizeof(line), (g_prof.ubo_bytes / f) >> 10);
+        d3d_strcat(line, sizeof(line), "K cb="); prof_cat_u32(line, sizeof(line), g_prof.cb_dwords / f);
+        d3d_strcat(line, sizeof(line), "dw fl="); prof_cat_u32(line, sizeof(line), g_prof.cb_flushes);
+        d3d_strcat(line, sizeof(line), "(s="); prof_cat_u32(line, sizeof(line), g_prof.cb_sync_flushes);
+        d3d_strcat(line, sizeof(line), ") ops:rs="); prof_cat_u32(line, sizeof(line), g_prof.op_rs / f);
+        d3d_strcat(line, sizeof(line), " tss="); prof_cat_u32(line, sizeof(line), g_prof.op_tss / f);
+        d3d_strcat(line, sizeof(line), " xf="); prof_cat_u32(line, sizeof(line), g_prof.op_xform / f);
+        d3d_strcat(line, sizeof(line), " lt="); prof_cat_u32(line, sizeof(line), g_prof.op_light / f);
+        d3d_strcat(line, sizeof(line), " mt="); prof_cat_u32(line, sizeof(line), g_prof.op_mat / f);
+        d3d_strcat(line, sizeof(line), " vsc="); prof_cat_u32(line, sizeof(line), g_prof.op_vsc / f);
+        d3d_strcat(line, sizeof(line), " st="); prof_cat_u32(line, sizeof(line), g_prof.op_stream / f);
+        d3d_strcat(line, sizeof(line), " ib="); prof_cat_u32(line, sizeof(line), g_prof.op_ib / f);
+        d3d_strcat(line, sizeof(line), "\r\n");
+        prof_emit_line(hGpu, line);
+    }
+    d3d_zero(&g_prof, sizeof(g_prof));
+    g_prof.win_start_tsc = now_tsc;
+    g_prof.last_pres_tsc = now_tsc;
+}
+#endif /* VIOGPU_PROF */
+
 static void cb_flush_ex(d3d_ctx_t *ctx, int sync_drain) {
     viogpu_submit_3d_t *hdr;
     DWORD br = 0;
     uint32_t prefix_dw = 0u, total_dw;
     int do_vb = 0, do_ib = 0, do_ubo = 0;
+#ifdef VIOGPU_PROF
+    uint64_t t0 = prof_rdtsc();
+#endif
     if (!ctx || ctx->hGpu == INVALID_HANDLE_VALUE) return;
     if (ctx->cb_dwords == 0u) {
         if (!sync_drain) return;
@@ -1850,10 +2050,23 @@ static void cb_flush_ex(d3d_ctx_t *ctx, int sync_drain) {
         DeviceIoControl(ctx->hGpu, IOCTL_VIOGPU_SUBMIT_3D,
                         hdr, (DWORD)sizeof(*hdr), NULL, 0, &br, NULL);
         ctx_mark_all_slots_idle(ctx);
+#ifdef VIOGPU_PROF
+        g_prof.cb_flushes++;
+        g_prof.cb_sync_flushes++;
+        g_prof.cb_flush_cyc += prof_rdtsc() - t0;
+#endif
         return;
     }
     prefix_dw = cb_build_transfer_prefix(ctx, &do_vb, &do_ib, &do_ubo);
     total_dw  = prefix_dw + ctx->cb_dwords;
+#ifdef VIOGPU_PROF
+    if (do_vb)  g_prof.dyn_vb_bytes += ctx->vb_cursor - ctx->vb_batch_start;
+    if (do_ib)  g_prof.dyn_ib_bytes += ctx->ib_cursor - ctx->ib_batch_start;
+    if (do_ubo) g_prof.ubo_bytes    += ctx->ubo_cursor - ctx->ubo_batch_start;
+    g_prof.cb_dwords += total_dw;
+    g_prof.cb_flushes++;
+    if (sync_drain) g_prof.cb_sync_flushes++;
+#endif
     hdr = (viogpu_submit_3d_t *)((uint8_t *)(ctx->cb - prefix_dw) - sizeof(*hdr));
     hdr->ctx_id = ctx->ctx_id | (sync_drain ? VIOGPU_SUBMIT_F_SYNC : 0u);
     hdr->size   = total_dw * 4u;
@@ -1876,6 +2089,9 @@ static void cb_flush_ex(d3d_ctx_t *ctx, int sync_drain) {
     if (sync_drain) {
         ctx_mark_all_slots_idle(ctx);
     }
+#ifdef VIOGPU_PROF
+    g_prof.cb_flush_cyc += prof_rdtsc() - t0;
+#endif
 }
 
 static void cb_flush(d3d_ctx_t *ctx) {
@@ -1889,10 +2105,19 @@ static int cb_submit_and_present(d3d_ctx_t *ctx, uint32_t scanout_id, uint32_t r
     DWORD br = 0;
     uint32_t prefix_dw = 0u, total_dw = 0u;
     int do_vb = 0, do_ib = 0, do_ubo = 0;
+#ifdef VIOGPU_PROF
+    uint64_t t0 = prof_rdtsc();
+#endif
     if (!ctx || ctx->hGpu == INVALID_HANDLE_VALUE) return 0;
     if (ctx->cb_dwords > 0u) {
         prefix_dw = cb_build_transfer_prefix(ctx, &do_vb, &do_ib, &do_ubo);
         total_dw  = prefix_dw + ctx->cb_dwords;
+#ifdef VIOGPU_PROF
+        if (do_vb)  g_prof.dyn_vb_bytes += ctx->vb_cursor - ctx->vb_batch_start;
+        if (do_ib)  g_prof.dyn_ib_bytes += ctx->ib_cursor - ctx->ib_batch_start;
+        if (do_ubo) g_prof.ubo_bytes    += ctx->ubo_cursor - ctx->ubo_batch_start;
+        g_prof.cb_dwords += total_dw;
+#endif
     }
     hdr = (viogpu_submit_present_3d_t *)((uint8_t *)(ctx->cb - prefix_dw) - sizeof(*hdr));
     hdr->ctx_id     = ctx->ctx_id;
@@ -1919,6 +2144,21 @@ static int cb_submit_and_present(d3d_ctx_t *ctx, uint32_t scanout_id, uint32_t r
             ctx->ubo_slot_epoch[ctx->ubo_buf_idx] = ctx->pres_epoch;
         }
         ctx->cb_dwords = 0u;
+#ifdef VIOGPU_PROF
+        {
+            uint64_t t1 = prof_rdtsc();
+            g_prof.pres_cyc += (t1 - t0);
+            if (g_prof.last_pres_tsc != 0u && (t1 - g_prof.last_pres_tsc) < 1000000000ULL) {
+                g_prof.frame_cyc += (t1 - g_prof.last_pres_tsc);
+                g_prof.frames++;
+            } else {
+                d3d_zero(&g_prof, sizeof(g_prof));
+                g_prof.win_start_tsc = t1;
+            }
+            g_prof.last_pres_tsc = t1;
+            prof_maybe_dump(ctx->hGpu, t1);
+        }
+#endif
         return 1;
     }
     /* Graceful fallback if an older VIOGPU9.VXD without IOCTL 0x2E is loaded */
@@ -2322,6 +2562,7 @@ static void gpu_drain_and_reset_ubo(d3d_ctx_t *ctx) {
     ctx->bound_ubo_res   = 0u;
     ctx->bound_ubo_off   = 0u;
     ctx->bound_ubo_len   = 0u;
+    ctx->bound_ubo_owner = 0u;
 }
 
 static void cb_destroy_object(d3d_ctx_t *ctx, uint32_t obj_type, uint32_t handle) {
@@ -3498,6 +3739,9 @@ void viogpu_d3d_on_lock_vb(LPDDRAWI_DDRAWSURFACE_LCL lcl, DWORD dwFlags, uint32_
     DWORD pid = GetCurrentProcessId();
     uint32_t fp;
     int slot = -1;
+#ifdef VIOGPU_PROF
+    uint64_t pt0 = prof_rdtsc();
+#endif
     if (!lcl || (dwFlags & DDLOCK_READONLY)) return;
     fp = lcl->lpGbl ? (uint32_t)lcl->lpGbl->fpVidMem : 0u;
     surf_lock();
@@ -3527,6 +3771,12 @@ void viogpu_d3d_on_lock_vb(LPDDRAWI_DDRAWSURFACE_LCL lcl, DWORD dwFlags, uint32_
         } else {
             t->lock_nooverwrite_only = 0u;
         }
+#ifdef VIOGPU_PROF
+        g_prof.vb_locks++;
+        if (dwFlags & DDLOCK_DISCARDCONTENTS) g_prof.vb_disc++;
+        if (dwFlags & DDLOCK_NOOVERWRITE) g_prof.vb_noov++;
+        if (strict_append) g_prof.vb_append++;
+#endif
         t->write_lock_depth++;
         if (dwFlags & DDLOCK_DISCARDCONTENTS) {
             t->dirty_lo = off;
@@ -3543,12 +3793,18 @@ void viogpu_d3d_on_lock_vb(LPDDRAWI_DDRAWSURFACE_LCL lcl, DWORD dwFlags, uint32_
         }
     }
     surf_unlock();
+#ifdef VIOGPU_PROF
+    g_prof.vb_lock_cyc += prof_rdtsc() - pt0;
+#endif
 }
 
 void viogpu_d3d_on_unlock_vb(LPDDRAWI_DDRAWSURFACE_LCL lcl) {
     DWORD pid = GetCurrentProcessId();
     uint32_t fp;
     int slot = -1;
+#ifdef VIOGPU_PROF
+    uint64_t pt0 = prof_rdtsc();
+#endif
     if (!lcl) return;
     fp = lcl->lpGbl ? (uint32_t)lcl->lpGbl->fpVidMem : 0u;
     surf_lock();
@@ -3588,6 +3844,9 @@ void viogpu_d3d_on_unlock_vb(LPDDRAWI_DDRAWSURFACE_LCL lcl) {
         }
     }
     surf_unlock();
+#ifdef VIOGPU_PROF
+    g_prof.vb_lock_cyc += prof_rdtsc() - pt0;
+#endif
 }
 
 /* [1.5] Per-Context O(1) Static VB Hash Table Helpers (Zero-Tombstone Knuth R Delete, keyed by vb_fp) */
@@ -5306,24 +5565,13 @@ static void ctx_sync_bb_to_ddraw(d3d_ctx_t *ctx) {
     if (ctx->pres_epoch == 0u) ctx->pres_epoch = 1u;
     if (ctx->zombie_n > 0u) ctx_drain_zombies(ctx, 0);
     {
-        uint8_t next_vb  = ring_next_slot(ctx->vb_buf_idx, ctx->vb_num_slots);
-        uint8_t next_ib  = ring_next_slot(ctx->ib_buf_idx, ctx->ib_num_slots);
-        uint8_t next_ubo = ring_next_slot(ctx->ubo_buf_idx, ctx->ubo_num_slots);
+        uint32_t s;
         cb_flush(ctx);
-        ctx->vb_buf_idx      = next_vb;
-        ctx->ib_buf_idx      = next_ib;
-        ctx->ubo_buf_idx     = next_ubo;
-        ctx->vb_cursor       = 0u;
-        ctx->vb_batch_start  = 0u;
-        ctx->ib_cursor       = 0u;
-        ctx->ib_batch_start  = 0u;
-        ctx->ubo_cursor      = 0u;
-        ctx->ubo_batch_start = 0u;
-        ctx->bound_vb_n      = 0u;
-        ctx->bound_ib_res    = 0u;
-        ctx->bound_ubo_res   = 0u;
-        ctx->bound_ubo_off   = 0u;
-        ctx->bound_ubo_len   = 0u;
+        for (s = 0u; s < DYN_RING_SLOTS; s++) {
+            if (!slot_epoch_busy(ctx->vb_slot_epoch[s],  ctx->pres_done_epoch)) ctx->vb_slot_epoch[s]  = 0u;
+            if (!slot_epoch_busy(ctx->ib_slot_epoch[s],  ctx->pres_done_epoch)) ctx->ib_slot_epoch[s]  = 0u;
+            if (!slot_epoch_busy(ctx->ubo_slot_epoch[s], ctx->pres_done_epoch)) ctx->ubo_slot_epoch[s] = 0u;
+        }
         ctx_invalidate_dyn_vb_cache(ctx);
         ctx->vb_gen++;
     }
@@ -5873,35 +6121,17 @@ int viogpu_d3d_try_present_3d_ex(LPDDRAWI_DDRAWSURFACE_LCL targ, uint32_t front_
                 ctx->pres_epoch++;
                 if (ctx->pres_epoch == 0u) ctx->pres_epoch = 1u;
                 if (ctx->zombie_n > 0u) ctx_drain_zombies(ctx, 0);
+                /* Monotonic ring sub-allocation across Presents: keep appending inside the
+                 * current 4 MB VB / 1 MB IB / 2 MB UBO slot (120-180 frames across 3 slots
+                 * before any byte offset is ever reused!) and rotate only on full wrap in
+                 * gpu_drain_and_reset_{vb,ib,ubo}. Reap idle slot epochs to prevent wraparound. */
                 {
-                    uint8_t next_vb  = ring_next_slot(ctx->vb_buf_idx, ctx->vb_num_slots);
-                    uint8_t next_ib  = ring_next_slot(ctx->ib_buf_idx, ctx->ib_num_slots);
-                    uint8_t next_ubo = ring_next_slot(ctx->ubo_buf_idx, ctx->ubo_num_slots);
-                    if ((ctx->vb_backing[next_vb] &&
-                         (next_vb == ctx->vb_buf_idx ||
-                          slot_epoch_busy(ctx->vb_slot_epoch[next_vb], ctx->pres_done_epoch))) ||
-                        (ctx->ib_backing[next_ib] &&
-                         (next_ib == ctx->ib_buf_idx ||
-                          slot_epoch_busy(ctx->ib_slot_epoch[next_ib], ctx->pres_done_epoch))) ||
-                        (ctx->ubo_backing[next_ubo] &&
-                         (next_ubo == ctx->ubo_buf_idx ||
-                          slot_epoch_busy(ctx->ubo_slot_epoch[next_ubo], ctx->pres_done_epoch)))) {
-                        cb_flush_ex(ctx, 1);
+                    uint32_t s;
+                    for (s = 0u; s < DYN_RING_SLOTS; s++) {
+                        if (!slot_epoch_busy(ctx->vb_slot_epoch[s],  ctx->pres_done_epoch)) ctx->vb_slot_epoch[s]  = 0u;
+                        if (!slot_epoch_busy(ctx->ib_slot_epoch[s],  ctx->pres_done_epoch)) ctx->ib_slot_epoch[s]  = 0u;
+                        if (!slot_epoch_busy(ctx->ubo_slot_epoch[s], ctx->pres_done_epoch)) ctx->ubo_slot_epoch[s] = 0u;
                     }
-                    ctx->vb_buf_idx      = next_vb;
-                    ctx->ib_buf_idx      = next_ib;
-                    ctx->ubo_buf_idx     = next_ubo;
-                    ctx->vb_cursor       = 0u;
-                    ctx->vb_batch_start  = 0u;
-                    ctx->ib_cursor       = 0u;
-                    ctx->ib_batch_start  = 0u;
-                    ctx->ubo_cursor      = 0u;
-                    ctx->ubo_batch_start = 0u;
-                    ctx->bound_vb_n      = 0u;
-                    ctx->bound_ib_res    = 0u;
-                    ctx->bound_ubo_res   = 0u;
-                    ctx->bound_ubo_off   = 0u;
-                    ctx->bound_ubo_len   = 0u;
                     ctx_invalidate_dyn_vb_cache(ctx);
                     ctx->vb_gen++;
                 }
@@ -10186,6 +10416,8 @@ static __attribute__((noinline)) void bind_fragment_shader(d3d_ctx_t *ctx, const
             ctx->fs_const_valid      = 1;
             ctx->fs_const_uploaded_n = need_fs_n;
         }
+        ctx->last_fs_has_bump = (max_bump_stage >= 0) ? 1u : 0u;
+        ctx->last_fs_has_fog  = (eff_fog_mode != 0u) ? 1u : 0u;
     }
 }
 
@@ -10536,7 +10768,7 @@ static void tb_emit_mat_src(tgsi_buf_t *tb, uint32_t dst_temp, uint32_t src_code
     tb_reg(tb, "MOV TEMP[", dst_temp, "], ");
     if (src_code == 1u)      tb_reg(tb, "IN[", L->diff_in, "]\n");
     else if (src_code == 2u) tb_reg(tb, "IN[", L->spec_in, "]\n");
-    else                     tb_reg(tb, "CONST[", mat_const, "]\n");
+    else                     tb_reg(tb, "CONST[1][", mat_const, "]\n");
 }
 
 static void tb_norm3(tgsi_buf_t *tb, uint32_t reg) {
@@ -10662,19 +10894,19 @@ static void emit_vs_texstage(tgsi_buf_t *tb, int stage, const fvf_layout_t *L,
     }
 
     if (ttf_cnt != 0u) {
-        tb_reg(tb, "DP4 TEMP[13].x, TEMP[12], CONST[", tb_c + 0u, "]\n");
+        tb_reg(tb, "DP4 TEMP[13].x, TEMP[12], CONST[1][", tb_c + 0u, "]\n");
         if (ttf_cnt == 1u) {
             tb_puts(tb, "MOV TEMP[13].y, IMM[0].wwww\n");
         } else {
-            tb_reg(tb, "DP4 TEMP[13].y, TEMP[12], CONST[", tb_c + 1u, "]\n");
+            tb_reg(tb, "DP4 TEMP[13].y, TEMP[12], CONST[1][", tb_c + 1u, "]\n");
         }
         if (ttf_proj && (ttf_cnt == 3u || ttf_cnt == 4u)) {
             if (ttf_cnt == 3u) {
                 tb_puts(tb, "MOV TEMP[13].z, IMM[0].wwww\n");
-                tb_reg(tb, "DP4 TEMP[13].w, TEMP[12], CONST[", tb_c + 2u, "]\n");
+                tb_reg(tb, "DP4 TEMP[13].w, TEMP[12], CONST[1][", tb_c + 2u, "]\n");
             } else {
-                tb_reg(tb, "DP4 TEMP[13].z, TEMP[12], CONST[", tb_c + 2u, "]\n");
-                tb_reg(tb, "DP4 TEMP[13].w, TEMP[12], CONST[", tb_c + 3u, "]\n");
+                tb_reg(tb, "DP4 TEMP[13].z, TEMP[12], CONST[1][", tb_c + 2u, "]\n");
+                tb_reg(tb, "DP4 TEMP[13].w, TEMP[12], CONST[1][", tb_c + 3u, "]\n");
             }
             if (want_3d) {
                 /* Projected 3D/cubemap: divide .xyz by guarded .w in VS (GLSL has no textureProj(samplerCube)) */
@@ -10688,12 +10920,12 @@ static void emit_vs_texstage(tgsi_buf_t *tb, int stage, const fvf_layout_t *L,
             /* Else [P1-27]: pass homogeneous (u, v, w, q) verbatim to FS for per-pixel TXP! */
         } else {
             if (ttf_cnt >= 3u) {
-                tb_reg(tb, "DP4 TEMP[13].z, TEMP[12], CONST[", tb_c + 2u, "]\n");
+                tb_reg(tb, "DP4 TEMP[13].z, TEMP[12], CONST[1][", tb_c + 2u, "]\n");
             } else {
                 tb_puts(tb, "MOV TEMP[13].z, IMM[0].wwww\n");
             }
             if (ttf_cnt == 4u) {
-                tb_reg(tb, "DP4 TEMP[13].w, TEMP[12], CONST[", tb_c + 3u, "]\n");
+                tb_reg(tb, "DP4 TEMP[13].w, TEMP[12], CONST[1][", tb_c + 3u, "]\n");
             } else {
                 tb_puts(tb, "MOV TEMP[13].w, IMM[0].xxxx\n");
             }
@@ -10799,11 +11031,13 @@ static __attribute__((noinline)) void sync_ffp_vs_consts_only(d3d_ctx_t *ctx) {
     tmask = need_tex_mask & ctx->vs_texmat_dirty_mask;
     w1m   = (uint8_t)(need_w1_mask & ctx->vs_world1_dirty_mask);
     w1itm = (uint8_t)(need_w1_it_mask & ctx->vs_world1_it_dirty_mask);
+    if (need_n > VS_CONST_MAX_VECS) need_n = VS_CONST_MAX_VECS;
     if (dm != 0u || tmask != 0u || w1m != 0u || w1itm != 0u ||
-        ctx->vs_const_mode != want_mode || need_n > ctx->vs_const_uploaded_n) {
+        ctx->vs_const_mode != want_mode || need_n > ctx->vs_const_uploaded_n ||
+        ctx->bound_ubo_owner != 1u || !ctx->bound_ubo_res ||
+        need_n * 16u > ctx->bound_ubo_len) {
         uint32_t *cbuf = ctx->vs_cbuf;
         uint32_t *p;
-        if (need_n > VS_CONST_MAX_VECS) need_n = VS_CONST_MAX_VECS;
 
         if (dm & VS_DIRTY_WVP) {
             if (is_rhw) {
@@ -11002,11 +11236,48 @@ static __attribute__((noinline)) void sync_ffp_vs_consts_only(d3d_ctx_t *ctx) {
             ctx->vs_dirty_mask       &= ~VS_DIRTY_PAL_IT;
         }
 
-        p = cb_alloc(ctx, 3u + need_n * 4u);
-        p[0] = VIRGL_CMD0(VIRGL_CCMD_SET_CONSTANT_BUFFER, 0u, 2u + need_n * 4u);
-        p[1] = PIPE_SHADER_VERTEX;
-        p[2] = 0u;
-        d3d_memcpy(p + 3u, cbuf, need_n * 16u);
+        /* [Wave 3] Zero-copy 256-byte-aligned UBO ring streaming for FFP VS CONST[1][0..need_n-1]:
+         * Replaces ~220-DW inline SET_CONSTANT_BUFFER with 6-DW SET_UNIFORM_BUFFER -> 0 cb[] overflows! */
+        {
+            uint32_t need_bytes = need_n * 16u;
+            uint8_t idx = ctx->ubo_buf_idx;
+            uint32_t cur_ubo = ctx->ubo_res_id[idx];
+            if (cur_ubo) {
+                uint32_t ubo_off = (ctx->ubo_cursor + 255u) & ~255u;
+                if (ubo_off + need_bytes > DYN_UBO_BYTES) {
+                    gpu_drain_and_reset_ubo(ctx);
+                    idx     = ctx->ubo_buf_idx;
+                    cur_ubo = ctx->ubo_res_id[idx];
+                    ubo_off = 0u;
+                }
+                if (__builtin_expect(ctx->ubo_backing[idx] != NULL, 1)) {
+                    d3d_memcpy(ctx->ubo_backing[idx] + ubo_off, cbuf, need_bytes);
+                } else {
+                    uint32_t ndw = need_n * 4u;
+                    uint32_t *iw = cb_alloc(ctx, 12u + ndw);
+                    iw[0]  = VIRGL_CMD0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, 0u, 11u + ndw);
+                    iw[1]  = cur_ubo; iw[2] = 0u; iw[3] = 0u;
+                    iw[4]  = need_bytes; iw[5] = 0u;
+                    iw[6]  = ubo_off; iw[7] = 0u; iw[8] = 0u;
+                    iw[9]  = need_bytes; iw[10] = 1u; iw[11] = 1u;
+                    d3d_memcpy(iw + 12u, cbuf, need_bytes);
+                }
+                ctx->ubo_cursor          = ubo_off + need_bytes;
+                ctx->ubo_slot_epoch[idx] = ctx->pres_epoch;
+
+                p = cb_alloc(ctx, 6u);
+                p[0] = VIRGL_CMD0(VIRGL_CCMD_SET_UNIFORM_BUFFER, 0u, 5u);
+                p[1] = PIPE_SHADER_VERTEX;
+                p[2] = 1u;
+                p[3] = ubo_off;
+                p[4] = need_bytes;
+                p[5] = cur_ubo;
+                ctx->bound_ubo_res   = cur_ubo;
+                ctx->bound_ubo_off   = ubo_off;
+                ctx->bound_ubo_len   = need_bytes;
+                ctx->bound_ubo_owner = 1u;
+            }
+        }
 
         ctx->vs_const_mode       = want_mode;
         ctx->vs_const_uploaded_n = need_n;
@@ -11327,9 +11598,9 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                 tb_reg(&tb, "DCL OUT[", next_out, "], PSIZE\n");
             }
             if (need_n <= 1u) {
-                tb_puts(&tb, "DCL CONST[0]\n");
+                tb_puts(&tb, "DCL CONST[1][0]\n");
             } else {
-                tb_reg(&tb, "DCL CONST[0..", need_n - 1u, "]\n");
+                tb_reg(&tb, "DCL CONST[1][0..", need_n - 1u, "]\n");
             }
             if (indexed_blend) {
                 tb_puts(&tb, "DCL ADDR[0]\n");
@@ -11351,7 +11622,7 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                         "MIN TEMP[12].y, TEMP[12].yyyy, IMM[2].wwww\n"
                         "LRP TEMP[12].y, TEMP[12].xxxx, TEMP[12].yyyy, IMM[0].xxxx\n"
                         "RCP TEMP[0].w, TEMP[12].yyyy\n");
-                tb_reg(&tb, "MAD TEMP[12].xy, IN[", L->pos_in, "].xyyy, CONST[0].xyyy, CONST[0].zwww\n");
+                tb_reg(&tb, "MAD TEMP[12].xy, IN[", L->pos_in, "].xyyy, CONST[1][0].xyyy, CONST[1][0].zwww\n");
                 /* Hardware GL_DEPTH_CLAMP (VIRGL_RS_S0_DEPTH_CLIP cleared for is_rhw) preserves
                  * exact linear Z interpolation while clamping out-of-range fragments to [0, 1]! */
                 tb_reg(&tb, "MOV TEMP[12].z, IN[", L->pos_in, "].zzzz\n");
@@ -11394,9 +11665,9 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                                  "MUL TEMP[12].x, TEMP[12].xxxx, IMM[3].xxxx\n"
                                  "ADD TEMP[12].x, TEMP[12].xxxx, IMM[0].zzzz\n"
                                  "ARL ADDR[0].x, TEMP[12].xxxx\n");
-                    tb_reg(&tb, "DP4 TEMP[12].x, TEMP[13], CONST[ADDR[0].x+", VS_C_PAL_BASE + 0u, "]\n");
-                    tb_reg(&tb, "DP4 TEMP[12].y, TEMP[13], CONST[ADDR[0].x+", VS_C_PAL_BASE + 1u, "]\n");
-                    tb_reg(&tb, "DP4 TEMP[12].z, TEMP[13], CONST[ADDR[0].x+", VS_C_PAL_BASE + 2u, "]\n");
+                    tb_reg(&tb, "DP4 TEMP[12].x, TEMP[13], CONST[1][ADDR[0].x+", VS_C_PAL_BASE + 0u, "]\n");
+                    tb_reg(&tb, "DP4 TEMP[12].y, TEMP[13], CONST[1][ADDR[0].x+", VS_C_PAL_BASE + 1u, "]\n");
+                    tb_reg(&tb, "DP4 TEMP[12].z, TEMP[13], CONST[1][ADDR[0].x+", VS_C_PAL_BASE + 2u, "]\n");
                     if (k == 0) {
                         tb_puts(&tb, "MUL TEMP[1].xyz, TEMP[12].xyzz, TEMP[3].xxxx\n");
                     } else {
@@ -11405,11 +11676,11 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                         tb_puts(&tb, ", TEMP[1].xyzz\n");
                     }
                     if (need_world_n) {
-                        tb_reg(&tb, "DP3 TEMP[12].x, IN[", L->norm_in, "].xyzz, CONST[ADDR[0].x+");
+                        tb_reg(&tb, "DP3 TEMP[12].x, IN[", L->norm_in, "].xyzz, CONST[1][ADDR[0].x+");
                         tb_putu(&tb, VS_C_PAL_IT_BASE + 0u); tb_puts(&tb, "].xyzz\n");
-                        tb_reg(&tb, "DP3 TEMP[12].y, IN[", L->norm_in, "].xyzz, CONST[ADDR[0].x+");
+                        tb_reg(&tb, "DP3 TEMP[12].y, IN[", L->norm_in, "].xyzz, CONST[1][ADDR[0].x+");
                         tb_putu(&tb, VS_C_PAL_IT_BASE + 1u); tb_puts(&tb, "].xyzz\n");
-                        tb_reg(&tb, "DP3 TEMP[12].z, IN[", L->norm_in, "].xyzz, CONST[ADDR[0].x+");
+                        tb_reg(&tb, "DP3 TEMP[12].z, IN[", L->norm_in, "].xyzz, CONST[1][ADDR[0].x+");
                         tb_putu(&tb, VS_C_PAL_IT_BASE + 2u); tb_puts(&tb, "].xyzz\n");
                         if (k == 0) {
                             tb_puts(&tb, "MUL TEMP[2].xyz, TEMP[12].xyzz, TEMP[3].xxxx\n");
@@ -11423,10 +11694,10 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                 tb_puts(&tb, "MOV TEMP[1].w, IMM[0].xxxx\n");
                 if (need_world_n && norm_n) tb_norm3(&tb, 2u);
                 tb_puts(&tb,
-                        "DP4 TEMP[0].x, TEMP[1], CONST[0]\n"
-                        "DP4 TEMP[0].y, TEMP[1], CONST[1]\n"
-                        "DP4 TEMP[0].z, TEMP[1], CONST[2]\n"
-                        "DP4 TEMP[0].w, TEMP[1], CONST[3]\n"
+                        "DP4 TEMP[0].x, TEMP[1], CONST[1][0]\n"
+                        "DP4 TEMP[0].y, TEMP[1], CONST[1][1]\n"
+                        "DP4 TEMP[0].z, TEMP[1], CONST[1][2]\n"
+                        "DP4 TEMP[0].w, TEMP[1], CONST[1][3]\n"
                         "MOV OUT[0], TEMP[0]\n");
             } else if (vb_cnt > 0) {
                 static const uint32_t wbase[4] = {
@@ -11455,9 +11726,9 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                 for (k = 0; k <= vb_cnt; k++) {
                     uint32_t wb    = wbase[k];
                     uint32_t wb_it = wbase_it[k];
-                    tb_reg(&tb, "DP4 TEMP[12].x, TEMP[13], CONST[", wb + 0u, "]\n");
-                    tb_reg(&tb, "DP4 TEMP[12].y, TEMP[13], CONST[", wb + 1u, "]\n");
-                    tb_reg(&tb, "DP4 TEMP[12].z, TEMP[13], CONST[", wb + 2u, "]\n");
+                    tb_reg(&tb, "DP4 TEMP[12].x, TEMP[13], CONST[1][", wb + 0u, "]\n");
+                    tb_reg(&tb, "DP4 TEMP[12].y, TEMP[13], CONST[1][", wb + 1u, "]\n");
+                    tb_reg(&tb, "DP4 TEMP[12].z, TEMP[13], CONST[1][", wb + 2u, "]\n");
                     if (k == 0) {
                         tb_puts(&tb, "MUL TEMP[1].xyz, TEMP[12].xyzz, TEMP[3].xxxx\n");
                     } else {
@@ -11466,11 +11737,11 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                         tb_puts(&tb, ", TEMP[1].xyzz\n");
                     }
                     if (need_world_n) {
-                        tb_reg(&tb, "DP3 TEMP[12].x, IN[", L->norm_in, "].xyzz, CONST[");
+                        tb_reg(&tb, "DP3 TEMP[12].x, IN[", L->norm_in, "].xyzz, CONST[1][");
                         tb_putu(&tb, wb_it + 0u); tb_puts(&tb, "].xyzz\n");
-                        tb_reg(&tb, "DP3 TEMP[12].y, IN[", L->norm_in, "].xyzz, CONST[");
+                        tb_reg(&tb, "DP3 TEMP[12].y, IN[", L->norm_in, "].xyzz, CONST[1][");
                         tb_putu(&tb, wb_it + 1u); tb_puts(&tb, "].xyzz\n");
-                        tb_reg(&tb, "DP3 TEMP[12].z, IN[", L->norm_in, "].xyzz, CONST[");
+                        tb_reg(&tb, "DP3 TEMP[12].z, IN[", L->norm_in, "].xyzz, CONST[1][");
                         tb_putu(&tb, wb_it + 2u); tb_puts(&tb, "].xyzz\n");
                         if (k == 0) {
                             tb_puts(&tb, "MUL TEMP[2].xyz, TEMP[12].xyzz, TEMP[3].xxxx\n");
@@ -11484,14 +11755,14 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                 tb_puts(&tb, "MOV TEMP[1].w, IMM[0].xxxx\n");
                 if (need_world_n && norm_n) tb_norm3(&tb, 2u);
                 tb_puts(&tb,
-                        "DP4 TEMP[0].x, TEMP[1], CONST[0]\n"
-                        "DP4 TEMP[0].y, TEMP[1], CONST[1]\n"
-                        "DP4 TEMP[0].z, TEMP[1], CONST[2]\n"
-                        "DP4 TEMP[0].w, TEMP[1], CONST[3]\n"
+                        "DP4 TEMP[0].x, TEMP[1], CONST[1][0]\n"
+                        "DP4 TEMP[0].y, TEMP[1], CONST[1][1]\n"
+                        "DP4 TEMP[0].z, TEMP[1], CONST[1][2]\n"
+                        "DP4 TEMP[0].w, TEMP[1], CONST[1][3]\n"
                         "MOV OUT[0], TEMP[0]\n");
             } else {
                 if (tween_en) {
-                    tb_reg(&tb, "LRP TEMP[13].xyz, CONST[", VS_C_PTS_BASE + 1u, "].wwww, IN[");
+                    tb_reg(&tb, "LRP TEMP[13].xyz, CONST[1][", VS_C_PTS_BASE + 1u, "].wwww, IN[");
                     tb_putu(&tb, L->pos2_in); tb_puts(&tb, "].xyzz, IN[");
                     tb_putu(&tb, L->pos_in); tb_puts(&tb, "].xyzz\n");
                 } else {
@@ -11499,30 +11770,30 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                 }
                 tb_puts(&tb,
                         "MOV TEMP[13].w, IMM[0].xxxx\n"
-                        "DP4 TEMP[0].x, TEMP[13], CONST[0]\n"
-                        "DP4 TEMP[0].y, TEMP[13], CONST[1]\n"
-                        "DP4 TEMP[0].z, TEMP[13], CONST[2]\n"
-                        "DP4 TEMP[0].w, TEMP[13], CONST[3]\n"
+                        "DP4 TEMP[0].x, TEMP[13], CONST[1][0]\n"
+                        "DP4 TEMP[0].y, TEMP[13], CONST[1][1]\n"
+                        "DP4 TEMP[0].z, TEMP[13], CONST[1][2]\n"
+                        "DP4 TEMP[0].w, TEMP[13], CONST[1][3]\n"
                         "MOV OUT[0], TEMP[0]\n");
                 if (need_world) {
-                    tb_reg(&tb, "DP4 TEMP[1].x, TEMP[13], CONST[", VS_C_WORLD0 + 0u, "]\n");
-                    tb_reg(&tb, "DP4 TEMP[1].y, TEMP[13], CONST[", VS_C_WORLD0 + 1u, "]\n");
-                    tb_reg(&tb, "DP4 TEMP[1].z, TEMP[13], CONST[", VS_C_WORLD0 + 2u, "]\n");
+                    tb_reg(&tb, "DP4 TEMP[1].x, TEMP[13], CONST[1][", VS_C_WORLD0 + 0u, "]\n");
+                    tb_reg(&tb, "DP4 TEMP[1].y, TEMP[13], CONST[1][", VS_C_WORLD0 + 1u, "]\n");
+                    tb_reg(&tb, "DP4 TEMP[1].z, TEMP[13], CONST[1][", VS_C_WORLD0 + 2u, "]\n");
                     tb_puts(&tb, "MOV TEMP[1].w, IMM[0].xxxx\n");
                     if (need_world_n) {
                         if (tween_en && L->has_norm2) {
-                            tb_reg(&tb, "LRP TEMP[12].xyz, CONST[", VS_C_PTS_BASE + 1u, "].wwww, IN[");
+                            tb_reg(&tb, "LRP TEMP[12].xyz, CONST[1][", VS_C_PTS_BASE + 1u, "].wwww, IN[");
                             tb_putu(&tb, L->norm2_in); tb_puts(&tb, "].xyzz, IN[");
                             tb_putu(&tb, L->norm_in); tb_puts(&tb, "].xyzz\n");
-                            tb_reg(&tb, "DP3 TEMP[2].x, TEMP[12].xyzz, CONST[", VS_C_WORLD0_IT + 0u, "].xyzz\n");
-                            tb_reg(&tb, "DP3 TEMP[2].y, TEMP[12].xyzz, CONST[", VS_C_WORLD0_IT + 1u, "].xyzz\n");
-                            tb_reg(&tb, "DP3 TEMP[2].z, TEMP[12].xyzz, CONST[", VS_C_WORLD0_IT + 2u, "].xyzz\n");
+                            tb_reg(&tb, "DP3 TEMP[2].x, TEMP[12].xyzz, CONST[1][", VS_C_WORLD0_IT + 0u, "].xyzz\n");
+                            tb_reg(&tb, "DP3 TEMP[2].y, TEMP[12].xyzz, CONST[1][", VS_C_WORLD0_IT + 1u, "].xyzz\n");
+                            tb_reg(&tb, "DP3 TEMP[2].z, TEMP[12].xyzz, CONST[1][", VS_C_WORLD0_IT + 2u, "].xyzz\n");
                         } else {
-                            tb_reg(&tb, "DP3 TEMP[2].x, IN[", L->norm_in, "].xyzz, CONST[");
+                            tb_reg(&tb, "DP3 TEMP[2].x, IN[", L->norm_in, "].xyzz, CONST[1][");
                             tb_putu(&tb, VS_C_WORLD0_IT + 0u); tb_puts(&tb, "].xyzz\n");
-                            tb_reg(&tb, "DP3 TEMP[2].y, IN[", L->norm_in, "].xyzz, CONST[");
+                            tb_reg(&tb, "DP3 TEMP[2].y, IN[", L->norm_in, "].xyzz, CONST[1][");
                             tb_putu(&tb, VS_C_WORLD0_IT + 1u); tb_puts(&tb, "].xyzz\n");
-                            tb_reg(&tb, "DP3 TEMP[2].z, IN[", L->norm_in, "].xyzz, CONST[");
+                            tb_reg(&tb, "DP3 TEMP[2].z, IN[", L->norm_in, "].xyzz, CONST[1][");
                             tb_putu(&tb, VS_C_WORLD0_IT + 2u); tb_puts(&tb, "].xyzz\n");
                         }
                         if (norm_n) tb_norm3(&tb, 2u);
@@ -11532,18 +11803,18 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
 
             if (!is_rhw && clip_vecs >= 1u) {
                 uint32_t cd_out = 4u + num_stages;
-                tb_reg(&tb, "DP4 OUT[", cd_out, "].x, TEMP[1], CONST[");
+                tb_reg(&tb, "DP4 OUT[", cd_out, "].x, TEMP[1], CONST[1][");
                 tb_putu(&tb, VS_C_CLIP_BASE + 0u); tb_puts(&tb, "]\n");
-                tb_reg(&tb, "DP4 OUT[", cd_out, "].y, TEMP[1], CONST[");
+                tb_reg(&tb, "DP4 OUT[", cd_out, "].y, TEMP[1], CONST[1][");
                 tb_putu(&tb, VS_C_CLIP_BASE + 1u); tb_puts(&tb, "]\n");
-                tb_reg(&tb, "DP4 OUT[", cd_out, "].z, TEMP[1], CONST[");
+                tb_reg(&tb, "DP4 OUT[", cd_out, "].z, TEMP[1], CONST[1][");
                 tb_putu(&tb, VS_C_CLIP_BASE + 2u); tb_puts(&tb, "]\n");
-                tb_reg(&tb, "DP4 OUT[", cd_out, "].w, TEMP[1], CONST[");
+                tb_reg(&tb, "DP4 OUT[", cd_out, "].w, TEMP[1], CONST[1][");
                 tb_putu(&tb, VS_C_CLIP_BASE + 3u); tb_puts(&tb, "]\n");
                 if (clip_vecs >= 2u) {
-                    tb_reg(&tb, "DP4 OUT[", cd_out + 1u, "].x, TEMP[1], CONST[");
+                    tb_reg(&tb, "DP4 OUT[", cd_out + 1u, "].x, TEMP[1], CONST[1][");
                     tb_putu(&tb, VS_C_CLIP_BASE + 4u); tb_puts(&tb, "]\n");
-                    tb_reg(&tb, "DP4 OUT[", cd_out + 1u, "].y, TEMP[1], CONST[");
+                    tb_reg(&tb, "DP4 OUT[", cd_out + 1u, "].y, TEMP[1], CONST[1][");
                     tb_putu(&tb, VS_C_CLIP_BASE + 5u); tb_puts(&tb, "]\n");
                     tb_reg(&tb, "MOV OUT[", cd_out + 1u, "].z, IMM[0].xxxx\n");
                     tb_reg(&tb, "MOV OUT[", cd_out + 1u, "].w, IMM[0].xxxx\n");
@@ -11551,14 +11822,14 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
             }
 
             if (!is_rhw && need_cam) {
-                tb_reg(&tb, "DP4 TEMP[3].x, TEMP[1], CONST[", VS_C_VIEW + 0u, "]\n");
-                tb_reg(&tb, "DP4 TEMP[3].y, TEMP[1], CONST[", VS_C_VIEW + 1u, "]\n");
-                tb_reg(&tb, "DP4 TEMP[3].z, TEMP[1], CONST[", VS_C_VIEW + 2u, "]\n");
+                tb_reg(&tb, "DP4 TEMP[3].x, TEMP[1], CONST[1][", VS_C_VIEW + 0u, "]\n");
+                tb_reg(&tb, "DP4 TEMP[3].y, TEMP[1], CONST[1][", VS_C_VIEW + 1u, "]\n");
+                tb_reg(&tb, "DP4 TEMP[3].z, TEMP[1], CONST[1][", VS_C_VIEW + 2u, "]\n");
                 tb_puts(&tb, "MOV TEMP[3].w, IMM[0].xxxx\n");
                 if (need_cam_n && L->has_normal) {
-                    tb_reg(&tb, "DP3 TEMP[6].x, TEMP[2].xyzz, CONST[", VS_C_VIEW_IT + 0u, "].xyzz\n");
-                    tb_reg(&tb, "DP3 TEMP[6].y, TEMP[2].xyzz, CONST[", VS_C_VIEW_IT + 1u, "].xyzz\n");
-                    tb_reg(&tb, "DP3 TEMP[6].z, TEMP[2].xyzz, CONST[", VS_C_VIEW_IT + 2u, "].xyzz\n");
+                    tb_reg(&tb, "DP3 TEMP[6].x, TEMP[2].xyzz, CONST[1][", VS_C_VIEW_IT + 0u, "].xyzz\n");
+                    tb_reg(&tb, "DP3 TEMP[6].y, TEMP[2].xyzz, CONST[1][", VS_C_VIEW_IT + 1u, "].xyzz\n");
+                    tb_reg(&tb, "DP3 TEMP[6].z, TEMP[2].xyzz, CONST[1][", VS_C_VIEW_IT + 2u, "].xyzz\n");
                     if (norm_n) tb_norm3(&tb, 6u);
                 }
             }
@@ -11569,7 +11840,7 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                 if (do_spec) tb_emit_mat_src(&tb, 9u, mat_s, VS_C_MAT_BASE + 5u, L);
                 tb_emit_mat_src(&tb, 4u, mat_e, VS_C_MAT_BASE + 6u, L);
 
-                tb_reg(&tb, "MAD TEMP[4].xyz, CONST[", VS_C_MAT_BASE + 1u, "].xyzz, TEMP[8].xyzz, TEMP[4].xyzz\n");
+                tb_reg(&tb, "MAD TEMP[4].xyz, CONST[1][", VS_C_MAT_BASE + 1u, "].xyzz, TEMP[8].xyzz, TEMP[4].xyzz\n");
                 tb_puts(&tb, "MOV TEMP[4].w, TEMP[7].wwww\n");
                 /* When D3DRS_SPECULARENABLE is FALSE, FFP passes vertex specular through to v1
                  * (visible to ps_1_x shaders); when TRUE under lighting, specular RGB is strictly
@@ -11587,10 +11858,10 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
 
                 if (do_spec) {
                     if (local_viewer) {
-                        tb_reg(&tb, "SUB TEMP[14].xyz, CONST[", VS_C_MAT_BASE + 0u, "].xyzz, TEMP[1].xyzz\n");
+                        tb_reg(&tb, "SUB TEMP[14].xyz, CONST[1][", VS_C_MAT_BASE + 0u, "].xyzz, TEMP[1].xyzz\n");
                         tb_norm3(&tb, 14u);
                     } else {
-                        tb_reg(&tb, "MOV TEMP[14].xyz, CONST[", VS_C_MAT_BASE + 2u, "].xyzz\n");
+                        tb_reg(&tb, "MOV TEMP[14].xyz, CONST[1][", VS_C_MAT_BASE + 2u, "].xyzz\n");
                     }
                 }
 
@@ -11599,15 +11870,15 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                     uint32_t lt = (vk[1] >> (4u + (uint32_t)li * 2u)) & 3u;
 
                     if (lt == 0u) {
-                        tb_reg(&tb, "MAD TEMP[4].xyz, CONST[", lb + 4u, "].xyzz, TEMP[8].xyzz, TEMP[4].xyzz\n");
+                        tb_reg(&tb, "MAD TEMP[4].xyz, CONST[1][", lb + 4u, "].xyzz, TEMP[8].xyzz, TEMP[4].xyzz\n");
                         if (L->has_normal) {
-                            tb_reg(&tb, "DP3 TEMP[12].x, TEMP[2].xyzz, CONST[", lb + 0u, "].xyzz\n");
+                            tb_reg(&tb, "DP3 TEMP[12].x, TEMP[2].xyzz, CONST[1][", lb + 0u, "].xyzz\n");
                             tb_puts(&tb, "MAX TEMP[12].y, TEMP[12].xxxx, IMM[0].wwww\n");
-                            tb_reg(&tb, "MUL TEMP[13].xyz, CONST[", lb + 3u, "].xyzz, TEMP[12].yyyy\n");
+                            tb_reg(&tb, "MUL TEMP[13].xyz, CONST[1][", lb + 3u, "].xyzz, TEMP[12].yyyy\n");
                             tb_puts(&tb, "MAD TEMP[4].xyz, TEMP[13].xyzz, TEMP[7].xyzz, TEMP[4].xyzz\n");
                             if (do_spec) {
                                 tb_puts(&tb, "SLT TEMP[12].z, IMM[0].wwww, TEMP[12].xxxx\n");
-                                tb_reg(&tb, "ADD TEMP[13].xyz, CONST[", lb + 0u, "].xyzz, TEMP[14].xyzz\n");
+                                tb_reg(&tb, "ADD TEMP[13].xyz, CONST[1][", lb + 0u, "].xyzz, TEMP[14].xyzz\n");
                                 tb_puts(&tb,
                                         "DP3 TEMP[13].w, TEMP[13].xyzz, TEMP[13].xyzz\n"
                                         "MAX TEMP[13].w, TEMP[13].wwww, IMM[1].yyyy\n"
@@ -11616,51 +11887,51 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                                         "DP3 TEMP[13].w, TEMP[2].xyzz, TEMP[13].xyzz\n"
                                         "SLT TEMP[12].w, IMM[1].xxxx, TEMP[13].wwww\n"
                                         "MAX TEMP[13].w, TEMP[13].wwww, IMM[1].xxxx\n");
-                                tb_reg(&tb, "SGE TEMP[13].x, IMM[0].wwww, CONST[", VS_C_MAT_BASE + 1u, "].wwww\n");
+                                tb_reg(&tb, "SGE TEMP[13].x, IMM[0].wwww, CONST[1][", VS_C_MAT_BASE + 1u, "].wwww\n");
                                 tb_puts(&tb, "MAX TEMP[12].w, TEMP[12].wwww, TEMP[13].xxxx\n");
-                                tb_reg(&tb, "POW TEMP[13].w, TEMP[13].wwww, CONST[", VS_C_MAT_BASE + 1u, "].wwww\n");
+                                tb_reg(&tb, "POW TEMP[13].w, TEMP[13].wwww, CONST[1][", VS_C_MAT_BASE + 1u, "].wwww\n");
                                 tb_puts(&tb,
                                         "MUL TEMP[13].w, TEMP[13].wwww, TEMP[12].zzzz\n"
                                         "MUL TEMP[13].w, TEMP[13].wwww, TEMP[12].wwww\n");
-                                tb_reg(&tb, "MUL TEMP[13].xyz, CONST[", lb + 5u, "].xyzz, TEMP[13].wwww\n");
+                                tb_reg(&tb, "MUL TEMP[13].xyz, CONST[1][", lb + 5u, "].xyzz, TEMP[13].wwww\n");
                                 tb_puts(&tb, "MAD TEMP[5].xyz, TEMP[13].xyzz, TEMP[9].xyzz, TEMP[5].xyzz\n");
                             }
                         }
                     } else {
-                        tb_reg(&tb, "SUB TEMP[10].xyz, CONST[", lb + 0u, "].xyzz, TEMP[1].xyzz\n");
+                        tb_reg(&tb, "SUB TEMP[10].xyz, CONST[1][", lb + 0u, "].xyzz, TEMP[1].xyzz\n");
                         tb_puts(&tb,
                                 "DP3 TEMP[10].w, TEMP[10].xyzz, TEMP[10].xyzz\n"
                                 "MAX TEMP[11].w, TEMP[10].wwww, IMM[1].yyyy\n"
                                 "RSQ TEMP[11].y, TEMP[11].wwww\n"
                                 "MUL TEMP[11].z, TEMP[10].wwww, TEMP[11].yyyy\n"
                                 "MUL TEMP[10].xyz, TEMP[10].xyzz, TEMP[11].yyyy\n");
-                        tb_reg(&tb, "SLT TEMP[12].x, TEMP[11].zzzz, CONST[", lb + 0u, "].wwww\n");
-                        tb_reg(&tb, "MAD TEMP[12].y, CONST[", lb + 2u, "].yyyy, TEMP[11].zzzz, CONST[");
+                        tb_reg(&tb, "SLT TEMP[12].x, TEMP[11].zzzz, CONST[1][", lb + 0u, "].wwww\n");
+                        tb_reg(&tb, "MAD TEMP[12].y, CONST[1][", lb + 2u, "].yyyy, TEMP[11].zzzz, CONST[1][");
                         tb_putu(&tb, lb + 2u); tb_puts(&tb, "].xxxx\n");
-                        tb_reg(&tb, "MAD TEMP[12].y, CONST[", lb + 2u, "].zzzz, TEMP[10].wwww, TEMP[12].yyyy\n");
+                        tb_reg(&tb, "MAD TEMP[12].y, CONST[1][", lb + 2u, "].zzzz, TEMP[10].wwww, TEMP[12].yyyy\n");
                         tb_puts(&tb,
                                 "MAX TEMP[12].z, TEMP[12].yyyy, IMM[1].xxxx\n"
                                 "RCP TEMP[11].x, TEMP[12].zzzz\n"
                                 "MUL TEMP[11].x, TEMP[11].xxxx, TEMP[12].xxxx\n");
                         if (lt == 2u) {
-                            tb_reg(&tb, "DP3 TEMP[12].x, TEMP[10].xyzz, CONST[", lb + 1u, "].xyzz\n");
-                            tb_reg(&tb, "SUB TEMP[12].y, TEMP[12].xxxx, CONST[", lb + 2u, "].wwww\n");
+                            tb_reg(&tb, "DP3 TEMP[12].x, TEMP[10].xyzz, CONST[1][", lb + 1u, "].xyzz\n");
+                            tb_reg(&tb, "SUB TEMP[12].y, TEMP[12].xxxx, CONST[1][", lb + 2u, "].wwww\n");
                             tb_puts(&tb, "SLT TEMP[12].z, IMM[0].wwww, TEMP[12].yyyy\n");
-                            tb_reg(&tb, "MUL_SAT TEMP[12].y, TEMP[12].yyyy, CONST[", lb + 3u, "].wwww\n");
+                            tb_reg(&tb, "MUL_SAT TEMP[12].y, TEMP[12].yyyy, CONST[1][", lb + 3u, "].wwww\n");
                             tb_puts(&tb, "MAX TEMP[12].y, TEMP[12].yyyy, IMM[1].xxxx\n");
-                            tb_reg(&tb, "POW TEMP[12].y, TEMP[12].yyyy, CONST[", lb + 1u, "].wwww\n");
+                            tb_reg(&tb, "POW TEMP[12].y, TEMP[12].yyyy, CONST[1][", lb + 1u, "].wwww\n");
                             tb_puts(&tb,
                                     "MUL TEMP[11].x, TEMP[11].xxxx, TEMP[12].yyyy\n"
                                     "MUL TEMP[11].x, TEMP[11].xxxx, TEMP[12].zzzz\n");
                         }
-                        tb_reg(&tb, "MUL TEMP[13].xyz, CONST[", lb + 4u, "].xyzz, TEMP[11].xxxx\n");
+                        tb_reg(&tb, "MUL TEMP[13].xyz, CONST[1][", lb + 4u, "].xyzz, TEMP[11].xxxx\n");
                         tb_puts(&tb, "MAD TEMP[4].xyz, TEMP[13].xyzz, TEMP[8].xyzz, TEMP[4].xyzz\n");
                         if (L->has_normal) {
                             tb_puts(&tb,
                                     "DP3 TEMP[12].x, TEMP[2].xyzz, TEMP[10].xyzz\n"
                                     "MAX TEMP[12].y, TEMP[12].xxxx, IMM[0].wwww\n"
                                     "MUL TEMP[12].y, TEMP[12].yyyy, TEMP[11].xxxx\n");
-                            tb_reg(&tb, "MUL TEMP[13].xyz, CONST[", lb + 3u, "].xyzz, TEMP[12].yyyy\n");
+                            tb_reg(&tb, "MUL TEMP[13].xyz, CONST[1][", lb + 3u, "].xyzz, TEMP[12].yyyy\n");
                             tb_puts(&tb, "MAD TEMP[4].xyz, TEMP[13].xyzz, TEMP[7].xyzz, TEMP[4].xyzz\n");
                             if (do_spec) {
                                 tb_puts(&tb,
@@ -11673,14 +11944,14 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                                         "DP3 TEMP[13].w, TEMP[2].xyzz, TEMP[13].xyzz\n"
                                         "SLT TEMP[12].w, IMM[1].xxxx, TEMP[13].wwww\n"
                                         "MAX TEMP[13].w, TEMP[13].wwww, IMM[1].xxxx\n");
-                                tb_reg(&tb, "SGE TEMP[13].x, IMM[0].wwww, CONST[", VS_C_MAT_BASE + 1u, "].wwww\n");
+                                tb_reg(&tb, "SGE TEMP[13].x, IMM[0].wwww, CONST[1][", VS_C_MAT_BASE + 1u, "].wwww\n");
                                 tb_puts(&tb, "MAX TEMP[12].w, TEMP[12].wwww, TEMP[13].xxxx\n");
-                                tb_reg(&tb, "POW TEMP[13].w, TEMP[13].wwww, CONST[", VS_C_MAT_BASE + 1u, "].wwww\n");
+                                tb_reg(&tb, "POW TEMP[13].w, TEMP[13].wwww, CONST[1][", VS_C_MAT_BASE + 1u, "].wwww\n");
                                 tb_puts(&tb,
                                         "MUL TEMP[13].w, TEMP[13].wwww, TEMP[12].zzzz\n"
                                         "MUL TEMP[13].w, TEMP[13].wwww, TEMP[12].wwww\n"
                                         "MUL TEMP[13].w, TEMP[13].wwww, TEMP[11].xxxx\n");
-                                tb_reg(&tb, "MUL TEMP[13].xyz, CONST[", lb + 5u, "].xyzz, TEMP[13].wwww\n");
+                                tb_reg(&tb, "MUL TEMP[13].xyz, CONST[1][", lb + 5u, "].xyzz, TEMP[13].wwww\n");
                                 tb_puts(&tb, "MAD TEMP[5].xyz, TEMP[13].xyzz, TEMP[9].xyzz, TEMP[5].xyzz\n");
                             }
                         }
@@ -11725,17 +11996,17 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                             "MAD_SAT TEMP[12].x, TEMP[12].xxxx, IMM[0].zzzz, IMM[0].zzzz\n");
                 }
                 if (fog_mode == 1u) {
-                    tb_reg(&tb, "SUB TEMP[12].y, CONST[", VS_C_FOG, "].xxxx, TEMP[12].xxxx\n");
-                    tb_reg(&tb, "MUL_SAT TEMP[12].y, TEMP[12].yyyy, CONST[", VS_C_FOG, "].yyyy\n");
+                    tb_reg(&tb, "SUB TEMP[12].y, CONST[1][", VS_C_FOG, "].xxxx, TEMP[12].xxxx\n");
+                    tb_reg(&tb, "MUL_SAT TEMP[12].y, TEMP[12].yyyy, CONST[1][", VS_C_FOG, "].yyyy\n");
                 } else if (fog_mode == 2u) {
-                    tb_reg(&tb, "MUL TEMP[12].y, TEMP[12].xxxx, CONST[", VS_C_FOG, "].zzzz\n");
+                    tb_reg(&tb, "MUL TEMP[12].y, TEMP[12].xxxx, CONST[1][", VS_C_FOG, "].zzzz\n");
                     tb_puts(&tb,
                             "MIN TEMP[12].y, TEMP[12].yyyy, IMM[2].zzzz\n"
                             "MUL TEMP[12].y, TEMP[12].yyyy, IMM[1].wwww\n"
                             "EX2 TEMP[12].y, TEMP[12].yyyy\n"
                             "MOV_SAT TEMP[12].y, TEMP[12].yyyy\n");
                 } else {
-                    tb_reg(&tb, "MUL TEMP[12].y, TEMP[12].xxxx, CONST[", VS_C_FOG, "].zzzz\n");
+                    tb_reg(&tb, "MUL TEMP[12].y, TEMP[12].xxxx, CONST[1][", VS_C_FOG, "].zzzz\n");
                     tb_puts(&tb,
                             "MIN TEMP[12].y, TEMP[12].yyyy, IMM[2].zzzz\n"
                             "MUL TEMP[12].y, TEMP[12].yyyy, TEMP[12].yyyy\n"
@@ -11757,7 +12028,7 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                 if (L->has_psize) {
                     tb_reg(&tb, "MOV TEMP[12].x, IN[", L->psize_in, "].xxxx\n");
                 } else {
-                    tb_reg(&tb, "MOV TEMP[12].x, CONST[", VS_C_PTS_BASE + 0u, "].xxxx\n");
+                    tb_reg(&tb, "MOV TEMP[12].x, CONST[1][", VS_C_PTS_BASE + 0u, "].xxxx\n");
                 }
                 if (scale_en) {
                     tb_puts(&tb,
@@ -11765,17 +12036,17 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                             "MAX TEMP[12].z, TEMP[12].yyyy, IMM[1].yyyy\n"
                             "RSQ TEMP[12].w, TEMP[12].zzzz\n"
                             "MUL TEMP[12].z, TEMP[12].yyyy, TEMP[12].wwww\n");
-                    tb_reg(&tb, "MAD TEMP[12].w, CONST[", VS_C_PTS_BASE + 1u, "].yyyy, TEMP[12].zzzz, CONST[");
+                    tb_reg(&tb, "MAD TEMP[12].w, CONST[1][", VS_C_PTS_BASE + 1u, "].yyyy, TEMP[12].zzzz, CONST[1][");
                     tb_putu(&tb, VS_C_PTS_BASE + 1u); tb_puts(&tb, "].xxxx\n");
-                    tb_reg(&tb, "MAD TEMP[12].w, CONST[", VS_C_PTS_BASE + 1u, "].zzzz, TEMP[12].yyyy, TEMP[12].wwww\n");
+                    tb_reg(&tb, "MAD TEMP[12].w, CONST[1][", VS_C_PTS_BASE + 1u, "].zzzz, TEMP[12].yyyy, TEMP[12].wwww\n");
                     tb_puts(&tb,
                             "MAX TEMP[12].w, TEMP[12].wwww, IMM[1].yyyy\n"
                             "RSQ TEMP[12].w, TEMP[12].wwww\n"
                             "MUL TEMP[12].x, TEMP[12].xxxx, TEMP[12].wwww\n");
-                    tb_reg(&tb, "MUL TEMP[12].x, TEMP[12].xxxx, CONST[", VS_C_PTS_BASE + 0u, "].wwww\n");
+                    tb_reg(&tb, "MUL TEMP[12].x, TEMP[12].xxxx, CONST[1][", VS_C_PTS_BASE + 0u, "].wwww\n");
                 }
-                tb_reg(&tb, "MAX TEMP[12].x, TEMP[12].xxxx, CONST[", VS_C_PTS_BASE + 0u, "].yyyy\n");
-                tb_reg(&tb, "MIN TEMP[12].x, TEMP[12].xxxx, CONST[", VS_C_PTS_BASE + 0u, "].zzzz\n");
+                tb_reg(&tb, "MAX TEMP[12].x, TEMP[12].xxxx, CONST[1][", VS_C_PTS_BASE + 0u, "].yyyy\n");
+                tb_reg(&tb, "MIN TEMP[12].x, TEMP[12].xxxx, CONST[1][", VS_C_PTS_BASE + 0u, "].zzzz\n");
                 tb_reg(&tb, "MOV OUT[", next_out, "].x, TEMP[12].xxxx\n");
                 tb_puts(&tb,
                         "SLT TEMP[12].y, IMM[0].wwww, TEMP[12].xxxx\n"
@@ -12685,6 +12956,7 @@ static void sync_dx8_vs_ubo_consts(d3d_ctx_t *ctx, dx8_vs_t *vs) {
     cur_has_defs = (vs->def_consts != NULL) ? 1 : 0;
 
     if (ctx->vs8_consts_dirty || !ctx->bound_ubo_res ||
+        ctx->bound_ubo_owner != 2u ||
         need_bytes > ctx->bound_ubo_len ||
         (cur_has_defs && ctx->last_vs8_def_obj != vs) ||
         (!cur_has_defs && ctx->last_vs8_had_defs)) {
@@ -12744,6 +13016,7 @@ static void sync_dx8_vs_ubo_consts(d3d_ctx_t *ctx, dx8_vs_t *vs) {
         ctx->bound_ubo_res     = cur_ubo;
         ctx->bound_ubo_off     = ubo_off;
         ctx->bound_ubo_len     = need_bytes;
+        ctx->bound_ubo_owner   = 2u;
         ctx->vs8_consts_dirty  = 0;
         ctx->last_vs8_had_defs = (uint8_t)cur_has_defs;
         ctx->last_vs8_def_obj  = cur_has_defs ? vs : NULL;
@@ -13027,6 +13300,8 @@ static __attribute__((noinline)) void bind_dx8_prog_ps(d3d_ctx_t *ctx, dx8_ps_t 
             ctx->fs_const_valid      = want_valid;
             ctx->fs_const_uploaded_n = need_n;
         }
+        ctx->last_fs_has_bump = (uint8_t)has_bump;
+        ctx->last_fs_has_fog  = (uint8_t)has_fog_consts;
     }
 }
 
@@ -13098,8 +13373,13 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
         ctx->dirty |= CTX_DIRTY_TEX;
     }
 
+    if (!prog_vs && ctx->lights_list_dirty) {
+        ctx_rebuild_active_lights(ctx);
+    }
+
     if (ctx->vp_dirty) ctx->dirty |= prog_vs ? CTX_DIRTY_VS_PROG : CTX_DIRTY_FFP_VS_CONST;
-    if (!prog_vs && (ctx->vs_const_dirty || (!is_rhw && (ctx->mat_world0_dirty || ctx->mat_vp_dirty || ctx->mat_view_dirty)))) {
+    if (!prog_vs && (ctx->vs_const_dirty || ctx->bound_ubo_owner != 1u || !ctx->bound_ubo_res ||
+                     (!is_rhw && (ctx->mat_world0_dirty || ctx->mat_vp_dirty || ctx->mat_view_dirty)))) {
         ctx->dirty |= CTX_DIRTY_FFP_VS_CONST;
     }
     if (ctx->bound_zs_smask != ctx->cur_zs_smask) {
@@ -13108,13 +13388,19 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
     if (prog_vs && ctx->clip_state_dirty) {
         ctx->dirty |= CTX_DIRTY_VS_PROG;
     }
-    if (prog_vs && ctx->vs8_consts_dirty) {
+    if (prog_vs && (ctx->vs8_consts_dirty ||
+                    (prog_vs->info.max_const_used > 0u &&
+                     (ctx->bound_ubo_owner != 2u || !ctx->bound_ubo_res)))) {
         ctx->dirty |= CTX_DIRTY_VS_PROG_CONST;
     }
-    if (prog_ps && (ctx->ps8_consts_dirty || ctx->fs_bump_dirty || ctx->fs_fog_dirty)) {
+    if (prog_ps && (ctx->ps8_consts_dirty || ctx->fs_const_valid < 2 ||
+                    (ctx->last_fs_has_bump && ctx->fs_bump_dirty) ||
+                    (ctx->last_fs_has_fog && ctx->fs_fog_dirty))) {
         ctx->dirty |= CTX_DIRTY_PS_PROG;
     }
-    if (!prog_ps && (!ctx->fs_const_valid || ctx->fs_bump_dirty || ctx->fs_fog_dirty)) {
+    if (!prog_ps && (ctx->fs_const_valid != 1 ||
+                     (ctx->last_fs_has_bump && ctx->fs_bump_dirty) ||
+                     (ctx->last_fs_has_fog && ctx->fs_fog_dirty))) {
         ctx->dirty |= CTX_DIRTY_FFP_FS;
     }
 
@@ -13124,8 +13410,15 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
 
     if (ctx->dirty & CTX_DIRTY_TEX) {
         uint8_t tk_changed_mask = 0u;
+#ifdef VIOGPU_PROF
+        uint64_t ptx0 = prof_rdtsc();
+        g_prof.tex_bind++;
+#endif
         sync_and_bind_textures(ctx, tex_kind, &any_ck, &tex0_alpha, &bump_signed_modes,
                                (prog_ps != NULL) ? 1 : 0, tex_stage_mask);
+#ifdef VIOGPU_PROF
+        g_prof.tex_cyc += prof_rdtsc() - ptx0;
+#endif
         for (s = 0u; s < MAX_TEX_STAGES; s++) {
             if (ctx->last_tex_kind[s] != (uint8_t)tex_kind[s]) {
                 ctx->last_tex_kind[s] = (uint8_t)tex_kind[s];
@@ -13158,24 +13451,39 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
     }
 
     if (ctx->dirty & CTX_DIRTY_SAMP) {
+#ifdef VIOGPU_PROF
+        g_prof.samp_bind++;
+#endif
         bind_samplers_all(ctx, tex_kind, tex_stage_mask);
         ctx->dirty &= ~CTX_DIRTY_SAMP;
     }
     if (ctx->dirty & CTX_DIRTY_BLEND) {
+#ifdef VIOGPU_PROF
+        g_prof.blend_bind++;
+#endif
         bind_blend_state(ctx, any_ck);
         ctx->dirty &= ~CTX_DIRTY_BLEND;
     }
     if (ctx->dirty & CTX_DIRTY_DSA) {
+#ifdef VIOGPU_PROF
+        g_prof.dsa_bind++;
+#endif
         bind_dsa_state(ctx, any_ck);
         ctx->dirty &= ~CTX_DIRTY_DSA;
     }
     if (ctx->dirty & CTX_DIRTY_RS) {
+#ifdef VIOGPU_PROF
+        g_prof.rast_bind++;
+#endif
         bind_rs_state(ctx, is_rhw, (prog_vs != NULL) ? 1 : 0, is_pts, per_vtx_psize, sprite_en);
         ctx->dirty &= ~CTX_DIRTY_RS;
     }
 
     if (prog_vs) {
         if (ctx->dirty & (CTX_DIRTY_VS_PROG | CTX_DIRTY_VE)) {
+#ifdef VIOGPU_PROF
+            g_prof.vs_prog_bind++;
+#endif
             bind_dx8_prog_vs(ctx, prog_vs, &fs_fog_mode, &fs_fog_use_z);
             if (!prog_ps) {
                 for (s = 0u; s < MAX_TEX_STAGES; s++) {
@@ -13196,6 +13504,9 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
             ctx->dirty &= ~(CTX_DIRTY_VS_PROG | CTX_DIRTY_VS_PROG_CONST | CTX_DIRTY_VE);
         } else {
             if (ctx->dirty & CTX_DIRTY_VS_PROG_CONST) {
+#ifdef VIOGPU_PROF
+                g_prof.vs_ubo++;
+#endif
                 sync_dx8_vs_ubo_consts(ctx, prog_vs);
                 ctx->dirty &= ~CTX_DIRTY_VS_PROG_CONST;
             }
@@ -13218,9 +13529,16 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
             ctx->dirty &= ~CTX_DIRTY_VE;
         }
         if (ctx->dirty & CTX_DIRTY_FFP_VS) {
+#ifdef VIOGPU_PROF
+            uint64_t pvs0 = prof_rdtsc();
+            g_prof.ffp_vs_full++;
+#endif
             sync_viewport_vs_and_consts(ctx, L, tex_kind, per_vtx_psize, scale_en,
                                         (prog_ps != NULL) ? 1 : 0, ps_is_14,
                                         &proj_mask, &fs_fog_mode, &fs_fog_use_z);
+#ifdef VIOGPU_PROF
+            g_prof.ffp_vs_cyc += prof_rdtsc() - pvs0;
+#endif
             if (ctx->last_proj_mask != (uint8_t)proj_mask ||
                 ctx->last_fs_fog_mode != (uint8_t)fs_fog_mode ||
                 ctx->last_fs_fog_en != (uint8_t)fs_fog_use_z) {
@@ -13232,14 +13550,28 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
             ctx->dirty &= ~(CTX_DIRTY_FFP_VS | CTX_DIRTY_FFP_VS_CONST);
         } else if (ctx->dirty & CTX_DIRTY_FFP_VS_CONST) {
             if (ctx->ffp_vs_meta_valid) {
+#ifdef VIOGPU_PROF
+                uint64_t pvc0 = prof_rdtsc();
+                g_prof.ffp_vs_const++;
+#endif
                 sync_ffp_vs_consts_only(ctx);
+#ifdef VIOGPU_PROF
+                g_prof.ffp_vsc_cyc += prof_rdtsc() - pvc0;
+#endif
                 proj_mask    = (uint32_t)ctx->last_proj_mask;
                 fs_fog_mode  = (uint32_t)ctx->last_fs_fog_mode;
                 fs_fog_use_z = (uint32_t)ctx->last_fs_fog_en;
             } else {
+#ifdef VIOGPU_PROF
+                uint64_t pvs0 = prof_rdtsc();
+                g_prof.ffp_vs_full++;
+#endif
                 sync_viewport_vs_and_consts(ctx, L, tex_kind, per_vtx_psize, scale_en,
                                             (prog_ps != NULL) ? 1 : 0, ps_is_14,
                                             &proj_mask, &fs_fog_mode, &fs_fog_use_z);
+#ifdef VIOGPU_PROF
+                g_prof.ffp_vs_cyc += prof_rdtsc() - pvs0;
+#endif
                 if (ctx->last_proj_mask != (uint8_t)proj_mask ||
                     ctx->last_fs_fog_mode != (uint8_t)fs_fog_mode ||
                     ctx->last_fs_fog_en != (uint8_t)fs_fog_use_z) {
@@ -13259,13 +13591,23 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
 
     if (prog_ps) {
         if (ctx->dirty & CTX_DIRTY_PS_PROG) {
+#ifdef VIOGPU_PROF
+            g_prof.ps_prog++;
+#endif
             bind_dx8_prog_ps(ctx, prog_ps, tex_kind, bump_signed_modes, fs_fog_mode, fs_fog_use_z);
             ctx->dirty &= ~CTX_DIRTY_PS_PROG;
         }
     } else {
         if (ctx->dirty & CTX_DIRTY_FFP_FS) {
+#ifdef VIOGPU_PROF
+            uint64_t pfs0 = prof_rdtsc();
+            g_prof.ffp_fs++;
+#endif
             bind_fragment_shader(ctx, tex_kind, proj_mask, tex0_alpha, bump_signed_modes,
                                  fs_fog_mode, fs_fog_use_z);
+#ifdef VIOGPU_PROF
+            g_prof.ffp_fs_cyc += prof_rdtsc() - pfs0;
+#endif
             ctx->dirty &= ~CTX_DIRTY_FFP_FS;
         }
     }
@@ -13283,26 +13625,70 @@ static inline void bind_pipeline_for_draw(d3d_ctx_t *ctx, DWORD fvf, const fvf_l
     int is_pts     = (pipe_prim == PIPE_PRIM_POINTS) ? 1 : 0;
     int is_rhw     = (!prog_vs && L->is_rhw) ? 1 : 0;
     DWORD decl_hdl = decl_vs ? decl_vs->handle : 0u;
+    uint32_t allow_dirty = prog_vs ? CTX_DIRTY_VS_PROG_CONST : CTX_DIRTY_FFP_VS_CONST;
     if (__builtin_expect(
-            ((ctx->dirty & ~CTX_DIRTY_VS_PROG_CONST) | (uint32_t)ctx->fb_dirty |
-             (uint32_t)ctx->vp_dirty |
+            ((ctx->dirty & ~allow_dirty) | (uint32_t)ctx->fb_dirty |
+             (uint32_t)ctx->vp_dirty | (uint32_t)ctx->lights_list_dirty |
              (uint32_t)ctx->rt_needs_upload | (uint32_t)ctx->zs_needs_upload) == 0u &&
             ctx->cached_surf_gen == g_surf_gen &&
             ctx->cached_tex_mod_gen == g_tex_mod_gen &&
             !ctx->any_bound_sysmem_tex &&
+            ctx->bound_zs_smask == ctx->cur_zs_smask &&
             fvf == ctx->last_draw_fvf &&
             decl_hdl == ctx->last_draw_decl_hdl &&
             is_pts == ctx->last_draw_is_pts &&
             is_rhw == ctx->last_draw_is_rhw &&
             prog_vs == ctx->last_draw_prog_vs &&
-            ctx->cur_ps_obj == ctx->last_draw_prog_ps, 1)) {
-        if (ctx->dirty & CTX_DIRTY_VS_PROG_CONST) {
-            if (prog_vs) sync_dx8_vs_ubo_consts(ctx, prog_vs);
-            ctx->dirty = 0u;
+            ctx->cur_ps_obj == ctx->last_draw_prog_ps &&
+            !(ctx->last_fs_has_bump && ctx->fs_bump_dirty) &&
+            !(ctx->last_fs_has_fog && ctx->fs_fog_dirty) &&
+            (ctx->cur_ps_obj ? (ctx->fs_const_valid >= 2 && !ctx->ps8_consts_dirty) : (ctx->fs_const_valid == 1)), 1)) {
+        if (prog_vs) {
+            if (!ctx->clip_state_dirty) {
+                if ((ctx->dirty & CTX_DIRTY_VS_PROG_CONST) || ctx->vs8_consts_dirty ||
+                    (prog_vs->info.max_const_used > 0u &&
+                     (ctx->bound_ubo_owner != 2u || !ctx->bound_ubo_res))) {
+#ifdef VIOGPU_PROF
+                    g_prof.vs_ubo++;
+#endif
+                    sync_dx8_vs_ubo_consts(ctx, prog_vs);
+                    ctx->dirty = 0u;
+                }
+#ifdef VIOGPU_PROF
+                g_prof.bind_fast++;
+#endif
+                return;
+            }
+        } else if (ctx->ffp_vs_meta_valid) {
+            if ((ctx->dirty & CTX_DIRTY_FFP_VS_CONST) || ctx->vs_const_dirty ||
+                ctx->bound_ubo_owner != 1u || !ctx->bound_ubo_res ||
+                (!is_rhw && (ctx->mat_world0_dirty || ctx->mat_vp_dirty || ctx->mat_view_dirty))) {
+#ifdef VIOGPU_PROF
+                uint64_t pvc0 = prof_rdtsc();
+                g_prof.ffp_vs_const++;
+#endif
+                sync_ffp_vs_consts_only(ctx);
+#ifdef VIOGPU_PROF
+                g_prof.ffp_vsc_cyc += prof_rdtsc() - pvc0;
+#endif
+                ctx->dirty = 0u;
+            }
+#ifdef VIOGPU_PROF
+            g_prof.bind_fast++;
+#endif
+            return;
         }
-        return;
     }
+#ifdef VIOGPU_PROF
+    {
+        uint64_t pbs0 = prof_rdtsc();
+        g_prof.bind_slow++;
+        bind_pipeline_for_draw_slow(ctx, fvf, L, pipe_prim, prog_vs, decl_vs);
+        g_prof.bind_slow_cyc += prof_rdtsc() - pbs0;
+    }
+#else
     bind_pipeline_for_draw_slow(ctx, fvf, L, pipe_prim, prog_vs, decl_vs);
+#endif
 }
 
 /* [2.3] Mark active RT dirty after GPU color write (backbuffer vs 2D RTT vs cubemap face RTT) */
@@ -14342,10 +14728,16 @@ static void ctx_init_defaults(d3d_ctx_t *ctx) {
     ctx->fs_const_uploaded_n  = 0u;
     ctx->fs_bump_dirty        = 1;
     ctx->fs_fog_dirty         = 1;
+    ctx->last_fs_has_bump     = 0u;
+    ctx->last_fs_has_fog      = 0u;
     ctx->vs_const_dirty       = 1;
     ctx->vs_const_mode        = 0;
     ctx->vs_const_uploaded_n  = 0;
     ctx->num_active_lights    = 0;
+    ctx->prev_active_light_n  = 0;
+    ctx->prev_active_light_sig = 0u;
+    ctx->lights_list_dirty    = 0u;
+    ctx->bound_ubo_owner      = 0u;
     ctx->vp_is_rhw            = -1;
     ctx->legacy_modulate_alpha = 0;
     ctx->wrap_active_mask     = 0u;
@@ -15352,7 +15744,7 @@ static __attribute__((noinline)) void sb_apply_rs_special(d3d_ctx_t *ctx, DWORD 
 static inline void sb_apply_rs_live(d3d_ctx_t *ctx, DWORD t, DWORD v, LPDWORD lpdwRStates) {
     if (__builtin_expect(t < 256u, 1)) {
         uint16_t lut = g_rs_dirty_lut[t];
-        if (__builtin_expect(!(lut & RS_FLAG_LEGACY_TSS) && ctx->rs[t] == v, 0)) {
+        if (!(lut & RS_FLAG_LEGACY_TSS) && ctx->rs[t] == v) {
             if (lpdwRStates) lpdwRStates[t] = v;
             return;
         }
@@ -16966,6 +17358,11 @@ static __attribute__((noinline)) void dx8_exec_draw_primitive(
     dp2_vb_state_t dvbs;
     uint32_t buf_sz = 0u;
     WORD i;
+#ifdef VIOGPU_PROF
+    uint64_t pd0 = prof_rdtsc();
+    g_prof.draws_nonidx += cnt;
+    if (ctx->cur_vs_hdl & 1u) g_prof.draws_vs_prog += cnt;
+#endif
     if (ctx->cur_vs_hdl & 1u) {
         dx8_vs_t *vs = ctx->cur_vs_obj;
         if (!vs) return;
@@ -16974,6 +17371,9 @@ static __attribute__((noinline)) void dx8_exec_draw_primitive(
             if (!dx8_prim_to_pipe_and_vcount(dp[i].primType, dp[i].PrimitiveCount, &pipe_prim, &vcount)) continue;
             dx8_draw_streams_nonindexed(ctx, pd, vs, pipe_prim, dp[i].VStart, vcount, 0u);
         }
+#ifdef VIOGPU_PROF
+        g_prof.draw_non_cyc += prof_rdtsc() - pd0;
+#endif
         return;
     }
     if (!dx8_prepare_stream0(ctx, pd, &dvbs, &buf_sz, 0)) return;
@@ -16986,6 +17386,9 @@ static __attribute__((noinline)) void dx8_exec_draw_primitive(
         }
         draw_gpu_nonindexed(ctx, &dvbs, pipe_prim, dp[i].VStart, vcount);
     }
+#ifdef VIOGPU_PROF
+    g_prof.draw_non_cyc += prof_rdtsc() - pd0;
+#endif
 }
 
 static __attribute__((noinline)) void dx8_exec_draw_indexed_primitive(
@@ -16994,6 +17397,11 @@ static __attribute__((noinline)) void dx8_exec_draw_indexed_primitive(
     dp2_vb_state_t dvbs;
     uint32_t buf_sz = 0u;
     WORD i;
+#ifdef VIOGPU_PROF
+    uint64_t pd0 = prof_rdtsc();
+    g_prof.draws_idx += cnt;
+    if (ctx->cur_vs_hdl & 1u) g_prof.draws_vs_prog += cnt;
+#endif
     if (ctx->cur_vs_hdl & 1u) {
         dx8_vs_t *vs = ctx->cur_vs_obj;
         if (!vs) return;
@@ -17007,6 +17415,9 @@ static __attribute__((noinline)) void dx8_exec_draw_indexed_primitive(
                                      dip[i].MinIndex, dip[i].NumVertices,
                                      (uint32_t)start_idx_bytes64, icount);
         }
+#ifdef VIOGPU_PROF
+        g_prof.draw_idx_cyc += prof_rdtsc() - pd0;
+#endif
         return;
     }
     if (!dx8_prepare_stream0(ctx, pd, &dvbs, &buf_sz, 0)) return;
@@ -17020,6 +17431,9 @@ static __attribute__((noinline)) void dx8_exec_draw_indexed_primitive(
                          dip[i].MinIndex, dip[i].NumVertices,
                          (uint32_t)start_idx_bytes64, icount);
     }
+#ifdef VIOGPU_PROF
+    g_prof.draw_idx_cyc += prof_rdtsc() - pd0;
+#endif
 }
 
 static __attribute__((noinline)) void dx8_exec_clipped_trifan(
@@ -17076,6 +17490,9 @@ static __attribute__((noinline)) void dx8_exec_draw_primitive2(
     uint32_t orig_vb_res_id, orig_vb_off, orig_static_sz;
     WORD i;
     /* [Wave B] DRAWPRIMITIVE2 always delivers runtime-transformed TL FVF vertices in pd->dwVertexType */
+#ifdef VIOGPU_PROF
+    g_prof.draws_prim2 += cnt;
+#endif
     if (!dx8_prepare_stream0(ctx, pd, &dvbs, &buf_sz, 1)) return;
     orig_vbase     = dvbs.vbase;
     orig_is_static = dvbs.is_static;
@@ -17116,6 +17533,9 @@ static __attribute__((noinline)) void dx8_exec_draw_indexed_primitive2(
     uint32_t buf_sz = 0u;
     WORD i;
     /* [Wave B] DRAWINDEXEDPRIMITIVE2 always delivers runtime-transformed TL FVF vertices in pd->dwVertexType */
+#ifdef VIOGPU_PROF
+    g_prof.draws_prim2 += cnt;
+#endif
     if (!dx8_prepare_stream0(ctx, pd, &dvbs, &buf_sz, 1)) return;
     for (i = 0; i < cnt; i++) {
         uint32_t pipe_prim = 0u, icount = 0u;
@@ -17281,6 +17701,10 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
     dp2_vb_state_t vbs;
     int vbs_ready = 0;
     HRESULT hr = D3D_OK;
+#ifdef VIOGPU_PROF
+    uint64_t pdp2_0 = prof_rdtsc();
+    g_prof.dp2_calls++;
+#endif
 
     if (!ctx) {
         pd->ddrval = D3DHAL_CONTEXT_BAD;
@@ -17318,6 +17742,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
             const D3DHAL_DP2RENDERSTATE *rs = (const D3DHAL_DP2RENDERSTATE *)body;
             WORD i;
             DP2_NEED(need);
+#ifdef VIOGPU_PROF
+            g_prof.op_rs += cnt;
+#endif
             if (__builtin_expect(!ctx->rec_sb && !ctx->rec_sb_failed, 1)) {
                 LPDWORD rstates = pd->lpdwRStates;
                 for (i = 0; i < cnt; i++) {
@@ -17346,6 +17773,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
             const D3DHAL_DP2TEXTURESTAGESTATE *ts = (const D3DHAL_DP2TEXTURESTAGESTATE *)body;
             WORD i;
             DP2_NEED(need);
+#ifdef VIOGPU_PROF
+            g_prof.op_tss += cnt;
+#endif
             if (__builtin_expect(!ctx->rec_sb && !ctx->rec_sb_failed, 1)) {
                 for (i = 0; i < cnt; i++) {
                     WORD st = ts[i].wStage;
@@ -17467,6 +17897,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
 
         /* DX7/DX8 Hardware T&L Opcodes (World[0..15], View, Proj, Tex[0..7], Material, 64 Lights)! */
         case D3DDP2OP_SETTRANSFORM: {
+#ifdef VIOGPU_PROF
+            g_prof.op_xform += cnt;
+#endif
             uint32_t need = (uint32_t)cnt * (uint32_t)sizeof(D3DHAL_DP2SETTRANSFORM);
             const D3DHAL_DP2SETTRANSFORM *st = (const D3DHAL_DP2SETTRANSFORM *)body;
             WORD i;
@@ -17560,6 +17993,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
         }
 
         case D3DDP2OP_SETMATERIAL: {
+#ifdef VIOGPU_PROF
+            g_prof.op_mat += cnt;
+#endif
             uint32_t need = (uint32_t)cnt * (uint32_t)sizeof(D3DHAL_DP2SETMATERIAL);
             const D3DHAL_DP2SETMATERIAL *sm = (const D3DHAL_DP2SETMATERIAL *)body;
             DP2_NEED(need);
@@ -17588,6 +18024,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
         }
 
         case D3DDP2OP_SETLIGHT: {
+#ifdef VIOGPU_PROF
+            g_prof.op_light += cnt;
+#endif
             const uint8_t *p = body;
             WORD i;
             for (i = 0; i < cnt; i++) {
@@ -17659,7 +18098,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
         }
 
         case D3DDP2OP_CLEAR: {
-            uint32_t need = 16u + (uint32_t)(cnt ? cnt : 1u) * (uint32_t)sizeof(RECT);
+            /* Per WDK D3DHAL_DP2CLEAR spec: body is 16 bytes + cnt * sizeof(RECT).
+             * On D3DCREATE_PUREDEVICE, Clear(0, NULL, ...) emits cnt==0 with 0 RECTs (16 bytes total)! */
+            uint32_t need = 16u + (uint32_t)cnt * (uint32_t)sizeof(RECT);
             const D3DHAL_DP2CLEAR *cl = (const D3DHAL_DP2CLEAR *)body;
             DP2_NEED(need);
             ctx_do_clear(ctx, cl->dwFlags, cl->dwFillColor, cl->dvFillDepth,
@@ -18198,6 +18639,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
         }
 
         case MY_D3DDP2OP_SETVERTEXSHADERCONST: {
+#ifdef VIOGPU_PROF
+            g_prof.op_vsc += cnt;
+#endif
             const uint8_t *p = body;
             WORD i;
             if (__builtin_expect(!ctx->rec_sb && !ctx->rec_sb_failed, 1)) {
@@ -18252,6 +18696,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
         }
 
         case MY_D3DDP2OP_SETSTREAMSOURCE: {
+#ifdef VIOGPU_PROF
+            g_prof.op_stream += cnt;
+#endif
             uint32_t need = (uint32_t)cnt * (uint32_t)sizeof(MY_DP2SETSTREAMSOURCE);
             const MY_DP2SETSTREAMSOURCE *sss = (const MY_DP2SETSTREAMSOURCE *)body;
             WORD i;
@@ -18297,6 +18744,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
         }
 
         case MY_D3DDP2OP_SETINDICES: {
+#ifdef VIOGPU_PROF
+            g_prof.op_ib += cnt;
+#endif
             uint32_t need = (uint32_t)cnt * (uint32_t)sizeof(MY_DP2SETINDICES);
             const MY_DP2SETINDICES *si = (const MY_DP2SETINDICES *)body;
             WORD i;
@@ -18708,6 +19158,9 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
     }
 
 dp2_done:
+#ifdef VIOGPU_PROF
+    g_prof.dp2_cyc += prof_rdtsc() - pdp2_0;
+#endif
     pd->ddrval = hr;
     return DDHAL_DRIVER_HANDLED;
 
@@ -18915,6 +19368,7 @@ static void fill_d3dcaps8(MY_D3DCAPS8 *c) {
                                D3DDEVCAPS_DRAWPRIMTLVERTEX | D3DDEVCAPS_CANRENDERAFTERFLIP |
                                D3DDEVCAPS_DRAWPRIMITIVES2 | D3DDEVCAPS_DRAWPRIMITIVES2EX |
                                D3DDEVCAPS_HWTRANSFORMANDLIGHT | D3DDEVCAPS_HWRASTERIZATION |
+                               MY_D3DDEVCAPS_PUREDEVICE |
                                MY_D3DDEVCAPS_HWVERTEXBUFFER | MY_D3DDEVCAPS_HWINDEXBUFFER |
                                MY_D3DDEVCAPS_SUBVOLUMELOCK;
     c->PrimitiveMiscCaps     = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE |
