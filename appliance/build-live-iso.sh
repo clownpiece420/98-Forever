@@ -278,7 +278,7 @@ rm -rf /var/lib/apt/lists/*
 ssh-keygen -A
 
 systemctl disable smbd nmbd 2>/dev/null || true
-systemctl enable systemd-networkd systemd-resolved avahi-daemon iwd seatd ssh win98-appliance.service 2>/dev/null || true
+systemctl enable systemd-networkd systemd-resolved avahi-daemon iwd seatd ssh cirno-bios.service win98-appliance.service 2>/dev/null || true
 update-initramfs -u -k all
 CHROOT_EOF
 

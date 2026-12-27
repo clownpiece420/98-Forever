@@ -901,7 +901,14 @@ fi
 # Interactive ⑨-BIOS (CIRNO-9) POST & Pre-Boot CMOS Setup on bare-metal tty1.
 # Runs BEFORE resolving display/QEMU/audio so any F10 CMOS save takes effect immediately,
 # while re-applying GRUB cmdline overrides (nomodeset / win98.gl=off / LIVE_BOOT) afterward!
-if [[ "${WIN98_DRY_RUN}" != "1" && "${WIN98_SKIP_BIOS:-0}" != "1" && \
+# Skip duplicate cold-boot POST if early cirno-bios.service already ran for this boot
+# (Win98 Start -> Restart still runs POST normally once early-bios-consumed exists!).
+SKIP_EARLY_BIOS=0
+if [[ "${WIN98_FORCE_BIOS_MENU:-0}" != "1" && -f /run/cirno-bios.boot-done && ! -f "${RUN_DIR}/early-bios-consumed" ]]; then
+  touch "${RUN_DIR}/early-bios-consumed" 2>/dev/null || true
+  SKIP_EARLY_BIOS=1
+fi
+if [[ "${WIN98_DRY_RUN}" != "1" && "${WIN98_SKIP_BIOS:-0}" != "1" && "${SKIP_EARLY_BIOS}" != "1" && \
       "${WIN98_MODE}" != "headless" && -x /usr/local/bin/cirno-bios && -t 0 ]] && has_connected_monitor; then
   CONF_STAMP_BEFORE="$(stat -c '%Y:%i' "${CONF_FILE}" 2>/dev/null || echo none)"
   BIOS_ENTRY_FLAG="--post"

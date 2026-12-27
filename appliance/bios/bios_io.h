@@ -21,18 +21,27 @@ typedef struct {
     bios_io_mode_t   active_mode;
     int              fb_fd;
     uint8_t         *fb_map;
+    uint8_t         *fb_shadow;
     size_t           fb_map_len;
+    bool             fb_use_pwrite;
+    char             fb_id[16];
+    uint64_t         fb_rdev;
     bios_fb_target_t fb_target;
     bios_vga_fb_t   *vga_buf;
     int              tty_fd;
     int              tty_out_fd;
+    bool             owns_tty_fd;
     bool             owns_tty_out;
+    bool             kd_graphics;
+    bool             preserve_fb_on_close;
     bool             raw_active;
     bool             alt_screen;
     bool             eof;
 } bios_io_t;
 
 int        bios_io_open(bios_io_t *io, bios_io_mode_t req_mode, const char *fb_dev);
+int        bios_io_open_tty(bios_io_t *io, bios_io_mode_t req_mode,
+                            const char *fb_dev, const char *tty_path);
 void       bios_io_close(bios_io_t *io);
 void       bios_io_present(bios_io_t *io, const bios_grid_t *grid);
 bios_key_t bios_io_poll_key(bios_io_t *io, int timeout_ms);

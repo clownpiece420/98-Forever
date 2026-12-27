@@ -1,0 +1,21 @@
+[Unit]
+Description=CIRNO-9 (⑨-BIOS) Early Pre-Boot POST & CMOS Setup
+DefaultDependencies=no
+After=local-fs.target keyboard-setup.service
+Before=win98-appliance.service getty@tty1.service
+Conflicts=getty@tty1.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+TTYVHangup=no
+TTYReset=no
+TTYVTDisallocate=no
+ExecStart=/usr/local/bin/cirno-bios-boot
+
+[Install]
+WantedBy=multi-user.target

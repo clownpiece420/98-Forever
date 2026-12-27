@@ -338,11 +338,17 @@ bios_action_t bios_ui_tick(bios_state_t *st, uint32_t dt_ms) {
     } else {
         st->post_elapsed_ms += dt_ms;
     }
+    if (st->post_hold_boot) return BACT_NONE;
+    if (UINT32_MAX - st->post_ready_ms < dt_ms) {
+        st->post_ready_ms = UINT32_MAX;
+    } else {
+        st->post_ready_ms += dt_ms;
+    }
     if (st->post_wait_key) return BACT_NONE;
     uint32_t target_ms = (st->post_delay_sec <= 0)
                              ? 450u
                              : (uint32_t)st->post_delay_sec * 1000u;
-    if (st->post_elapsed_ms >= target_ms) {
+    if (st->post_ready_ms >= target_ms) {
         return BACT_BOOT;
     }
     return BACT_NONE;
@@ -360,9 +366,10 @@ static bios_action_t handle_key_post(bios_state_t *st, bios_key_t key) {
     case BKEY_ENTER:
     case BKEY_SPACE:
     case BKEY_ESC:
+        if (st->post_hold_boot) return BACT_NONE;
         return BACT_BOOT;
     default:
-        if (st->post_wait_key && key != BKEY_NONE) {
+        if (!st->post_hold_boot && st->post_wait_key && key != BKEY_NONE) {
             return BACT_BOOT;
         }
         return BACT_NONE;
@@ -906,6 +913,8 @@ static void render_post(const bios_state_t *st, bios_grid_t *g) {
     if (st->sys.stage3_ready) {
         snprintf(buf, sizeof(buf), "Stage-3 GPU Portal Ready (%.45s)", st->sys.gpu_name);
         grid_puts_n(g, 11, 1, 78, buf, VGA_LGRAY, VGA_BLACK);
+    } else if (st->post_hold_boot) {
+        grid_puts(g, 11, 1, "Stage-3 GPU Portal: Initializing Host GPU...", VGA_LGRAY, VGA_BLACK);
     } else {
         grid_puts(g, 11, 1, "Stage-2 2D Fallback Active", VGA_YELLOW, VGA_BLACK);
     }
@@ -914,6 +923,9 @@ static void render_post(const bios_state_t *st, bios_grid_t *g) {
     if (st->sys.golden_backup_ok) {
         grid_puts(g, 13, 1, blink ? "Baka-Proof Backup(R) On Guard_" : "Baka-Proof Backup(R) On Guard ",
                   VGA_LGRAY, VGA_BLACK);
+    } else if (st->post_hold_boot) {
+        grid_puts(g, 13, 1, blink ? "Baka-Proof Backup(R) Probing Storage_" : "Baka-Proof Backup(R) Probing Storage ",
+                  VGA_LGRAY, VGA_BLACK);
     } else {
         grid_puts(g, 13, 1, "Baka-Proof Backup(R) Standby (No Golden Image)", VGA_LGRAY, VGA_BLACK);
     }
@@ -921,10 +933,14 @@ static void render_post(const bios_state_t *st, bios_grid_t *g) {
     grid_puts(g, 23, 1, "Press ", VGA_LGRAY, VGA_BLACK);
     grid_puts(g, 23, 7, "DEL", VGA_WHITE, VGA_BLACK);
     grid_puts(g, 23, 10, " to enter SETUP", VGA_LGRAY, VGA_BLACK);
-    if (st->post_wait_key) {
+    if (st->post_entering_setup) {
+        grid_puts(g, 23, 56, "[Entering SETUP...]", VGA_LCYAN, VGA_BLACK);
+    } else if (st->post_hold_boot) {
+        grid_puts(g, 23, 47, "[Initializing Host Drivers...]", VGA_LGRAY, VGA_BLACK);
+    } else if (st->post_wait_key) {
         grid_puts(g, 23, 48, "[Press any key to boot Win98SE]", VGA_LGRAY, VGA_BLACK);
     } else if (st->post_delay_sec > 0) {
-        int rem = st->post_delay_sec - (int)(st->post_elapsed_ms / 1000u);
+        int rem = st->post_delay_sec - (int)(st->post_ready_ms / 1000u);
         if (rem < 0) rem = 0;
         snprintf(buf, sizeof(buf), "[Booting Win98SE in %ds...]", rem);
         grid_puts(g, 23, 52, buf, VGA_LGRAY, VGA_BLACK);

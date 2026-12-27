@@ -318,7 +318,10 @@ SUDOEOF
 
     # Keep system smbd disabled so our unprivileged localhost-only win98-smb-bridge owns SMB1
     systemctl disable smbd nmbd >/dev/null 2>&1 || true
-    systemctl enable seatd.service win98-appliance.service >/dev/null 2>&1 || true
+    systemctl enable seatd.service cirno-bios.service win98-appliance.service >/dev/null 2>&1 || true
+    if command -v update-initramfs >/dev/null 2>&1; then
+      update-initramfs -u >/dev/null 2>&1 || true
+    fi
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload >/dev/null 2>&1 || true
     fi
@@ -333,8 +336,8 @@ cat > "${PKG_ROOT}/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
-  systemctl stop win98-appliance.service >/dev/null 2>&1 || true
-  systemctl disable win98-appliance.service >/dev/null 2>&1 || true
+  systemctl stop win98-appliance.service cirno-bios.service >/dev/null 2>&1 || true
+  systemctl disable win98-appliance.service cirno-bios.service >/dev/null 2>&1 || true
 fi
 exit 0
 EOF

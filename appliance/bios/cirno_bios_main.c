@@ -7,6 +7,7 @@
  *   128+sig - Terminated by signal (SIGINT/SIGTERM/SIGHUP/SIGQUIT)
  *   1       - Error
  */
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "bios_backup.h"
@@ -24,19 +25,28 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-#define DEFAULT_CONF_PATH   "/etc/win98-appliance.conf"
-#define STAGED_PENDING_PATH "/run/win98-appliance/bios-pending.conf"
-#define BIOS_EXIT_BOOT      0
-#define BIOS_EXIT_SHELL     10
+#define DEFAULT_CONF_PATH    "/etc/win98-appliance.conf"
+#define STAGED_PENDING_PATH  "/run/win98-appliance/bios-pending.conf"
+#define EARLY_PID_PATH       "/run/cirno-bios-early.pid"
+#define EARLY_SETUP_FLAG     "/run/cirno-bios.enter-setup"
+#define BIOS_EXIT_BOOT       0
+#define BIOS_EXIT_SHELL      10
 
-static volatile sig_atomic_t g_got_signal = 0;
+static volatile sig_atomic_t g_got_signal  = 0;
+static volatile sig_atomic_t g_got_handoff = 0;
 
 static void on_term_sig(int sig) {
     g_got_signal = sig ? sig : SIGTERM;
+}
+
+static void on_handoff_sig(int sig) {
+    (void)sig;
+    g_got_handoff = 1;
 }
 
 static void install_signals(void) {
@@ -49,6 +59,13 @@ static void install_signals(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP,  &sa, NULL);
     sigaction(SIGQUIT, &sa, NULL);
+
+    struct sigaction sa_h;
+    memset(&sa_h, 0, sizeof(sa_h));
+    sa_h.sa_handler = on_handoff_sig;
+    sigemptyset(&sa_h.sa_mask);
+    sigaction(SIGUSR1, &sa_h, NULL);
+
     signal(SIGTSTP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
 }
@@ -130,9 +147,125 @@ static int persist_config(bios_config_t *cfg, const char *conf_path,
     return rc;
 }
 
+static void sleep_ms(int ms) {
+    struct timespec ts;
+    ts.tv_sec  = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+        if (g_got_signal || g_got_handoff) break;
+    }
+}
+
+static void write_pid_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%ld\n", (long)getpid());
+    if (n > 0) {
+        ssize_t wr = write(fd, buf, (size_t)n);
+        (void)wr;
+    }
+    close(fd);
+}
+
+static void remove_own_pid_file(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    long p = 0;
+    int ok = (fscanf(fp, "%ld", &p) == 1);
+    fclose(fp);
+    if (ok && p == (long)getpid()) {
+        (void)unlink(path);
+    }
+}
+
+static bool pid_is_cirno_bios(pid_t pid) {
+    if (pid <= 1 || pid == getpid()) return false;
+    char cpath[64];
+    snprintf(cpath, sizeof(cpath), "/proc/%ld/comm", (long)pid);
+    FILE *fp = fopen(cpath, "r");
+    if (!fp) return false;
+    char comm[32] = { 0 };
+    bool match = (fgets(comm, sizeof(comm), fp) != NULL &&
+                  strncmp(comm, "cirno-bios", 10) == 0);
+    fclose(fp);
+    return match;
+}
+
+static void handoff_stop_early_daemon(void) {
+    FILE *fp = fopen(EARLY_PID_PATH, "r");
+    if (!fp) return;
+    long p = 0;
+    int ok = (fscanf(fp, "%ld", &p) == 1);
+    fclose(fp);
+    if (!ok || p <= 1 || p == (long)getpid()) {
+        (void)unlink(EARLY_PID_PATH);
+        return;
+    }
+    pid_t pid = (pid_t)p;
+    if (!pid_is_cirno_bios(pid)) {
+        (void)unlink(EARLY_PID_PATH);
+        return;
+    }
+    /* SIGUSR1 = zero-flicker handoff (early process exits without clearing fb0 or KD_TEXT) */
+    (void)kill(pid, SIGUSR1);
+    for (int i = 0; i < 25; i++) {
+        if (kill(pid, 0) != 0 && errno == ESRCH) break;
+        sleep_ms(20);
+    }
+    if (kill(pid, 0) == 0 && pid_is_cirno_bios(pid)) {
+        (void)kill(pid, SIGTERM);
+        for (int i = 0; i < 15; i++) {
+            if (kill(pid, 0) != 0 && errno == ESRCH) break;
+            sleep_ms(20);
+        }
+    }
+    (void)unlink(EARLY_PID_PATH);
+}
+
+static void touch_flag_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static bool consume_flag_file(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        (void)unlink(path);
+        return true;
+    }
+    return false;
+}
+
+/* During --boot-handoff, wait for real DRM/GPU node (e.g. nvidia-drm) before starting
+ * the final POST countdown, capped at 10s so 2D-only / headless / VM hosts never stall. */
+static bool host_boot_gpu_ready(uint64_t elapsed_ms) {
+    if (access("/dev/dri/renderD128", F_OK) == 0) return true;
+    if (access("/dev/dri/renderD129", F_OK) == 0) return true;
+    if (elapsed_ms >= 10000ULL) return true;
+    if (elapsed_ms >= 1500ULL &&
+        access("/etc/modules-load.d/nvidia-drm.conf", F_OK) != 0 &&
+        access("/sys/module/nvidia", F_OK) != 0) {
+        FILE *fp = fopen("/etc/modules", "r");
+        bool has_nv = false;
+        if (fp) {
+            char line[128];
+            while (fgets(line, sizeof(line), fp)) {
+                if (strstr(line, "nvidia") != NULL && line[0] != '#') {
+                    has_nv = true;
+                    break;
+                }
+            }
+            fclose(fp);
+        }
+        if (!has_nv) return true;
+    }
+    return false;
+}
+
 static void print_usage(void) {
     fprintf(stderr,
-            "Usage: cirno-bios [--post | --menu] [--tui | --fb] [--conf PATH]\n"
+            "Usage: cirno-bios [--post | --menu | --early-boot | --boot-handoff] [--tui | --fb] [--conf PATH]\n"
             "       cirno-bios --apply-staged <file> [--conf PATH]\n"
             "       cirno-bios --check-conf [--conf PATH]\n"
             "       cirno-bios --dump-ppm <post|main|boot|cpu|video|input|audio|quirks|backup|media|health|logview|network> <out.ppm> [--conf PATH]\n");
@@ -142,6 +275,8 @@ int main(int argc, char **argv) {
     const char    *conf_path    = NULL;
     bios_io_mode_t io_mode      = BIO_MODE_AUTO;
     bool           start_post   = false;
+    bool           early_boot   = false;
+    bool           boot_handoff = false;
     bool           check_conf   = false;
     const char    *staged_path  = NULL;
     const char    *dump_screen  = NULL;
@@ -152,6 +287,14 @@ int main(int argc, char **argv) {
             start_post = true;
         } else if (strcmp(argv[i], "--menu") == 0) {
             start_post = false;
+        } else if (strcmp(argv[i], "--early-boot") == 0) {
+            early_boot = true;
+            start_post = true;
+            io_mode    = BIO_MODE_FB;
+        } else if (strcmp(argv[i], "--boot-handoff") == 0) {
+            boot_handoff = true;
+            start_post   = true;
+            io_mode      = BIO_MODE_FB;
         } else if (strcmp(argv[i], "--tui") == 0) {
             io_mode = BIO_MODE_TUI;
         } else if (strcmp(argv[i], "--fb") == 0) {
@@ -289,35 +432,84 @@ int main(int argc, char **argv) {
     install_signals();
 
     const char *fb_dev = getenv("WIN98_FB_DEV");
+    if (early_boot) {
+        /* Standard systemd/Plymouth convention: leading '@' in argv[0] tells
+         * systemd not to terminate our initramfs splash before --boot-handoff. */
+        if (argc > 0 && argv[0] && argv[0][0]) {
+            argv[0][0] = '@';
+        }
+        /* Wait briefly for efifb / simpledrm /dev/fb0 to register right after GRUB */
+        const char *dev = (fb_dev && fb_dev[0]) ? fb_dev : "/dev/fb0";
+        for (int i = 0; i < 50 && !g_got_signal && !g_got_handoff; i++) {
+            if (access(dev, R_OK | W_OK) == 0) break;
+            sleep_ms(50);
+        }
+        if (access(dev, R_OK | W_OK) != 0) {
+            return 0; /* Headless / no framebuffer -> exit quietly */
+        }
+    }
+
     bios_io_t io;
-    if (bios_io_open(&io, io_mode, fb_dev) != 0) {
+    const char *tty_override = early_boot ? "/dev/tty1" : NULL;
+    if (bios_io_open_tty(&io, io_mode, fb_dev, tty_override) != 0) {
+        if (early_boot) return 0;
+        if (boot_handoff) {
+            handoff_stop_early_daemon();
+            return 0;
+        }
         fprintf(stderr, "cirno-bios: failed to open display backend\n");
         return 1;
+    }
+
+    if (early_boot) {
+        write_pid_file(EARLY_PID_PATH);
+    } else if (boot_handoff) {
+        /* Now that we hold /dev/fb0 + KD_GRAPHICS on tty1, dismiss initramfs splash seamlessly */
+        handoff_stop_early_daemon();
+        if (consume_flag_file(EARLY_SETUP_FLAG)) {
+            start_post = false;
+        }
     }
 
     bios_state_t st;
     bios_ui_init(&st, &cfg, &sys, start_post);
     bios_ui_set_runtime(&st, &rt);
+    if (early_boot || (boot_handoff && start_post)) {
+        st.post_hold_boot = true;
+    }
 
     bios_grid_t grid, prev_grid;
     memset(&prev_grid, 0, sizeof(prev_grid));
     bool first_frame = true;
-    uint64_t last_ms  = mono_ms();
-    uint64_t last_probe_ms = last_ms;
+    uint64_t start_ms      = mono_ms();
+    uint64_t last_ms       = start_ms;
+    uint64_t last_probe_ms = start_ms;
     int exit_rc = BIOS_EXIT_BOOT;
 
-    while (!g_got_signal && !io.eof) {
-        /* Early-boot simpledrm -> real DRM mode-switch check on ALL screens & progressive POST probe */
+    while (!g_got_signal && !g_got_handoff && !io.eof) {
+        /* Early-boot efifb/simpledrm -> real DRM mode-switch check on ALL screens & progressive POST probe */
         uint64_t t_now = mono_ms();
+        if (early_boot && (t_now - start_ms) >= 60000ULL) {
+            /* 60s initramfs safety watchdog so rescue prompts are never obscured on rootfs failure */
+            break;
+        }
         if (t_now - last_probe_ms >= 250ULL) {
             last_probe_ms = t_now;
-            if (io.active_mode == BIO_MODE_FB && (!io.fb_map || st.screen == BSCR_POST)) {
+            if (io.active_mode == BIO_MODE_FB) {
                 if (bios_io_check_fb_reopen(&io, fb_dev)) {
                     first_frame = true;
                 }
             }
             if (st.screen == BSCR_POST) {
                 bios_sysinfo_probe(&st.sys, guest_ram_mb, disk_path, golden_path);
+                if (boot_handoff && st.post_hold_boot && host_boot_gpu_ready(t_now - start_ms)) {
+                    if (io.active_mode == BIO_MODE_FB && bios_io_check_fb_reopen(&io, fb_dev)) {
+                        first_frame = true;
+                    }
+                    bios_sysinfo_probe(&st.sys, guest_ram_mb, disk_path, golden_path);
+                    st.post_hold_boot = false;
+                    st.post_ready_ms  = 0u;
+                }
             }
         }
 
@@ -330,11 +522,20 @@ int main(int argc, char **argv) {
 
         int poll_ms = (st.screen == BSCR_POST) ? 40 : 120;
         bios_key_t key = bios_io_poll_key(&io, poll_ms);
-        if (g_got_signal || io.eof) break;
+        if (g_got_signal || g_got_handoff || io.eof) break;
 
         uint64_t now = mono_ms();
         uint32_t dt  = (now >= last_ms) ? (uint32_t)(now - last_ms) : 0u;
         last_ms = now;
+
+        if (early_boot) {
+            if (key == BKEY_DEL || key == BKEY_F2 || key == BKEY_F12) {
+                st.post_entering_setup = true;
+                touch_flag_file(EARLY_SETUP_FLAG);
+            }
+            (void)bios_ui_tick(&st, dt);
+            continue;
+        }
 
         bios_action_t act = BACT_NONE;
         if (key != BKEY_NONE) {
@@ -360,6 +561,13 @@ int main(int argc, char **argv) {
             }
             bios_ui_show_message(&st, "CMOS SAVE FAILED", err, true);
         }
+    }
+
+    if (early_boot) {
+        if (g_got_handoff) {
+            io.preserve_fb_on_close = true;
+        }
+        remove_own_pid_file(EARLY_PID_PATH);
     }
 
     bios_io_close(&io);

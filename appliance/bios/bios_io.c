@@ -1,6 +1,8 @@
 /*
- * bios_io.c - Direct /dev/fb0 framebuffer + ANSI UTF-8 TUI + raw termios keyboard
+ * bios_io.c - Direct /dev/fb0 framebuffer (pwrite + mmap fallback), KD_GRAPHICS,
+ *             ANSI UTF-8 TUI, and raw termios keyboard
  */
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "bios_io.h"
@@ -9,6 +11,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/fb.h>
+#include <linux/kd.h>
 #include <linux/vt.h>
 #include <poll.h>
 #include <signal.h>
@@ -17,15 +20,18 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
 static struct termios g_saved_tio;
-static int            g_saved_tty_fd  = -1;
-static int            g_saved_out_fd  = STDOUT_FILENO;
+static int            g_saved_tty_fd   = -1;
+static int            g_saved_out_fd   = STDOUT_FILENO;
+static int            g_saved_kd_fd    = -1;
 static bool           g_have_saved_tio = false;
 static bool           g_in_alt_screen  = false;
 static bool           g_cursor_hidden  = false;
+static bool           g_kd_graphics    = false;
 
 static void write_all_fd(int fd, const char *buf, size_t len) {
     size_t off = 0;
@@ -40,6 +46,11 @@ static void write_all_fd(int fd, const char *buf, size_t len) {
 }
 
 static void restore_tty_atexit(void) {
+    if (g_kd_graphics && g_saved_kd_fd >= 0) {
+        (void)ioctl(g_saved_kd_fd, KDSETMODE, KD_TEXT);
+        g_kd_graphics = false;
+        g_saved_kd_fd = -1;
+    }
     int out_fd = (g_saved_out_fd >= 0) ? g_saved_out_fd : STDOUT_FILENO;
     if (g_in_alt_screen) {
         const char *rst = "\x1b[0m\x1b[?25h\x1b[?1049l";
@@ -57,7 +68,20 @@ static void restore_tty_atexit(void) {
     }
 }
 
-static void resolve_tty_out(bios_io_t *io) {
+static void resolve_tty_out(bios_io_t *io, const char *tty_path) {
+    if (tty_path && tty_path[0]) {
+        int fd = open(tty_path, O_RDWR | O_NOCTTY | O_CLOEXEC);
+        if (fd >= 0) {
+            io->tty_fd       = fd;
+            io->tty_out_fd   = fd;
+            io->owns_tty_fd  = true;
+            io->owns_tty_out = false;
+            g_saved_out_fd   = fd;
+            return;
+        }
+    }
+    io->tty_fd      = STDIN_FILENO;
+    io->owns_tty_fd = false;
     if (isatty(STDOUT_FILENO)) {
         io->tty_out_fd   = STDOUT_FILENO;
         io->owns_tty_out = false;
@@ -87,8 +111,7 @@ static bool is_linux_vt_console(int fd) {
 }
 
 static void enable_raw_tty(bios_io_t *io) {
-    io->tty_fd = STDIN_FILENO;
-    if (!isatty(io->tty_fd)) return;
+    if (io->tty_fd < 0 || !isatty(io->tty_fd)) return;
     if (tcgetattr(io->tty_fd, &g_saved_tio) != 0) return;
     g_saved_tty_fd   = io->tty_fd;
     g_have_saved_tio = true;
@@ -104,10 +127,31 @@ static void enable_raw_tty(bios_io_t *io) {
     }
 }
 
+static int pwrite_all_fb(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t wr = pwrite(fd, buf + off, len - off, (off_t)off);
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (wr == 0) return -EIO;
+        off += (size_t)wr;
+    }
+    return 0;
+}
+
 static int try_open_fb(bios_io_t *io, const char *fb_dev) {
     const char *dev = (fb_dev && fb_dev[0]) ? fb_dev : "/dev/fb0";
     int fd = open(dev, O_RDWR | O_CLOEXEC);
     if (fd < 0) return -errno;
+
+    struct stat fst;
+    if (fstat(fd, &fst) != 0) {
+        int e = errno ? errno : EIO;
+        close(fd);
+        return -e;
+    }
 
     struct fb_var_screeninfo vinfo;
     struct fb_fix_screeninfo finfo;
@@ -136,7 +180,7 @@ static int try_open_fb(bios_io_t *io, const char *fb_dev) {
         close(fd);
         return -EINVAL;
     }
-    /* Reject geometries whose framebuffer exceeds smem_len (prevents OOB mmap writes!) */
+    /* Reject geometries whose framebuffer exceeds smem_len (prevents OOB writes!) */
     if ((size_t)finfo.line_length > SIZE_MAX / (size_t)vinfo.yres) {
         close(fd);
         return -EINVAL;
@@ -147,17 +191,26 @@ static int try_open_fb(bios_io_t *io, const char *fb_dev) {
         return -EINVAL;
     }
 
+    /* Best-effort unblank so sleeping/blanked consoles wake immediately */
+    (void)ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
+
+    uint8_t *shadow = calloc(1, map_len);
+    if (!shadow) {
+        close(fd);
+        return -ENOMEM;
+    }
+
+    /* Optional mmap fallback if pwrite() is unsupported on an exotic fb driver */
     uint8_t *map = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
-        int e = errno;
-        close(fd);
-        return -e;
+        map = NULL;
     }
 
     if (!io->vga_buf) {
         io->vga_buf = calloc(1, sizeof(*io->vga_buf));
         if (!io->vga_buf) {
-            munmap(map, map_len);
+            if (map) munmap(map, map_len);
+            free(shadow);
             close(fd);
             return -ENOMEM;
         }
@@ -165,8 +218,12 @@ static int try_open_fb(bios_io_t *io, const char *fb_dev) {
 
     io->fb_fd                  = fd;
     io->fb_map                 = map;
+    io->fb_shadow              = shadow;
     io->fb_map_len             = map_len;
-    io->fb_target.base         = map;
+    io->fb_use_pwrite          = true;
+    io->fb_rdev                = (uint64_t)fst.st_rdev;
+    memcpy(io->fb_id, finfo.id, sizeof(io->fb_id));
+    io->fb_target.base         = shadow;
     io->fb_target.width        = (int)vinfo.xres;
     io->fb_target.height       = (int)vinfo.yres;
     io->fb_target.stride_bytes = (int)finfo.line_length;
@@ -179,31 +236,50 @@ static int try_open_fb(bios_io_t *io, const char *fb_dev) {
 }
 
 static void release_fb_mapping(bios_io_t *io, bool clear_fb) {
-    if (io->fb_map && io->fb_map != MAP_FAILED) {
-        if (clear_fb) memset(io->fb_map, 0, io->fb_map_len);
-        munmap(io->fb_map, io->fb_map_len);
-        io->fb_map     = NULL;
-        io->fb_map_len = 0;
+    if (clear_fb && io->fb_shadow && io->fb_map_len > 0) {
+        memset(io->fb_shadow, 0, io->fb_map_len);
+        if (io->fb_fd >= 0 && io->fb_use_pwrite) {
+            if (pwrite_all_fb(io->fb_fd, io->fb_shadow, io->fb_map_len) != 0 && io->fb_map) {
+                memcpy(io->fb_map, io->fb_shadow, io->fb_map_len);
+            }
+        } else if (io->fb_map) {
+            memcpy(io->fb_map, io->fb_shadow, io->fb_map_len);
+        }
     }
+    if (io->fb_map) {
+        munmap(io->fb_map, io->fb_map_len);
+        io->fb_map = NULL;
+    }
+    if (io->fb_shadow) {
+        free(io->fb_shadow);
+        io->fb_shadow = NULL;
+    }
+    io->fb_map_len = 0;
     if (io->fb_fd >= 0) {
         close(io->fb_fd);
         io->fb_fd = -1;
     }
     io->fb_target.base = NULL;
+    memset(io->fb_id, 0, sizeof(io->fb_id));
+    io->fb_rdev = 0;
 }
 
 bool bios_io_check_fb_reopen(bios_io_t *io, const char *fb_dev) {
     if (!io || io->active_mode != BIO_MODE_FB) return false;
+    const char *dev = (fb_dev && fb_dev[0]) ? fb_dev : "/dev/fb0";
 
-    bool had_map = (io->fb_map != NULL);
-    bool need_reopen = (io->fb_fd < 0 || !had_map);
+    bool had_fb = (io->fb_shadow != NULL && io->fb_fd >= 0);
+    bool need_reopen = !had_fb;
     if (!need_reopen) {
+        struct stat st;
         struct fb_var_screeninfo vinfo;
         struct fb_fix_screeninfo finfo;
-        if (ioctl(io->fb_fd, FBIOGET_VSCREENINFO, &vinfo) != 0 ||
+        if (stat(dev, &st) != 0 || (uint64_t)st.st_rdev != io->fb_rdev ||
+            ioctl(io->fb_fd, FBIOGET_VSCREENINFO, &vinfo) != 0 ||
             ioctl(io->fb_fd, FBIOGET_FSCREENINFO, &finfo) != 0) {
             need_reopen = true;
-        } else if ((int)vinfo.xres != io->fb_target.width ||
+        } else if (memcmp(finfo.id, io->fb_id, sizeof(io->fb_id)) != 0 ||
+                   (int)vinfo.xres != io->fb_target.width ||
                    (int)vinfo.yres != io->fb_target.height ||
                    (int)finfo.line_length != io->fb_target.stride_bytes ||
                    (int)vinfo.bits_per_pixel != io->fb_target.bpp ||
@@ -220,7 +296,7 @@ bool bios_io_check_fb_reopen(bios_io_t *io, const char *fb_dev) {
         return true;
     }
     /* Transitioned from active /dev/fb0 -> unavailable during DRM handoff: clear VT & force ANSI repaint */
-    if (had_map && io->tty_out_fd >= 0) {
+    if (had_fb && !io->kd_graphics && io->tty_out_fd >= 0) {
         const char *clr = "\x1b[2J\x1b[H";
         write_all_fd(io->tty_out_fd, clr, strlen(clr));
         return true;
@@ -228,18 +304,19 @@ bool bios_io_check_fb_reopen(bios_io_t *io, const char *fb_dev) {
     return false;
 }
 
-int bios_io_open(bios_io_t *io, bios_io_mode_t req_mode, const char *fb_dev) {
+int bios_io_open_tty(bios_io_t *io, bios_io_mode_t req_mode,
+                     const char *fb_dev, const char *tty_path) {
     memset(io, 0, sizeof(*io));
     io->fb_fd      = -1;
     io->tty_fd     = STDIN_FILENO;
     io->tty_out_fd = STDOUT_FILENO;
-    resolve_tty_out(io);
+    resolve_tty_out(io, tty_path);
 
     bool want_fb = false;
     if (req_mode == BIO_MODE_FB) {
         want_fb = true;
     } else if (req_mode == BIO_MODE_AUTO) {
-        if (is_linux_vt_console(io->tty_out_fd) || is_linux_vt_console(STDIN_FILENO)) {
+        if (is_linux_vt_console(io->tty_out_fd) || is_linux_vt_console(io->tty_fd)) {
             want_fb = true;
         }
     }
@@ -247,9 +324,21 @@ int bios_io_open(bios_io_t *io, bios_io_mode_t req_mode, const char *fb_dev) {
     if (want_fb) {
         if (try_open_fb(io, fb_dev) == 0) {
             enable_raw_tty(io);
-            const char *hide = "\x1b[?25l";
-            write_all_fd(io->tty_out_fd, hide, strlen(hide));
-            g_cursor_hidden = true;
+            int vt_fd = (io->tty_out_fd >= 0 && is_linux_vt_console(io->tty_out_fd))
+                            ? io->tty_out_fd
+                            : ((io->tty_fd >= 0 && is_linux_vt_console(io->tty_fd)) ? io->tty_fd : -1);
+            if (vt_fd >= 0) {
+                /* Lock VT into KD_GRAPHICS so kernel fbcon/systemd text never overwrites /dev/fb0 */
+                if (ioctl(vt_fd, KDSETMODE, KD_GRAPHICS) == 0) {
+                    io->kd_graphics = true;
+                    g_kd_graphics   = true;
+                    g_saved_kd_fd   = vt_fd;
+                } else {
+                    const char *hide = "\x1b[?25l";
+                    write_all_fd(vt_fd, hide, strlen(hide));
+                    g_cursor_hidden = true;
+                }
+            }
             return 0;
         }
         if (req_mode == BIO_MODE_FB) {
@@ -258,6 +347,11 @@ int bios_io_open(bios_io_t *io, bios_io_mode_t req_mode, const char *fb_dev) {
                 io->tty_out_fd   = -1;
                 io->owns_tty_out = false;
                 g_saved_out_fd   = STDOUT_FILENO;
+            }
+            if (io->owns_tty_fd && io->tty_fd >= 0) {
+                close(io->tty_fd);
+                io->tty_fd      = -1;
+                io->owns_tty_fd = false;
             }
             return -EIO;
         }
@@ -273,24 +367,56 @@ int bios_io_open(bios_io_t *io, bios_io_mode_t req_mode, const char *fb_dev) {
     return 0;
 }
 
+int bios_io_open(bios_io_t *io, bios_io_mode_t req_mode, const char *fb_dev) {
+    return bios_io_open_tty(io, req_mode, fb_dev, NULL);
+}
+
 void bios_io_close(bios_io_t *io) {
     if (!io) return;
-    release_fb_mapping(io, true);
+    bool preserve = io->preserve_fb_on_close;
+    release_fb_mapping(io, !preserve);
     free(io->vga_buf);
     io->vga_buf = NULL;
 
-    if (io->active_mode == BIO_MODE_FB && io->tty_out_fd >= 0) {
-        const char *clr = "\x1b[2J\x1b[H\x1b[?25h";
-        write_all_fd(io->tty_out_fd, clr, strlen(clr));
-        g_cursor_hidden = false;
+    if (preserve) {
+        /* Zero-flicker handoff: leave KD_GRAPHICS & framebuffer intact for next owner */
+        g_kd_graphics = false;
+        g_saved_kd_fd = -1;
+        io->kd_graphics = false;
+        if (g_have_saved_tio && g_saved_tty_fd >= 0) {
+            (void)tcsetattr(g_saved_tty_fd, TCSANOW, &g_saved_tio);
+            g_have_saved_tio = false;
+        }
+    } else {
+        if (io->kd_graphics && g_saved_kd_fd >= 0) {
+            (void)ioctl(g_saved_kd_fd, KDSETMODE, KD_TEXT);
+            io->kd_graphics = false;
+            g_kd_graphics   = false;
+            g_saved_kd_fd   = -1;
+        }
+        if (io->active_mode == BIO_MODE_FB && io->tty_out_fd >= 0) {
+            const char *clr = "\x1b[2J\x1b[H\x1b[?25h";
+            write_all_fd(io->tty_out_fd, clr, strlen(clr));
+            g_cursor_hidden = false;
+        }
+        restore_tty_atexit();
     }
-    restore_tty_atexit();
 
     if (io->owns_tty_out && io->tty_out_fd >= 0) {
         close(io->tty_out_fd);
         io->tty_out_fd   = -1;
         io->owns_tty_out = false;
         g_saved_out_fd   = STDOUT_FILENO;
+    }
+    if (io->owns_tty_fd && io->tty_fd >= 0) {
+        if (io->tty_out_fd == io->tty_fd) {
+            io->tty_out_fd = -1;
+            g_saved_out_fd = STDOUT_FILENO;
+        }
+        close(io->tty_fd);
+        io->tty_fd      = -1;
+        io->owns_tty_fd = false;
+        g_saved_tty_fd  = -1;
     }
 }
 
@@ -377,10 +503,22 @@ static void present_ansi(int out_fd, const bios_grid_t *grid) {
 
 void bios_io_present(bios_io_t *io, const bios_grid_t *grid) {
     if (!io || !grid) return;
-    if (io->active_mode == BIO_MODE_FB && io->vga_buf && io->fb_map) {
+    if (io->active_mode == BIO_MODE_FB && io->vga_buf && io->fb_shadow && io->fb_fd >= 0) {
         bios_vga_rasterize(grid, io->vga_buf);
         bios_vga_present_to_target(io->vga_buf, &io->fb_target);
-    } else {
+        /* pwrite() triggers drm_fb_helper_sys_write -> drm_fb_helper_damage_area
+         * synchronously on nvidia-drmdrmfb / simpledrm / i915 / amdgpu! */
+        if (io->fb_use_pwrite) {
+            if (pwrite_all_fb(io->fb_fd, io->fb_shadow, io->fb_map_len) != 0) {
+                io->fb_use_pwrite = false;
+                if (io->fb_map) {
+                    memcpy(io->fb_map, io->fb_shadow, io->fb_map_len);
+                }
+            }
+        } else if (io->fb_map) {
+            memcpy(io->fb_map, io->fb_shadow, io->fb_map_len);
+        }
+    } else if (!io->kd_graphics) {
         present_ansi(io->tty_out_fd >= 0 ? io->tty_out_fd : STDOUT_FILENO, grid);
     }
 }

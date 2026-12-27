@@ -1,0 +1,76 @@
+#!/bin/bash
+# /usr/local/bin/cirno-bios-boot - Early systemd wrapper for CIRNO-9 (⑨-BIOS) handoff
+set -euo pipefail
+
+CONF="/etc/win98-appliance.conf"
+
+# Safely read specific KEY=VAL strings from CONF without executing shell syntax as root
+read_conf_var() {
+  local key="$1" def="$2" val=""
+  if [[ -r "${CONF}" ]]; then
+    val="$(awk -v k="${key}" '
+      /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+      {
+        line = $0
+        sub(/^[[:space:]]*(export[[:space:]]+)?/, "", line)
+        if (index(line, k "=") == 1) {
+          v = substr(line, length(k) + 2)
+          sub(/[[:space:]]+$/, "", v)
+          if (substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") {
+            v = substr(v, 2, length(v) - 2)
+          } else if (substr(v, 1, 1) == "\x27" && substr(v, length(v), 1) == "\x27") {
+            v = substr(v, 2, length(v) - 2)
+          }
+          val = v
+        }
+      }
+      END { if (val != "") print val }
+    ' "${CONF}" 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${val:-${def}}"
+}
+
+stop_early_splash_if_any() {
+  local pid=""
+  if [[ -r /run/cirno-bios-early.pid ]]; then
+    pid="$(tr -dc '0-9' < /run/cirno-bios-early.pid 2>/dev/null || true)"
+    if [[ -n "${pid}" && -r "/proc/${pid}/comm" ]] && grep -q "^cirno-bios" "/proc/${pid}/comm" 2>/dev/null; then
+      kill -TERM "${pid}" 2>/dev/null || true
+    fi
+    rm -f /run/cirno-bios-early.pid 2>/dev/null || true
+  fi
+}
+
+CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
+if grep -qwE 'win98\.mode=headless|win98\.nobios=1|single|emergency|rescue' <<< "${CMDLINE}"; then
+  stop_early_splash_if_any
+  exit 0
+fi
+
+MODE="$(read_conf_var WIN98_MODE auto)"
+if [[ "${MODE}" == "headless" ]]; then
+  stop_early_splash_if_any
+  exit 0
+fi
+
+if [[ ! -x /usr/local/bin/cirno-bios || ! -e /dev/fb0 ]]; then
+  stop_early_splash_if_any
+  exit 0
+fi
+
+DISK="$(read_conf_var WIN98_DISK_IMAGE /var/lib/win98-disks/win98.qcow2)"
+GOLDEN="$(read_conf_var WIN98_GOLDEN_IMAGE /var/lib/win98-disks/win98-golden.qcow2.bak)"
+LOG_DIR="$(read_conf_var WIN98_LOG_DIR /var/log/win98-appliance)"
+
+rc=0
+WIN98_DISK_IMAGE="${DISK}" WIN98_GOLDEN_IMAGE="${GOLDEN}" WIN98_LOG_DIR="${LOG_DIR}" \
+  /usr/local/bin/cirno-bios --boot-handoff --conf "${CONF}" </dev/tty1 >/dev/tty1 2>&1 || rc=$?
+
+if [[ "${rc}" -eq 10 ]]; then
+  /bin/bash -l </dev/tty1 >/dev/tty1 2>&1 || /bin/sh </dev/tty1 >/dev/tty1 2>&1 || true
+fi
+
+# Mark cold-boot POST complete so win98-session does not re-run POST immediately on cold boot
+# (Win98 Start -> Restart still runs POST normally!)
+touch /run/cirno-bios.boot-done 2>/dev/null || true
+exit 0

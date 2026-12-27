@@ -127,10 +127,14 @@ else
   echo "       or place an existing disk at /var/lib/win98-disks/win98.qcow2 before starting."
 fi
 
-echo "=== Enabling systemd Appliance Service ==="
+echo "=== Enabling systemd Appliance & Early CIRNO-9 BIOS Services ==="
 systemctl daemon-reload
 systemctl enable seatd.service 2>/dev/null || true
+systemctl enable cirno-bios.service 2>/dev/null || true
 systemctl enable win98-appliance.service
+if command -v update-initramfs >/dev/null 2>&1; then
+  update-initramfs -u || true
+fi
 
 echo ""
 echo "======================================================================"

@@ -165,8 +165,11 @@ typedef struct {
 
     /* POST animation & timer */
     uint32_t           post_elapsed_ms;
+    uint32_t           post_ready_ms;   /* Elapsed ms since host drivers became ready */
     int                post_delay_sec;  /* 0=immediate, >0=seconds, -1=wait for keypress */
     bool               post_wait_key;
+    bool               post_hold_boot;       /* Hold POST while initramfs/host GPU initializes */
+    bool               post_entering_setup;  /* Visual "[Entering SETUP...]" ack during early boot */
 
     /* Main menu 2-column cursor: col 0 (0..5) | col 1 (0..7) */
     int                main_col;

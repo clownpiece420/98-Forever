@@ -1,0 +1,24 @@
+#!/bin/sh
+# /etc/initramfs-tools/scripts/init-top/cirno-bios
+# Starts CIRNO-9 (⑨-BIOS) POST immediately after GRUB on efifb/simpledrm /dev/fb0.
+
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+  prereqs) prereqs; exit 0 ;;
+esac
+
+CMDLINE=""
+[ -r /proc/cmdline ] && CMDLINE="$(cat /proc/cmdline)"
+for opt in $CMDLINE; do
+  case "$opt" in
+    win98.mode=headless|win98.nobios=1|single|S|emergency|rescue|break|break=*|init=/bin/*)
+      exit 0
+      ;;
+  esac
+done
+
+if [ -x /bin/cirno-bios ]; then
+  /bin/cirno-bios --early-boot --conf /etc/win98-appliance.conf </dev/null >/dev/null 2>&1 &
+fi
+exit 0

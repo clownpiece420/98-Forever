@@ -1343,6 +1343,60 @@ static int run_qemu_img_e2e(const char *dir) {
     return 0;
 }
 
+/* ==================== 25. Early-Boot POST Hold, Entering SETUP & Ready Countdown ==================== */
+static void test_early_boot_post_hold_and_entering_setup(void) {
+    bios_config_t cfg;
+    bios_config_init_defaults(&cfg);
+    bios_sysinfo_t sys;
+    memset(&sys, 0, sizeof(sys));
+    sys.guest_ram_kb = 3072 * 1024;
+    sys.host_ram_kb  = 32768 * 1024;
+
+    bios_state_t st;
+    bios_ui_init(&st, &cfg, &sys, true);
+    st.post_hold_boot = true;
+
+    /* While post_hold_boot is true, tick must NEVER auto-boot and Enter/Space must not skip */
+    for (int i = 0; i < 20; i++) {
+        CHECK(bios_ui_tick(&st, 500u) == BACT_NONE);
+    }
+    CHECK(st.post_elapsed_ms == 10000u && st.post_ready_ms == 0u);
+    CHECK(bios_ui_handle_key(&st, BKEY_ENTER) == BACT_NONE);
+    CHECK(bios_ui_handle_key(&st, BKEY_SPACE) == BACT_NONE);
+
+    /* Render must show Initializing Host Drivers & GPU initializing line */
+    bios_grid_t g;
+    bios_ui_render(&st, &g);
+    char row11[BIOS_COLS + 1], row23[BIOS_COLS + 1];
+    for (int c = 0; c < BIOS_COLS; c++) {
+        row11[c] = (char)g.cells[11][c].ch;
+        row23[c] = (char)g.cells[23][c].ch;
+    }
+    row11[BIOS_COLS] = '\0';
+    row23[BIOS_COLS] = '\0';
+    CHECK(strstr(row11, "Initializing Host GPU") != NULL);
+    CHECK(strstr(row23, "Initializing Host Drivers") != NULL);
+
+    /* DEL ack during early-boot renders [Entering SETUP...] */
+    st.post_entering_setup = true;
+    bios_ui_render(&st, &g);
+    for (int c = 0; c < BIOS_COLS; c++) row23[c] = (char)g.cells[23][c].ch;
+    row23[BIOS_COLS] = '\0';
+    CHECK(strstr(row23, "[Entering SETUP...]") != NULL);
+    st.post_entering_setup = false;
+
+    /* Once host becomes ready, countdown runs full post_delay_sec (default 2s) independently of post_elapsed_ms */
+    st.post_hold_boot = false;
+    st.post_ready_ms  = 0u;
+    CHECK(bios_ui_tick(&st, 1000u) == BACT_NONE);
+    CHECK(bios_ui_tick(&st, 900u) == BACT_NONE);
+    CHECK(bios_ui_tick(&st, 200u) == BACT_BOOT);
+
+    /* And Enter immediately skips once post_hold_boot is false */
+    st.post_ready_ms = 0u;
+    CHECK(bios_ui_handle_key(&st, BKEY_ENTER) == BACT_BOOT);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--qemu-img-e2e") == 0) {
         return run_qemu_img_e2e(argv[2]);
@@ -1373,6 +1427,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_media_picker_ui_and_scanner);
     RUN_TEST(test_network_screen_and_cpu_topology_render);
     RUN_TEST(test_io_extended_keys);
+    RUN_TEST(test_early_boot_post_hold_and_entering_setup);
     printf("Result: %d/%d tests passed\n", g_tests_run - g_tests_failed, g_tests_run);
     return g_tests_failed == 0 ? 0 : 1;
 }

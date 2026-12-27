@@ -285,7 +285,7 @@ GRUB_SERIAL_COMMAND="serial --speed=115200 --unit=0 --word=8 --parity=no --stop=
 GRUBCFG
 
 systemctl disable smbd nmbd 2>/dev/null || true
-systemctl enable systemd-networkd systemd-resolved avahi-daemon iwd seatd ssh win98-appliance.service 2>/dev/null || true
+systemctl enable systemd-networkd systemd-resolved avahi-daemon iwd seatd ssh cirno-bios.service win98-appliance.service 2>/dev/null || true
 CHROOT_EOF
 
 if [[ -n "${SSH_PUBKEY}" ]]; then
