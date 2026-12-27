@@ -1364,36 +1364,53 @@ static void test_early_boot_post_hold_and_entering_setup(void) {
     CHECK(bios_ui_handle_key(&st, BKEY_ENTER) == BACT_NONE);
     CHECK(bios_ui_handle_key(&st, BKEY_SPACE) == BACT_NONE);
 
-    /* Render must show Initializing Host Drivers & GPU initializing line */
+    /* Render must show WAIT for VirtIO & Stage-3 GPU while host drivers are still loading */
     bios_grid_t g;
     bios_ui_render(&st, &g);
-    char row11[BIOS_COLS + 1], row23[BIOS_COLS + 1];
+    char row10[BIOS_COLS + 1], row11[BIOS_COLS + 1], row23[BIOS_COLS + 1];
     for (int c = 0; c < BIOS_COLS; c++) {
+        row10[c] = (char)g.cells[10][c].ch;
         row11[c] = (char)g.cells[11][c].ch;
         row23[c] = (char)g.cells[23][c].ch;
     }
+    row10[BIOS_COLS] = '\0';
     row11[BIOS_COLS] = '\0';
     row23[BIOS_COLS] = '\0';
-    CHECK(strstr(row11, "Initializing Host GPU") != NULL);
+    CHECK(strstr(row10, "VirtIO Driver Stack... WAIT") != NULL);
+    CHECK(strstr(row10, "WARN") == NULL);
+    CHECK(strstr(row11, "Stage-3 GPU Portal") != NULL && strstr(row11, "WAIT") != NULL);
     CHECK(strstr(row23, "Initializing Host Drivers") != NULL);
 
-    /* DEL ack during early-boot renders [Entering SETUP...] */
-    st.post_entering_setup = true;
+    /* Pressing DEL while post_hold_boot is true queues Setup instead of entering prematurely */
+    CHECK(bios_ui_handle_key(&st, BKEY_DEL) == BACT_NONE);
+    CHECK(st.screen == BSCR_POST && st.post_entering_setup);
     bios_ui_render(&st, &g);
     for (int c = 0; c < BIOS_COLS; c++) row23[c] = (char)g.cells[23][c].ch;
     row23[BIOS_COLS] = '\0';
     CHECK(strstr(row23, "[Entering SETUP...]") != NULL);
     st.post_entering_setup = false;
 
-    /* Once host becomes ready, countdown runs full post_delay_sec (default 2s) independently of post_elapsed_ms */
+    /* Once host becomes ready, WAIT resolves to real status and countdown runs full post_delay_sec */
     st.post_hold_boot = false;
     st.post_ready_ms  = 0u;
+    bios_ui_render(&st, &g);
+    for (int c = 0; c < BIOS_COLS; c++) {
+        row10[c] = (char)g.cells[10][c].ch;
+        row11[c] = (char)g.cells[11][c].ch;
+    }
+    row10[BIOS_COLS] = '\0';
+    row11[BIOS_COLS] = '\0';
+    CHECK(strstr(row10, "WARN (No KVM / TCG)") != NULL);
+    CHECK(strstr(row11, "Stage-2 2D Fallback Active") != NULL);
     CHECK(bios_ui_tick(&st, 1000u) == BACT_NONE);
     CHECK(bios_ui_tick(&st, 900u) == BACT_NONE);
     CHECK(bios_ui_tick(&st, 200u) == BACT_BOOT);
 
-    /* And Enter immediately skips once post_hold_boot is false */
+    /* DEL now enters BSCR_MAIN immediately once post_hold_boot is false */
     st.post_ready_ms = 0u;
+    CHECK(bios_ui_handle_key(&st, BKEY_DEL) == BACT_NONE);
+    CHECK(st.screen == BSCR_MAIN);
+    st.screen = BSCR_POST;
     CHECK(bios_ui_handle_key(&st, BKEY_ENTER) == BACT_BOOT);
 }
 

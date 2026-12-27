@@ -359,6 +359,11 @@ static bios_action_t handle_key_post(bios_state_t *st, bios_key_t key) {
     case BKEY_DEL:
     case BKEY_F2:
     case BKEY_F12:
+        if (st->post_hold_boot) {
+            /* Queue Setup until host GPU/network/storage finish loading (no mid-Setup flash!) */
+            st->post_entering_setup = true;
+            return BACT_NONE;
+        }
         st->screen   = BSCR_MAIN;
         st->main_col = 0;
         st->main_row = 0;
@@ -904,6 +909,8 @@ static void render_post(const bios_state_t *st, bios_grid_t *g) {
         grid_puts(g, 10, 35, "WARN (Setup Phase 1)", VGA_YELLOW, VGA_BLACK);
     } else if (st->sys.setup_phase == 2) {
         grid_puts(g, 10, 35, "WARN (Setup Phase 2)", VGA_YELLOW, VGA_BLACK);
+    } else if (!st->sys.kvm_ok && st->post_hold_boot) {
+        grid_puts(g, 10, 35, "WAIT", VGA_YELLOW, VGA_BLACK);
     } else if (!st->sys.kvm_ok) {
         grid_puts(g, 10, 35, "WARN (No KVM / TCG)", VGA_YELLOW, VGA_BLACK);
     } else {
@@ -914,7 +921,8 @@ static void render_post(const bios_state_t *st, bios_grid_t *g) {
         snprintf(buf, sizeof(buf), "Stage-3 GPU Portal Ready (%.45s)", st->sys.gpu_name);
         grid_puts_n(g, 11, 1, 78, buf, VGA_LGRAY, VGA_BLACK);
     } else if (st->post_hold_boot) {
-        grid_puts(g, 11, 1, "Stage-3 GPU Portal: Initializing Host GPU...", VGA_LGRAY, VGA_BLACK);
+        grid_puts(g, 11, 1, "Initialize Stage-3 GPU Portal...  ", VGA_LGRAY, VGA_BLACK);
+        grid_puts(g, 11, 35, "WAIT", VGA_YELLOW, VGA_BLACK);
     } else {
         grid_puts(g, 11, 1, "Stage-2 2D Fallback Active", VGA_YELLOW, VGA_BLACK);
     }

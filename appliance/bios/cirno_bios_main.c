@@ -452,13 +452,14 @@ int main(int argc, char **argv) {
         }
     }
 
+    bool queued_setup = false;
     if (boot_handoff) {
         /* Stop initramfs --early-boot FIRST (with SIGUSR1 so it preserves /dev/fb0 & KD_GRAPHICS
          * for zero flicker, while restoring clean canonical termios BEFORE we open & configure
          * raw mode on /dev/tty1 — eliminating the termios clobber race!). */
         handoff_stop_early_daemon();
         if (consume_flag_file(EARLY_SETUP_FLAG)) {
-            start_post = false;
+            queued_setup = true;
         }
     }
 
@@ -478,11 +479,25 @@ int main(int argc, char **argv) {
         write_pid_file(EARLY_PID_PATH);
     }
 
+    /* Re-probe fresh host telemetry right before rendering (all drivers/network/SSH now up!) */
+    bool gpu_ready_now = (!early_boot && (!boot_handoff || host_boot_gpu_ready(0)));
+    if (boot_handoff) {
+        bios_sysinfo_probe(&sys, guest_ram_mb, disk_path, golden_path);
+        if (queued_setup && gpu_ready_now) {
+            start_post = false;
+        }
+    }
+
     bios_state_t st;
     bios_ui_init(&st, &cfg, &sys, start_post);
     bios_ui_set_runtime(&st, &rt);
-    if (early_boot || (boot_handoff && start_post)) {
+    if (early_boot) {
         st.post_hold_boot = true;
+    } else if (boot_handoff && start_post) {
+        /* Skip duplicate memory count-up animation since --early-boot already played it */
+        st.post_elapsed_ms     = 500u;
+        st.post_hold_boot      = !gpu_ready_now;
+        st.post_entering_setup = queued_setup;
     }
 
     bios_grid_t grid, prev_grid;
@@ -517,6 +532,12 @@ int main(int argc, char **argv) {
                     bios_sysinfo_probe(&st.sys, guest_ram_mb, disk_path, golden_path);
                     st.post_hold_boot = false;
                     st.post_ready_ms  = 0u;
+                    if (st.post_entering_setup) {
+                        st.post_entering_setup = false;
+                        st.screen   = BSCR_MAIN;
+                        st.main_col = 0;
+                        st.main_row = 0;
+                    }
                 }
             }
         }
