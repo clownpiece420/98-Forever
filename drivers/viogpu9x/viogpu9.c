@@ -3711,7 +3711,7 @@ static void viogpu_shutdown(void) {
     dbg_str(" s3d_sub="); dbg_dec(g_gpu.s3d_async_submits);
     dbg_str(" s3d_pres="); dbg_dec(g_gpu.s3d_async_presents);
     dbg_str(" s3d_0wait="); dbg_dec(g_gpu.s3d_zero_wait_hits);
-    dbg_str(" cleaning resources & resetting VirtIO-GPU\r\n");
+    dbg_str(" cleaning resources (deferring PCI reset)\r\n");
 
     /* Quiesce timer & block any new async 2D kicks before waiting/teardown */
     viogpu_cancel_flush_timer();
@@ -3735,10 +3735,16 @@ static void viogpu_shutdown(void) {
         vpicd_ForceDefaultBehavior(h);
     }
     viogpu_cleanup_all_resources();
-    if (g_gpu.common_cfg) {
-        g_gpu.common_cfg->device_status = 0u;
-        cpu_mb();
-    }
+    /*
+     * Do NOT write common_cfg->device_status = 0 during SYSTEM_EXIT!
+     * On QEMU 10.0 with `-display dbus,gl=on`, a guest MMIO write to
+     * device_status=0 invokes virtio_gpu_gl_reset() on the KVM vCPU thread
+     * (no EGL context bound), leaving placeholder surface->texture == 0 and
+     * tripping `ui/dbus-listener.c:511: dbus_scanout_texture: Assertion 'tex_id' failed`.
+     * All contexts, resources, cursor, scanout, and IRQs are already cleanly
+     * quiesced above via virtqueue commands (executed on QEMU's main GL thread),
+     * and QEMU performs a safe main-thread reset on VM poweroff/reboot.
+     */
     if (g_gpu.pal8)        { free_shared_pages((u32)g_gpu.pal8);   g_gpu.pal8 = 0; }
     if (g_gpu.lut565)      { free_shared_pages((u32)g_gpu.lut565); g_gpu.lut565 = 0; }
     if (g_gpu.dd_vram_lin) { free_shared_pages(g_gpu.dd_vram_lin); g_gpu.dd_vram_lin = 0; g_gpu.dd_vram_size = 0; }

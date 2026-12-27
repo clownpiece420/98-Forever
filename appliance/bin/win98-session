@@ -611,6 +611,7 @@ exit "${RC}"
 XSETUPEOF
         chmod +x "${RUN_DIR}/xinitrc"
         rm -f "${RUN_DIR}/qemu.rc"
+        trap - ERR
         set +e
         if [[ "${WIN98_DEBUG}" == "1" ]]; then
           WIN98_RC_FILE="${RUN_DIR}/qemu.rc" xinit "${RUN_DIR}/xinitrc" "${SETUP_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp 2>&1 | tee -a "${WIN98_LOG_DIR}/xorg-setup.log"
@@ -622,6 +623,7 @@ XSETUPEOF
         [[ -r "${RUN_DIR}/qemu.rc" ]] && SETUP_RC="$(cat "${RUN_DIR}/qemu.rc" 2>/dev/null || echo "${SETUP_RC}")"
         rm -f "${RUN_DIR}/qemu.rc"
         set -e
+        trap 'on_unexpected_err ${LINENO}' ERR
       else
         SETUP_VNC_DISP="$(( WIN98_VNC_PORT - 5900 ))"
         SETUP_ARGS+=(-display none -vnc "${SETUP_LAN_IP}:${SETUP_VNC_DISP}")
@@ -632,10 +634,12 @@ XSETUPEOF
           NOVNC_PID=$!
           log "Headless Win98 Setup Phase ${SETUP_PHASE} viewer: http://${SETUP_LAN_IP}:${WIN98_NOVNC_PORT}/vnc.html"
         fi
+        trap - ERR
         set +e
         "${SETUP_ARGS[@]}" 2>&1 | tee -a "${WIN98_LOG_DIR}/xorg-setup.log"
         SETUP_RC=${PIPESTATUS[0]}
         set -e
+        trap 'on_unexpected_err ${LINENO}' ERR
         [[ -n "${NOVNC_PID}" ]] && kill "${NOVNC_PID}" 2>/dev/null || true
       fi
 
@@ -905,6 +909,7 @@ if [[ "${WIN98_DRY_RUN}" != "1" && "${WIN98_SKIP_BIOS:-0}" != "1" && \
     BIOS_ENTRY_FLAG="--menu"
     unset WIN98_FORCE_BIOS_MENU
   fi
+  trap - ERR
   set +e
   if [[ -w /dev/tty ]]; then
     WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE}" WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE}" WIN98_LOG_DIR="${WIN98_LOG_DIR}" \
@@ -916,9 +921,10 @@ if [[ "${WIN98_DRY_RUN}" != "1" && "${WIN98_SKIP_BIOS:-0}" != "1" && \
     BIOS_RC=$?
   fi
   set -e
+  trap 'on_unexpected_err ${LINENO}' ERR
   if [[ "${BIOS_RC}" -eq 10 ]]; then
     log "CIRNO-9 BIOS requested Drop to Linux Shell"
-    trap - EXIT INT TERM
+    trap - EXIT INT TERM ERR
     if [[ -w /dev/tty ]]; then
       exec /bin/bash -l </dev/tty >/dev/tty 2>&1 || exec /bin/sh </dev/tty >/dev/tty 2>&1
     else
@@ -1824,6 +1830,7 @@ build_qemu_args "${USE_VIRGL_GL}" "${USE_STAGE3}"
 start_qmp_event_watcher
 start_cpu_pinner
 
+trap - ERR
 set +e
 T_START="$(date +%s)"
 if [[ "${EFFECTIVE_MODE}" == "kiosk" ]]; then
@@ -1873,6 +1880,7 @@ else
   QEMU_RC=$?
 fi
 set -e
+trap 'on_unexpected_err ${LINENO}' ERR
 
 EXIT_REASON=""
 if [[ -n "${QMP_WATCH_PID}" ]]; then
