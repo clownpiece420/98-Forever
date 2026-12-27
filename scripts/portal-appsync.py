@@ -1344,47 +1344,52 @@ def main() -> int:
         os.path.join(WIN98_HOME, ".portal-resync-needed"),
     ]))
     handled_unlinked: dict[str, tuple[int, int]] = {}
+    last_guest_check = 0.0
     while True:
-        if os.path.isdir(os.path.join(WIN98_C, "WINDOWS", "Desktop")):
-            snap = desktop_snapshot_hash()
-            # Reconcile on first boot/reconnect, .desktop change, Baka-Proof Golden Restore flag,
-            # or if golden restore wiped manifest/shims
-            manifest_ok = os.path.isfile(os.path.join(WIN98_C, "TOOLS", "ICONS", "appsync-manifest.json"))
-            apps_dir_ok = os.path.isdir(os.path.join(WIN98_C, "TOOLS", "APPS"))
-            active_flags: list[tuple[str, tuple[int, int]]] = []
-            for fp in resync_flags:
-                try:
-                    st = os.lstat(fp)
-                    if not os.path.isfile(fp) or os.path.islink(fp):
-                        continue
-                    sig = (st.st_ino, st.st_mtime_ns)
-                    if handled_unlinked.get(fp) != sig:
-                        active_flags.append((fp, sig))
-                except OSError:
-                    handled_unlinked.pop(fp, None)
-            flag_hit = bool(active_flags)
-            if (not synced_once) or (snap != last_snap) or (not manifest_ok) or (not apps_dir_ok) or flag_hit:
-                if sync_once(renderer, verbose=True, force=flag_hit):
-                    last_snap = snap
-                    synced_once = True
-                    last_assoc_snap = time.time()
-                    for fp, sig in active_flags:
-                        try:
-                            os.unlink(fp)
-                            handled_unlinked.pop(fp, None)
-                        except OSError as e:
-                            sys.stderr.write(f"[portal-appsync] WARN: could not remove {fp}: {e}\n")
-                            handled_unlinked[fp] = sig
-            elif time.time() - last_assoc_snap >= 30.0:
-                live = reg_assoc_list_apps()
-                if live is not None and not live:
-                    # Registry-only rollback (e.g., scanreg /restore) -> re-sync immediately!
-                    synced_once = False
-                elif live is not None:
-                    snapshot_linux_assocs_to_host()
-                last_assoc_snap = time.time()
-        else:
-            synced_once = False
+        # Pure host-side checks (0 guest FUSE/TCP RPCs when already synced!)
+        snap = desktop_snapshot_hash()
+        active_flags: list[tuple[str, tuple[int, int]]] = []
+        for fp in resync_flags:
+            try:
+                st = os.lstat(fp)
+                if not os.path.isfile(fp) or os.path.islink(fp):
+                    continue
+                sig = (st.st_ino, st.st_mtime_ns)
+                if handled_unlinked.get(fp) != sig:
+                    active_flags.append((fp, sig))
+            except OSError:
+                handled_unlinked.pop(fp, None)
+        flag_hit = bool(active_flags)
+
+        now_ts = time.time()
+        need_guest_probe = (not synced_once) or (snap != last_snap) or flag_hit or ((now_ts - last_guest_check) >= 60.0)
+        if need_guest_probe:
+            last_guest_check = now_ts
+            if os.path.isdir(os.path.join(WIN98_C, "WINDOWS", "Desktop")):
+                manifest_ok = os.path.isfile(os.path.join(WIN98_C, "TOOLS", "ICONS", "appsync-manifest.json"))
+                apps_dir_ok = os.path.isdir(os.path.join(WIN98_C, "TOOLS", "APPS"))
+                if (not synced_once) or (snap != last_snap) or (not manifest_ok) or (not apps_dir_ok) or flag_hit:
+                    if sync_once(renderer, verbose=True, force=flag_hit):
+                        last_snap = snap
+                        synced_once = True
+                        last_assoc_snap = time.time()
+                        for fp, sig in active_flags:
+                            try:
+                                os.unlink(fp)
+                                handled_unlinked.pop(fp, None)
+                            except OSError as e:
+                                sys.stderr.write(f"[portal-appsync] WARN: could not remove {fp}: {e}\n")
+                                handled_unlinked[fp] = sig
+                elif now_ts - last_assoc_snap >= 60.0:
+                    live = reg_assoc_list_apps()
+                    if live is not None and not live:
+                        # Registry-only rollback (e.g., scanreg /restore) -> re-sync immediately!
+                        synced_once = False
+                    elif live is not None:
+                        snapshot_linux_assocs_to_host()
+                    last_assoc_snap = now_ts
+            else:
+                synced_once = False
         time.sleep(3.0)
 
 

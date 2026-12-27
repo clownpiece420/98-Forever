@@ -489,13 +489,14 @@ class AudioSyncBridge:
             return
         last_poll = time.monotonic()
         while not g_stop:
-            self.drain_guest_cmds()
+            did_cmd = self.drain_guest_cmds()
             now = time.monotonic()
-            # Refresh PipeWire -> Win98 every 0.5s (skip while Win98 slider is actively moving)
-            if now - last_poll >= 0.5 and (now - self.last_guest_cmd_ts) >= 0.35:
+            # Refresh PipeWire -> Win98 every 3.0s (avoids 2 Hz pw-dump fork hitches during 3D!)
+            if now - last_poll >= 3.0 and (now - self.last_guest_cmd_ts) >= 0.5:
                 self.refresh_from_pipewire(initial=False)
                 last_poll = now
-            time.sleep(0.025)
+            # Tight 25 ms polling only while guest volume slider is active; 60 ms idle
+            time.sleep(0.025 if (did_cmd or (now - self.last_guest_cmd_ts) < 2.0) else 0.060)
 
 def main():
     ap = argparse.ArgumentParser()

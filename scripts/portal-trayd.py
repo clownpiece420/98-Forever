@@ -761,7 +761,30 @@ class HostAudioBackend:
 class HostUsbBackend:
     HID_SKIP_CLASSES = ("Hub", "Keyboard", "Mouse", "Linux Foundation")
 
-    def query_devices(self) -> tuple[list[dict], list[dict]]:
+    def __init__(self):
+        self._last_sysfs_sig = None
+        self._cached_result = ([], [])
+
+    @staticmethod
+    def _usb_sysfs_sig() -> tuple:
+        devs = []
+        try:
+            for d in sorted(glob.glob("/sys/bus/usb/devices/*")):
+                vp = os.path.join(d, "idVendor")
+                pp = os.path.join(d, "idProduct")
+                if os.path.isfile(vp) and os.path.isfile(pp):
+                    try:
+                        devs.append((os.path.basename(d), open(vp).read().strip(), open(pp).read().strip()))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return tuple(devs)
+
+    def query_devices(self, force: bool = True) -> tuple[list[dict], list[dict]]:
+        sig = self._usb_sysfs_sig()
+        if not force and self._last_sysfs_sig is not None and sig == self._last_sysfs_sig:
+            return self._cached_result
         attached = []
         if os.path.exists(QMP_SOCK):
             try:
@@ -801,6 +824,8 @@ class HostUsbBackend:
                 if any(a["qmp_id"] == qmp_id for a in attached):
                     continue
                 pluggable.append({"vid": vid, "pid": pid, "qmp_id": qmp_id, "label": (desc or f"{vid}:{pid}")[:48]})
+        self._last_sysfs_sig = sig
+        self._cached_result = (attached, pluggable)
         return attached, pluggable
 
     def qmp_exec(self, payload: dict) -> tuple[bool, str]:
@@ -828,6 +853,8 @@ class HostSysMonBackend:
         self._prev_idle = 0
         self.cpu_model = self._read_cpu_model()
         self.gpu_model = self._read_gpu_model()
+        self._cached_gpu = (self.gpu_model, 0, 0, 0, 0, 0)
+        self._gpu_sampled_once = False
 
     @staticmethod
     def _read_cpu_model() -> str:
@@ -969,16 +996,22 @@ class HostSysMonBackend:
         procs.sort(key=lambda r: (-r["is_portal"], -r["mem_mb"], -r["cpu_x10"]))
         return len(portals), procs[:32]
 
-    def query(self, lan_ip: str) -> dict:
+    def query(self, lan_ip: str, detailed: bool = True) -> dict:
         cpu_x10 = self._sample_cpu_pct_x10()
         rused, rtot = self._sample_mem_mb()
-        gname, gpct, vused, vtot, gtemp, gpow = self._sample_gpu()
+        if detailed or not self._gpu_sampled_once:
+            self._cached_gpu = self._sample_gpu()
+            self._gpu_sampled_once = True
+        gname, gpct, vused, vtot, gtemp, gpow = self._cached_gpu
         uptime = 0
         try:
             uptime = int(float(open("/proc/uptime").read().split()[0]))
         except Exception:
             pass
-        pcount, procs = self._sample_portals_and_procs()
+        if detailed:
+            pcount, procs = self._sample_portals_and_procs()
+        else:
+            pcount, procs = 0, []
         return {
             "cpu_pct_x10": cpu_x10,
             "gpu_pct": gpct,
@@ -1404,10 +1437,13 @@ class PortalTrayDaemon:
     # -------------------------------------------------------------------------
     def host_poll_loop(self) -> None:
         tick = 0
+        last_cpu_bucket = -1
         while True:
             try:
-                # 1) Network & Wi-Fi icon (every 4s)
-                if tick % 2 == 0:
+                sysmon_open = (time.time() < self.sysmon_open_until)
+
+                # 1) Network & Wi-Fi icon (on boot, then every 12s to avoid subprocess churn)
+                if tick % 4 == 0:
                     st = self.net.query_state()
                     if st["eth_ip"]:
                         self.last_lan_ip = st["eth_ip"]
@@ -1439,8 +1475,8 @@ class PortalTrayDaemon:
                     self.net.last_wifi_connected = st["wifi_connected"]
                     self.net.last_wifi_ssid = st["wifi_ssid"]
 
-                # 2) Audio Output Switcher icon (every 4s)
-                if tick % 2 == 0:
+                # 2) Audio Output Switcher icon (on boot, then every 12s)
+                if tick % 4 == 0:
                     sinks, muted = self.audio.query_sinks()
                     if sinks:
                         def_s = next((s for s in sinks if s["is_default"]), sinks[0])
@@ -1452,9 +1488,9 @@ class PortalTrayDaemon:
                             self.renderer.render_svg(svg_audio_switcher_icon(muted), 16),
                         )
 
-                # 3) USB Hot-Plug / Safely Remove icon (every 4s — only visible if devices exist!)
+                # 3) USB Hot-Plug icon (checks /sys/bus/usb/devices first -> 0 QMP/lsusb unless USB changed!)
                 if tick % 2 == 0:
-                    att, plug = self.usb.query_devices()
+                    att, plug = self.usb.query_devices(force=False)
                     if att or plug:
                         tip = f"USB: {len(att)} attached, {len(plug)} available"
                         self.push_icon(
@@ -1466,23 +1502,27 @@ class PortalTrayDaemon:
                         self.remove_icon(TRAY_ID_HOST_USB)
                         self._last_usb_visible = False
 
-                # 4) Host System Monitor live CPU gauge icon (every 2s)
-                sm = self.sysmon.query(self.last_lan_ip)
+                # 4) Host System Monitor icon: lightweight /proc only when dialog is closed
+                # (zero nvidia-smi / ps spawns!), full telemetry when SysMon dialog is open.
+                sm = self.sysmon.query(self.last_lan_ip, detailed=sysmon_open)
                 cpu_i = sm["cpu_pct_x10"] // 10
-                ram_u_gb = sm["ram_used_mb"] / 1024.0
-                ram_t_gb = sm["ram_total_mb"] / 1024.0
-                tip = f"Host CPU {cpu_i}% | RAM {ram_u_gb:.1f}/{ram_t_gb:.1f}G | GPU {sm['gpu_temp_c']}C"
-                self.push_icon(TRAY_ID_HOST_SYSMON, TKIND_HOST_SYSMON, tip, make_sysmon_cpu_bgra16(cpu_i))
+                cpu_bucket = cpu_i // 5
+                if sysmon_open or tick == 0 or cpu_bucket != last_cpu_bucket:
+                    last_cpu_bucket = cpu_bucket
+                    ram_u_gb = sm["ram_used_mb"] / 1024.0
+                    ram_t_gb = sm["ram_total_mb"] / 1024.0
+                    tip = f"Host CPU {cpu_i}% | RAM {ram_u_gb:.1f}/{ram_t_gb:.1f}G | GPU {sm['gpu_temp_c']}C"
+                    self.push_icon(TRAY_ID_HOST_SYSMON, TKIND_HOST_SYSMON, tip, make_sysmon_cpu_bgra16(cpu_i))
 
                 # Push live SysMon refresh if Win98 dialog is open
-                if time.time() < self.sysmon_open_until:
+                if sysmon_open:
                     self.send_sysmon_data(sm)
 
                 tick += 1
             except Exception as e:
                 sys.stderr.write(f"[portal-trayd] poll error: {e}\n")
                 sys.stderr.flush()
-            time.sleep(2.0)
+            time.sleep(2.0 if time.time() < self.sysmon_open_until else 3.0)
 
     # -------------------------------------------------------------------------
     # Linux StatusNotifierItem (SNI) & DBusMenu Integration

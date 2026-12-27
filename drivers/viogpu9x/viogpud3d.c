@@ -49,8 +49,13 @@
 #define VIRGL_BIND_SAMPLER_VIEW       (1u << 3)
 #define VIRGL_BIND_VERTEX_BUFFER      (1u << 4)
 #define VIRGL_BIND_INDEX_BUFFER       (1u << 5)
+#define VIRGL_BIND_CONSTANT_BUFFER    (1u << 6)
 #define VIRGL_BIND_DISPLAY_TARGET     (1u << 7)
 #define VIRGL_BIND_SCANOUT            (1u << 18)
+
+#ifndef DDSCAPS2_HINTDYNAMIC
+#define DDSCAPS2_HINTDYNAMIC          0x00000004UL
+#endif
 
 #define VIRGL_FORMAT_S8_UINT_Z24_UNORM 20u
 
@@ -545,20 +550,24 @@ static inline float d3d_fabsf(float x) {
 #define MAX_DP2_PALS       256
 #define CB_MAX_DWORDS_STD  32768u               /* 128 KB VirGL batch buffer (144 KB VxD fallback) */
 #define CB_MAX_DWORDS_256K 65000u               /* ~254 KB VirGL batch buffer (4x256 KB VxD ring) */
-#define CB_PREFIX_DWORDS   28u                  /* Reserved prefix: up to 2x 14-DW TRANSFER3D (VB + IB) */
+#define CB_PREFIX_DWORDS   42u                  /* Reserved prefix: up to 3x 14-DW TRANSFER3D (VB + IB + UBO) */
 #define CB_HDR_BYTES       32u                  /* >= sizeof(viogpu_submit_present_3d_t) == 32 */
 #define INLINE_WRITE_MAX   32768u               /* <= 32 KB static/fallback writes go inline in cb[] */
-#define DYN_VB_BYTES       (4u * 1024u * 1024u) /* 4 MB double-buffered ring VB */
-#define DYN_IB_BYTES       (1u * 1024u * 1024u) /* 1 MB double-buffered ring IBO */
-#define STATE_CACHE_SIZE   256u                 /* O(1) power-of-2 open-addressed CSO hash tables */
+#define DYN_RING_SLOTS     3u                   /* Triple-buffered ring VB/IB/UBO (0-stall mid-frame wrap!) */
+#define DYN_VB_BYTES       (4u * 1024u * 1024u) /* 4 MB triple-buffered ring VB */
+#define DYN_IB_BYTES       (1u * 1024u * 1024u) /* 1 MB triple-buffered ring IBO */
+#define DYN_UBO_BYTES      (1u * 1024u * 1024u) /* 1 MB triple-buffered ring UBO (vs_1_1 CONST[1]) */
+#define MAX_ZOMBIE_RES     256u                 /* Deferred GPU resource destruction queue */
+#define ZOMBIE_BYTES_LIMIT (16u * 1024u * 1024u)/* Force-drain if deferred PR_SHARED backing >= 16 MB */
+#define STATE_CACHE_SIZE   1024u                /* O(1) power-of-2 open-addressed CSO hash tables */
 #define STATE_CACHE_MASK   (STATE_CACHE_SIZE - 1u)
-#define STATE_CACHE_LIMIT  192                  /* 75% load factor threshold */
-#define VS_CACHE_SIZE      512u
+#define STATE_CACHE_LIMIT  768                  /* 75% load factor threshold */
+#define VS_CACHE_SIZE      2048u
 #define VS_CACHE_MASK      (VS_CACHE_SIZE - 1u)
-#define VS_CACHE_LIMIT     384
-#define FS_CACHE_SIZE      1024u
+#define VS_CACHE_LIMIT     1536
+#define FS_CACHE_SIZE      4096u
 #define FS_CACHE_MASK      (FS_CACHE_SIZE - 1u)
-#define FS_CACHE_LIMIT     768
+#define FS_CACHE_LIMIT     3072
 #define MAX_LIGHTS         8
 #define MAX_LIGHT_SLOTS    256
 #define MAX_SB_LIGHTS      64
@@ -585,7 +594,8 @@ static inline float d3d_fabsf(float x) {
 #define CTX_DIRTY_VS_PROG       (1u << 8)
 #define CTX_DIRTY_PS_PROG       (1u << 9)
 #define CTX_DIRTY_FFP_VS_CONST  (1u << 10)
-#define CTX_DIRTY_ALL           0x07FFu
+#define CTX_DIRTY_VS_PROG_CONST (1u << 11)
+#define CTX_DIRTY_ALL           0x0FFFu
 
 /* [Wave C] Fine-grained FFP VS constant buffer group dirty bits */
 #define VS_DIRTY_WVP       (1u << 0)
@@ -613,7 +623,7 @@ static inline float d3d_fabsf(float x) {
 #define MAX_DX8_PS         2048u
 #define PS8_HT_SIZE        4096u
 #define PS8_HT_MASK        (PS8_HT_SIZE - 1u)
-#define MAX_DX8_PS_VARS    8u
+#define MAX_DX8_PS_VARS    16u
 /* Compact frequency-ordered FFP VS constant layout (eliminates 50-vec4 = 800 B dead gap!) */
 #define VS_C_WVP              0u                                    /* 0..3     : WVP or VP (or RHW scale/bias at 0) */
 #define VS_C_WORLD0           4u                                    /* 4..6     : World[0] cols 0..2 */
@@ -646,11 +656,13 @@ typedef struct {
     uint32_t k[VS_KEY_DWORDS];
     uint32_t hash;
     uint32_t handle;
+    uint32_t last_frame;
 } cache_vs_t;
 typedef struct {
     uint32_t w[FS_KEY_DWORDS];
     uint32_t hash;
     uint32_t handle;
+    uint32_t last_frame;
 } cache_fs_t;
 
 typedef struct {
@@ -823,6 +835,7 @@ typedef struct {
     int                       write_lock_depth;
     int                       is_dynamic;
     int                       promoted;
+    uint8_t                   lock_nooverwrite_only;
     uint32_t                  promo_write_frame;
     uint32_t                  promo_write_cnt;
 } d3d_vb_track_t;
@@ -928,6 +941,7 @@ typedef struct {
     int        used;
     uint64_t   key;
     uint32_t   virgl_ps_handle;
+    uint32_t   last_frame;
     ps8_info_t info;
 } dx8_ps_var_t;
 
@@ -1022,13 +1036,18 @@ struct d3d_ctx {
     uint8_t        bound_zs_smask;
     uint8_t        bound_blend_cmask;
     uint8_t        vb_buf_idx;
+    uint8_t        vb_num_slots;
     uint8_t        ib_buf_idx;
+    uint8_t        ib_num_slots;
+    uint8_t        ubo_buf_idx;
+    uint8_t        ubo_num_slots;
     uint8_t        dyn_vb_cache_any;
     uint32_t       pres_epoch;          /* Monotonic present epoch (starts at 1) */
     uint32_t       pres_last_epoch;     /* Epoch of last queued PRESENT_3D */
     uint32_t       pres_done_epoch;     /* Epoch guaranteed completed on host */
-    uint32_t       vb_slot_epoch[2];    /* pres_epoch when vb_backing[s] was last submitted (0 = idle) */
-    uint32_t       ib_slot_epoch[2];    /* pres_epoch when ib_backing[s] was last submitted (0 = idle) */
+    uint32_t       vb_slot_epoch[DYN_RING_SLOTS];  /* pres_epoch when vb_backing[s] was last submitted */
+    uint32_t       ib_slot_epoch[DYN_RING_SLOTS];  /* pres_epoch when ib_backing[s] was last submitted */
+    uint32_t       ubo_slot_epoch[DYN_RING_SLOTS]; /* pres_epoch when ubo_backing[s] was last submitted */
 
     /* Active FBO / RT / ZS hot state */
     d3d_surf_t    *rt_surf;
@@ -1046,15 +1065,22 @@ struct d3d_ctx {
     int            last_pres_valid;
     uint32_t       last_pres_fp;
 
-    /* Streaming dynamic ring VB / IB hot cursors */
-    uint32_t       vb_res_id[2];
-    uint8_t       *vb_backing[2];
+    /* Streaming dynamic ring VB / IB / UBO hot cursors */
+    uint32_t       vb_res_id[DYN_RING_SLOTS];
+    uint8_t       *vb_backing[DYN_RING_SLOTS];
     uint32_t       vb_cursor;
     uint32_t       vb_batch_start;
-    uint32_t       ib_res_id[2];
-    uint8_t       *ib_backing[2];
+    uint32_t       ib_res_id[DYN_RING_SLOTS];
+    uint8_t       *ib_backing[DYN_RING_SLOTS];
     uint32_t       ib_cursor;
     uint32_t       ib_batch_start;
+    uint32_t       ubo_res_id[DYN_RING_SLOTS];
+    uint8_t       *ubo_backing[DYN_RING_SLOTS];
+    uint32_t       ubo_cursor;
+    uint32_t       ubo_batch_start;
+    uint32_t       bound_ubo_res;
+    uint32_t       bound_ubo_off;
+    uint32_t       bound_ubo_len;
     uint32_t       vb_gen;
 
     /* Currently bound VirGL pipeline handles */
@@ -1314,6 +1340,13 @@ struct d3d_ctx {
 
     uint16_t        vs_ht[VS8_HT_SIZE];
     uint16_t        ps_ht[PS8_HT_SIZE];
+
+    /* Deferred zombie GPU resource destruction queue (drains lazily on PRESENT_3D) */
+    uint32_t        zombie_res[MAX_ZOMBIE_RES];
+    uint32_t        zombie_epoch[MAX_ZOMBIE_RES];
+    uint32_t        zombie_backing[MAX_ZOMBIE_RES];
+    uint32_t        zombie_n;
+    uint32_t        zombie_bytes;
 
     /* Heap-resident TGSI shader builder buffer (32 KB, zero stack pressure!) */
     char            tgsi_scratch[32768];
@@ -1654,12 +1687,34 @@ static int ctx_find_light_slot(d3d_ctx_t *ctx, DWORD idx, int create) {
     return free_s;
 }
 
+static inline uint32_t light_type_rank(DWORD lt) {
+    if (lt == D3DLIGHT_DIRECTIONAL) return 0u;
+    if (lt == D3DLIGHT_POINT)       return 1u;
+    return 2u; /* D3DLIGHT_SPOT */
+}
+
 static void ctx_rebuild_active_lights(d3d_ctx_t *ctx) {
-    int i, n = 0;
+    int i, j, n = 0;
     for (i = 0; i < MAX_LIGHT_SLOTS; i++) {
         if (ctx->lights[i].used && ctx->lights[i].enabled && ctx->lights[i].defined) {
             ctx->active_lights[n++] = (uint16_t)i;
         }
+    }
+    /* Canonical sort by light type (DIR -> POINT -> SPOT, tie-break by D3D light index)
+     * so toggling dynamic lights in any order produces identical FFP VS cache keys! */
+    for (i = 1; i < n; i++) {
+        uint16_t cur = ctx->active_lights[i];
+        uint32_t cur_r = light_type_rank(ctx->lights[cur].data.dltType);
+        DWORD    cur_id = ctx->lights[cur].idx;
+        j = i - 1;
+        while (j >= 0) {
+            uint16_t prev = ctx->active_lights[j];
+            uint32_t prev_r = light_type_rank(ctx->lights[prev].data.dltType);
+            if (prev_r < cur_r || (prev_r == cur_r && ctx->lights[prev].idx <= cur_id)) break;
+            ctx->active_lights[j + 1] = prev;
+            j--;
+        }
+        ctx->active_lights[j + 1] = cur;
     }
     ctx->num_active_lights = n;
     ctx->vs_const_dirty    = 1;
@@ -1725,10 +1780,12 @@ static inline int slot_epoch_busy(uint32_t slot_ep, uint32_t done_ep) {
 }
 
 static inline void ctx_mark_all_slots_idle(d3d_ctx_t *ctx) {
-    ctx->vb_slot_epoch[0] = 0u;
-    ctx->vb_slot_epoch[1] = 0u;
-    ctx->ib_slot_epoch[0] = 0u;
-    ctx->ib_slot_epoch[1] = 0u;
+    uint32_t i;
+    for (i = 0u; i < DYN_RING_SLOTS; i++) {
+        ctx->vb_slot_epoch[i]  = 0u;
+        ctx->ib_slot_epoch[i]  = 0u;
+        ctx->ubo_slot_epoch[i] = 0u;
+    }
 }
 
 static inline uint32_t cb_write_transfer3d(uint32_t *p, uint32_t res_id,
@@ -1750,13 +1807,16 @@ static inline uint32_t cb_write_transfer3d(uint32_t *p, uint32_t res_id,
     return 14u;
 }
 
-/* Prepend up to 2 coalesced VIRGL_CCMD_TRANSFER3D commands right before ctx->cb (0 memmove!) */
-static uint32_t cb_build_transfer_prefix(d3d_ctx_t *ctx, int *out_vb_xfer, int *out_ib_xfer) {
-    uint8_t vbi = ctx->vb_buf_idx;
-    uint8_t ibi = ctx->ib_buf_idx;
-    int do_vb = (ctx->vb_backing[vbi] != NULL && ctx->vb_cursor > ctx->vb_batch_start) ? 1 : 0;
-    int do_ib = (ctx->ib_backing[ibi] != NULL && ctx->ib_cursor > ctx->ib_batch_start) ? 1 : 0;
-    uint32_t prefix_dw = (uint32_t)(do_vb + do_ib) * 14u;
+/* Prepend up to 3 coalesced VIRGL_CCMD_TRANSFER3D commands right before ctx->cb (0 memmove!) */
+static uint32_t cb_build_transfer_prefix(d3d_ctx_t *ctx, int *out_vb_xfer,
+                                         int *out_ib_xfer, int *out_ubo_xfer) {
+    uint8_t vbi  = ctx->vb_buf_idx;
+    uint8_t ibi  = ctx->ib_buf_idx;
+    uint8_t uboi = ctx->ubo_buf_idx;
+    int do_vb  = (ctx->vb_backing[vbi]   != NULL && ctx->vb_cursor  > ctx->vb_batch_start)  ? 1 : 0;
+    int do_ib  = (ctx->ib_backing[ibi]   != NULL && ctx->ib_cursor  > ctx->ib_batch_start)  ? 1 : 0;
+    int do_ubo = (ctx->ubo_backing[uboi] != NULL && ctx->ubo_cursor > ctx->ubo_batch_start) ? 1 : 0;
+    uint32_t prefix_dw = (uint32_t)(do_vb + do_ib + do_ubo) * 14u;
     uint32_t *p = ctx->cb - prefix_dw;
     if (do_vb) {
         p += cb_write_transfer3d(p, ctx->vb_res_id[vbi],
@@ -1766,8 +1826,13 @@ static uint32_t cb_build_transfer_prefix(d3d_ctx_t *ctx, int *out_vb_xfer, int *
         p += cb_write_transfer3d(p, ctx->ib_res_id[ibi],
                                  ctx->ib_batch_start, ctx->ib_cursor - ctx->ib_batch_start);
     }
-    *out_vb_xfer = do_vb;
-    *out_ib_xfer = do_ib;
+    if (do_ubo) {
+        p += cb_write_transfer3d(p, ctx->ubo_res_id[uboi],
+                                 ctx->ubo_batch_start, ctx->ubo_cursor - ctx->ubo_batch_start);
+    }
+    *out_vb_xfer  = do_vb;
+    *out_ib_xfer  = do_ib;
+    *out_ubo_xfer = do_ubo;
     return prefix_dw;
 }
 
@@ -1775,7 +1840,7 @@ static void cb_flush_ex(d3d_ctx_t *ctx, int sync_drain) {
     viogpu_submit_3d_t *hdr;
     DWORD br = 0;
     uint32_t prefix_dw = 0u, total_dw;
-    int do_vb = 0, do_ib = 0;
+    int do_vb = 0, do_ib = 0, do_ubo = 0;
     if (!ctx || ctx->hGpu == INVALID_HANDLE_VALUE) return;
     if (ctx->cb_dwords == 0u) {
         if (!sync_drain) return;
@@ -1787,7 +1852,7 @@ static void cb_flush_ex(d3d_ctx_t *ctx, int sync_drain) {
         ctx_mark_all_slots_idle(ctx);
         return;
     }
-    prefix_dw = cb_build_transfer_prefix(ctx, &do_vb, &do_ib);
+    prefix_dw = cb_build_transfer_prefix(ctx, &do_vb, &do_ib, &do_ubo);
     total_dw  = prefix_dw + ctx->cb_dwords;
     hdr = (viogpu_submit_3d_t *)((uint8_t *)(ctx->cb - prefix_dw) - sizeof(*hdr));
     hdr->ctx_id = ctx->ctx_id | (sync_drain ? VIOGPU_SUBMIT_F_SYNC : 0u);
@@ -1802,6 +1867,10 @@ static void cb_flush_ex(d3d_ctx_t *ctx, int sync_drain) {
     if (do_ib) {
         ctx->ib_batch_start = ctx->ib_cursor;
         ctx->ib_slot_epoch[ctx->ib_buf_idx] = ctx->pres_epoch;
+    }
+    if (do_ubo) {
+        ctx->ubo_batch_start = ctx->ubo_cursor;
+        ctx->ubo_slot_epoch[ctx->ubo_buf_idx] = ctx->pres_epoch;
     }
     ctx->cb_dwords = 0u;
     if (sync_drain) {
@@ -1819,10 +1888,10 @@ static int cb_submit_and_present(d3d_ctx_t *ctx, uint32_t scanout_id, uint32_t r
     viogpu_submit_present_3d_t *hdr;
     DWORD br = 0;
     uint32_t prefix_dw = 0u, total_dw = 0u;
-    int do_vb = 0, do_ib = 0;
+    int do_vb = 0, do_ib = 0, do_ubo = 0;
     if (!ctx || ctx->hGpu == INVALID_HANDLE_VALUE) return 0;
     if (ctx->cb_dwords > 0u) {
-        prefix_dw = cb_build_transfer_prefix(ctx, &do_vb, &do_ib);
+        prefix_dw = cb_build_transfer_prefix(ctx, &do_vb, &do_ib, &do_ubo);
         total_dw  = prefix_dw + ctx->cb_dwords;
     }
     hdr = (viogpu_submit_present_3d_t *)((uint8_t *)(ctx->cb - prefix_dw) - sizeof(*hdr));
@@ -1844,6 +1913,10 @@ static int cb_submit_and_present(d3d_ctx_t *ctx, uint32_t scanout_id, uint32_t r
         if (do_ib) {
             ctx->ib_batch_start = ctx->ib_cursor;
             ctx->ib_slot_epoch[ctx->ib_buf_idx] = ctx->pres_epoch;
+        }
+        if (do_ubo) {
+            ctx->ubo_batch_start = ctx->ubo_cursor;
+            ctx->ubo_slot_epoch[ctx->ubo_buf_idx] = ctx->pres_epoch;
         }
         ctx->cb_dwords = 0u;
         return 1;
@@ -1945,6 +2018,51 @@ static void gpu_destroy_res(d3d_ctx_t *ctx, uint32_t res_id) {
     det.res_id = res_id;
     DeviceIoControl(ctx->hGpu, IOCTL_VIOGPU_CTX_DETACH, &det, sizeof(det), NULL, 0, &br, NULL);
     DeviceIoControl(ctx->hGpu, IOCTL_VIOGPU_RES_UNREF, &res_id, 4u, NULL, 0, &br, NULL);
+}
+
+/* [Wave 2] Deferred zombie resource destruction: avoids mid-frame cb_flush + sync CTX_DETACH/RES_UNREF stalls! */
+static void ctx_drain_zombies(d3d_ctx_t *ctx, int force_all) {
+    uint32_t i, keep = 0u, keep_bytes = 0u;
+    if (!ctx || ctx->zombie_n == 0u) return;
+    if (force_all) {
+        cb_flush_ex(ctx, 1);
+        for (i = 0u; i < ctx->zombie_n; i++) {
+            gpu_destroy_res(ctx, ctx->zombie_res[i]);
+        }
+        ctx->zombie_n     = 0u;
+        ctx->zombie_bytes = 0u;
+        return;
+    }
+    for (i = 0u; i < ctx->zombie_n; i++) {
+        if (!slot_epoch_busy(ctx->zombie_epoch[i], ctx->pres_done_epoch)) {
+            gpu_destroy_res(ctx, ctx->zombie_res[i]);
+        } else {
+            if (keep != i) {
+                ctx->zombie_res[keep]     = ctx->zombie_res[i];
+                ctx->zombie_epoch[keep]   = ctx->zombie_epoch[i];
+                ctx->zombie_backing[keep] = ctx->zombie_backing[i];
+            }
+            keep_bytes += ctx->zombie_backing[keep];
+            keep++;
+        }
+    }
+    ctx->zombie_n     = keep;
+    ctx->zombie_bytes = keep_bytes;
+}
+
+static void ctx_defer_destroy_res(d3d_ctx_t *ctx, uint32_t res_id, uint32_t backing_bytes) {
+    if (!ctx || !res_id) return;
+    if (ctx->zombie_n >= MAX_ZOMBIE_RES || ctx->zombie_bytes + backing_bytes > ZOMBIE_BYTES_LIMIT) {
+        ctx_drain_zombies(ctx, 0);
+        if (ctx->zombie_n >= MAX_ZOMBIE_RES || ctx->zombie_bytes + backing_bytes > ZOMBIE_BYTES_LIMIT) {
+            ctx_drain_zombies(ctx, 1);
+        }
+    }
+    ctx->zombie_res[ctx->zombie_n]     = res_id;
+    ctx->zombie_epoch[ctx->zombie_n]   = ctx->pres_epoch;
+    ctx->zombie_backing[ctx->zombie_n] = backing_bytes;
+    ctx->zombie_n++;
+    ctx->zombie_bytes += backing_bytes;
 }
 
 static void gpu_xfer_to_3d_box(d3d_ctx_t *ctx, uint32_t res_id, uint32_t level,
@@ -2066,8 +2184,10 @@ static void ctx_set_vertex_buffers(d3d_ctx_t *ctx, uint32_t n,
     for (i = 0u; i < n; i++) {
         uint32_t r = res_ids[i];
         if (r != 0u) {
-            if (r == ctx->vb_res_id[0])      ctx->vb_slot_epoch[0] = ctx->pres_epoch;
-            else if (r == ctx->vb_res_id[1]) ctx->vb_slot_epoch[1] = ctx->pres_epoch;
+            uint32_t s;
+            for (s = 0u; s < ctx->vb_num_slots; s++) {
+                if (r == ctx->vb_res_id[s]) { ctx->vb_slot_epoch[s] = ctx->pres_epoch; break; }
+            }
         }
     }
     if (ctx->bound_vb_n == n) {
@@ -2099,8 +2219,14 @@ static void ctx_set_vertex_buffers(d3d_ctx_t *ctx, uint32_t n,
 static inline void ctx_set_vertex_buffer1(d3d_ctx_t *ctx, uint32_t res_id,
                                           uint32_t stride, uint32_t offset) {
     if (res_id != 0u) {
-        if (res_id == ctx->vb_res_id[0])      ctx->vb_slot_epoch[0] = ctx->pres_epoch;
-        else if (res_id == ctx->vb_res_id[1]) ctx->vb_slot_epoch[1] = ctx->pres_epoch;
+        if (res_id == ctx->vb_res_id[ctx->vb_buf_idx]) {
+            ctx->vb_slot_epoch[ctx->vb_buf_idx] = ctx->pres_epoch;
+        } else {
+            uint32_t s;
+            for (s = 0u; s < ctx->vb_num_slots; s++) {
+                if (res_id == ctx->vb_res_id[s]) { ctx->vb_slot_epoch[s] = ctx->pres_epoch; break; }
+            }
+        }
     }
     if (__builtin_expect(ctx->bound_vb_n == 1u &&
                          ctx->bound_vb[0].res_id == res_id &&
@@ -2124,8 +2250,14 @@ static inline void ctx_set_vertex_buffer1(d3d_ctx_t *ctx, uint32_t res_id,
 static inline void ctx_set_index_buffer(d3d_ctx_t *ctx, uint32_t res_id,
                                         uint32_t stride, uint32_t offset) {
     if (res_id != 0u) {
-        if (res_id == ctx->ib_res_id[0])      ctx->ib_slot_epoch[0] = ctx->pres_epoch;
-        else if (res_id == ctx->ib_res_id[1]) ctx->ib_slot_epoch[1] = ctx->pres_epoch;
+        if (res_id == ctx->ib_res_id[ctx->ib_buf_idx]) {
+            ctx->ib_slot_epoch[ctx->ib_buf_idx] = ctx->pres_epoch;
+        } else {
+            uint32_t s;
+            for (s = 0u; s < ctx->ib_num_slots; s++) {
+                if (res_id == ctx->ib_res_id[s]) { ctx->ib_slot_epoch[s] = ctx->pres_epoch; break; }
+            }
+        }
     }
     if (__builtin_expect(ctx->bound_ib_res == res_id &&
                          ctx->bound_ib_stride == stride &&
@@ -2144,11 +2276,16 @@ static inline void ctx_set_index_buffer(d3d_ctx_t *ctx, uint32_t res_id,
     }
 }
 
-/* [Wave C + Batch 2] Double-buffered ring VB/IB reset with exact present-epoch lifetime tracking:
- * If the target slot's PR_SHARED backing might still be read by an in-flight async TRANSFER3D on QEMU,
- * flush with VIOGPU_SUBMIT_F_SYNC to drain before overwriting from offset 0; otherwise 0-stall switch! */
+/* [Wave C + Batch 2 + Wave 2] Triple-buffered ring VB/IB/UBO reset with exact present-epoch tracking:
+ * Rotating across 3 slots lets a mid-frame wrap land on epoch N-2 <= pres_done_epoch with ZERO sync stalls! */
+static inline uint8_t ring_next_slot(uint8_t cur, uint8_t nslots) {
+    if (nslots <= 1u) return 0u;
+    cur++;
+    return (cur >= nslots) ? 0u : cur;
+}
+
 static void gpu_drain_and_reset_vb(d3d_ctx_t *ctx) {
-    uint8_t next = ctx->vb_res_id[1] ? (uint8_t)(ctx->vb_buf_idx ^ 1u) : 0u;
+    uint8_t next = ring_next_slot(ctx->vb_buf_idx, ctx->vb_num_slots);
     int need_sync = (ctx->vb_backing[next] != NULL &&
                      (next == ctx->vb_buf_idx ||
                       slot_epoch_busy(ctx->vb_slot_epoch[next], ctx->pres_done_epoch))) ? 1 : 0;
@@ -2162,7 +2299,7 @@ static void gpu_drain_and_reset_vb(d3d_ctx_t *ctx) {
 }
 
 static void gpu_drain_and_reset_ib(d3d_ctx_t *ctx) {
-    uint8_t next = ctx->ib_res_id[1] ? (uint8_t)(ctx->ib_buf_idx ^ 1u) : 0u;
+    uint8_t next = ring_next_slot(ctx->ib_buf_idx, ctx->ib_num_slots);
     int need_sync = (ctx->ib_backing[next] != NULL &&
                      (next == ctx->ib_buf_idx ||
                       slot_epoch_busy(ctx->ib_slot_epoch[next], ctx->pres_done_epoch))) ? 1 : 0;
@@ -2171,6 +2308,20 @@ static void gpu_drain_and_reset_ib(d3d_ctx_t *ctx) {
     ctx->ib_cursor      = 0u;
     ctx->ib_batch_start = 0u;
     ctx->bound_ib_res   = 0u;
+}
+
+static void gpu_drain_and_reset_ubo(d3d_ctx_t *ctx) {
+    uint8_t next = ring_next_slot(ctx->ubo_buf_idx, ctx->ubo_num_slots);
+    int need_sync = (ctx->ubo_backing[next] != NULL &&
+                     (next == ctx->ubo_buf_idx ||
+                      slot_epoch_busy(ctx->ubo_slot_epoch[next], ctx->pres_done_epoch))) ? 1 : 0;
+    cb_flush_ex(ctx, need_sync);
+    ctx->ubo_buf_idx     = next;
+    ctx->ubo_cursor      = 0u;
+    ctx->ubo_batch_start = 0u;
+    ctx->bound_ubo_res   = 0u;
+    ctx->bound_ubo_off   = 0u;
+    ctx->bound_ubo_len   = 0u;
 }
 
 static void cb_destroy_object(d3d_ctx_t *ctx, uint32_t obj_type, uint32_t handle) {
@@ -2386,6 +2537,7 @@ static void parse_tbl_clear_pid_locked(DWORD pid) {
 typedef struct {
     d3d_ctx_t *owner_ctx;
     uint32_t   tex_res_id;
+    uint32_t   tex_backing_sz;
     uint32_t   tex_sview;
     uint32_t   tex_sview_lvl0;
     uint32_t   rtt_surf_h;
@@ -2409,6 +2561,7 @@ static void surf_detach_gpu_fields(d3d_surf_t *s, surf_gpu_trash_t *trash) {
     if (trash) {
         trash->owner_ctx      = s->owner_ctx;
         trash->tex_res_id     = s->tex_res_id;
+        trash->tex_backing_sz = s->tex_backing ? s->tex_backing_sz : 0u;
         trash->tex_sview      = s->tex_sview;
         trash->tex_sview_lvl0 = s->tex_sview_lvl0;
         trash->rtt_surf_h     = s->rtt_surf_h;
@@ -2552,11 +2705,11 @@ static void surf_release_gpu_trash(const surf_gpu_trash_t *tr) {
             any_obj = 1;
         }
     }
-    if (any_obj || need_unbind_sv || need_rebind_fb || tr->tex_res_id) {
-        cb_flush(ctx);
-    }
+    (void)any_obj;
+    (void)need_unbind_sv;
+    /* Defer actual VirGL CTX_DETACH + RES_UNREF until after pres_done_epoch passes (0 mid-frame sync stalls!) */
     if (tr->tex_res_id) {
-        gpu_destroy_res(ctx, tr->tex_res_id);
+        ctx_defer_destroy_res(ctx, tr->tex_res_id, tr->tex_backing_sz);
     }
 }
 
@@ -3332,11 +3485,12 @@ void viogpu_d3d_on_create_vb(LPDDRAWI_DDRAWSURFACE_LCL lcl, uint32_t size, DWORD
     g_vb_tracks[slot].last_draw_gen     = 0u;
     g_vb_tracks[slot].dirty_lo          = 0u;
     g_vb_tracks[slot].dirty_hi          = size;
-    g_vb_tracks[slot].write_lock_depth  = 0;
-    g_vb_tracks[slot].is_dynamic        = 0;
-    g_vb_tracks[slot].promoted          = 0;
-    g_vb_tracks[slot].promo_write_frame = 0u;
-    g_vb_tracks[slot].promo_write_cnt   = 0u;
+    g_vb_tracks[slot].write_lock_depth      = 0;
+    g_vb_tracks[slot].is_dynamic            = (caps2 & DDSCAPS2_HINTDYNAMIC) ? 1 : 0;
+    g_vb_tracks[slot].promoted              = 0;
+    g_vb_tracks[slot].lock_nooverwrite_only = 0u;
+    g_vb_tracks[slot].promo_write_frame     = 0u;
+    g_vb_tracks[slot].promo_write_cnt       = 0u;
     surf_unlock();
 }
 
@@ -3357,20 +3511,36 @@ void viogpu_d3d_on_lock_vb(LPDDRAWI_DDRAWSURFACE_LCL lcl, DWORD dwFlags, uint32_
     }
     if (slot >= 0) {
         d3d_vb_track_t *t = &g_vb_tracks[slot];
-        t->write_lock_depth++;
+        int strict_append = 0;
         if (dwFlags & (DDLOCK_DISCARDCONTENTS | DDLOCK_NOOVERWRITE)) {
             t->is_dynamic = 1;
         }
         if (end == 0u || end > t->size) end = t->size;
         if (off >= end) { off = 0u; end = t->size; }
-        if (t->dirty_hi <= t->dirty_lo) {
+        /* Strict forward NOOVERWRITE append on an already-dynamic non-promoted VB leaves [0..off)
+         * untouched, so keeping t->gen preserves ctx->dyn_vb_cache hits on earlier geometry! */
+        if (t->write_lock_depth == 0 && t->is_dynamic && !t->promoted &&
+            (dwFlags & DDLOCK_NOOVERWRITE) && !(dwFlags & DDLOCK_DISCARDCONTENTS) &&
+            off > 0u && t->dirty_hi > 0u && off >= t->dirty_hi) {
+            strict_append = 1;
+            t->lock_nooverwrite_only = 1u;
+        } else {
+            t->lock_nooverwrite_only = 0u;
+        }
+        t->write_lock_depth++;
+        if (dwFlags & DDLOCK_DISCARDCONTENTS) {
+            t->dirty_lo = off;
+            t->dirty_hi = end;
+        } else if (t->dirty_hi <= t->dirty_lo) {
             t->dirty_lo = off;
             t->dirty_hi = end;
         } else {
             if (off < t->dirty_lo) t->dirty_lo = off;
             if (end > t->dirty_hi) t->dirty_hi = end;
         }
-        t->gen = vb_next_gen_locked();
+        if (!strict_append) {
+            t->gen = vb_next_gen_locked();
+        }
     }
     surf_unlock();
 }
@@ -3395,8 +3565,12 @@ void viogpu_d3d_on_unlock_vb(LPDDRAWI_DDRAWSURFACE_LCL lcl) {
         if (t->write_lock_depth > 0) {
             t->write_lock_depth--;
             if (t->write_lock_depth == 0) {
-                t->gen        = vb_next_gen_locked();
-                t->draw_count = 0u;
+                uint8_t was_append = t->lock_nooverwrite_only;
+                t->lock_nooverwrite_only = 0u;
+                if (!was_append) {
+                    t->gen        = vb_next_gen_locked();
+                    t->draw_count = 0u;
+                }
                 if (t->promoted) {
                     uint32_t cur_f = g_d3d_frame_seq;
                     if (t->promo_write_cnt == 0u || (cur_f - t->promo_write_frame) >= 8u) {
@@ -3501,8 +3675,7 @@ static void svb_evict_slot(d3d_ctx_t *ctx, int slot) {
     if (ctx->ib_vb_cache.svb_slot == (int16_t)slot) {
         ctx->ib_vb_cache.svb_slot = -1;
     }
-    cb_flush(ctx);
-    if (svb->res_id) gpu_destroy_res(ctx, svb->res_id);
+    if (svb->res_id) ctx_defer_destroy_res(ctx, svb->res_id, 0u);
     if (svb->is_ib) {
         if (ctx->static_ib_bytes >= svb->size) ctx->static_ib_bytes -= svb->size;
         else ctx->static_ib_bytes = 0u;
@@ -5128,18 +5301,29 @@ static void ctx_sync_bb_to_ddraw(d3d_ctx_t *ctx) {
     }
     ctx->bb_dirty_3d         = 0;
     ctx->last_pres_valid     = 0;
+    ctx->pres_done_epoch     = ctx->pres_epoch;
+    ctx->pres_epoch++;
+    if (ctx->pres_epoch == 0u) ctx->pres_epoch = 1u;
+    if (ctx->zombie_n > 0u) ctx_drain_zombies(ctx, 0);
     {
-        uint8_t next_vb = ctx->vb_res_id[1] ? (uint8_t)(ctx->vb_buf_idx ^ 1u) : 0u;
-        uint8_t next_ib = ctx->ib_res_id[1] ? (uint8_t)(ctx->ib_buf_idx ^ 1u) : 0u;
+        uint8_t next_vb  = ring_next_slot(ctx->vb_buf_idx, ctx->vb_num_slots);
+        uint8_t next_ib  = ring_next_slot(ctx->ib_buf_idx, ctx->ib_num_slots);
+        uint8_t next_ubo = ring_next_slot(ctx->ubo_buf_idx, ctx->ubo_num_slots);
         cb_flush(ctx);
-        ctx->vb_buf_idx     = next_vb;
-        ctx->ib_buf_idx     = next_ib;
-        ctx->vb_cursor      = 0u;
-        ctx->vb_batch_start = 0u;
-        ctx->ib_cursor      = 0u;
-        ctx->ib_batch_start = 0u;
-        ctx->bound_vb_n     = 0u;
-        ctx->bound_ib_res   = 0u;
+        ctx->vb_buf_idx      = next_vb;
+        ctx->ib_buf_idx      = next_ib;
+        ctx->ubo_buf_idx     = next_ubo;
+        ctx->vb_cursor       = 0u;
+        ctx->vb_batch_start  = 0u;
+        ctx->ib_cursor       = 0u;
+        ctx->ib_batch_start  = 0u;
+        ctx->ubo_cursor      = 0u;
+        ctx->ubo_batch_start = 0u;
+        ctx->bound_vb_n      = 0u;
+        ctx->bound_ib_res    = 0u;
+        ctx->bound_ubo_res   = 0u;
+        ctx->bound_ubo_off   = 0u;
+        ctx->bound_ubo_len   = 0u;
         ctx_invalidate_dyn_vb_cache(ctx);
         ctx->vb_gen++;
     }
@@ -5688,25 +5872,36 @@ int viogpu_d3d_try_present_3d_ex(LPDDRAWI_DDRAWSURFACE_LCL targ, uint32_t front_
                 ctx->pres_last_epoch = ctx->pres_epoch;
                 ctx->pres_epoch++;
                 if (ctx->pres_epoch == 0u) ctx->pres_epoch = 1u;
+                if (ctx->zombie_n > 0u) ctx_drain_zombies(ctx, 0);
                 {
-                    uint8_t next_vb = ctx->vb_res_id[1] ? (uint8_t)(ctx->vb_buf_idx ^ 1u) : 0u;
-                    uint8_t next_ib = ctx->ib_res_id[1] ? (uint8_t)(ctx->ib_buf_idx ^ 1u) : 0u;
+                    uint8_t next_vb  = ring_next_slot(ctx->vb_buf_idx, ctx->vb_num_slots);
+                    uint8_t next_ib  = ring_next_slot(ctx->ib_buf_idx, ctx->ib_num_slots);
+                    uint8_t next_ubo = ring_next_slot(ctx->ubo_buf_idx, ctx->ubo_num_slots);
                     if ((ctx->vb_backing[next_vb] &&
                          (next_vb == ctx->vb_buf_idx ||
                           slot_epoch_busy(ctx->vb_slot_epoch[next_vb], ctx->pres_done_epoch))) ||
                         (ctx->ib_backing[next_ib] &&
                          (next_ib == ctx->ib_buf_idx ||
-                          slot_epoch_busy(ctx->ib_slot_epoch[next_ib], ctx->pres_done_epoch)))) {
+                          slot_epoch_busy(ctx->ib_slot_epoch[next_ib], ctx->pres_done_epoch))) ||
+                        (ctx->ubo_backing[next_ubo] &&
+                         (next_ubo == ctx->ubo_buf_idx ||
+                          slot_epoch_busy(ctx->ubo_slot_epoch[next_ubo], ctx->pres_done_epoch)))) {
                         cb_flush_ex(ctx, 1);
                     }
-                    ctx->vb_buf_idx     = next_vb;
-                    ctx->ib_buf_idx     = next_ib;
-                    ctx->vb_cursor      = 0u;
-                    ctx->vb_batch_start = 0u;
-                    ctx->ib_cursor      = 0u;
-                    ctx->ib_batch_start = 0u;
-                    ctx->bound_vb_n     = 0u;
-                    ctx->bound_ib_res   = 0u;
+                    ctx->vb_buf_idx      = next_vb;
+                    ctx->ib_buf_idx      = next_ib;
+                    ctx->ubo_buf_idx     = next_ubo;
+                    ctx->vb_cursor       = 0u;
+                    ctx->vb_batch_start  = 0u;
+                    ctx->ib_cursor       = 0u;
+                    ctx->ib_batch_start  = 0u;
+                    ctx->ubo_cursor      = 0u;
+                    ctx->ubo_batch_start = 0u;
+                    ctx->bound_vb_n      = 0u;
+                    ctx->bound_ib_res    = 0u;
+                    ctx->bound_ubo_res   = 0u;
+                    ctx->bound_ubo_off   = 0u;
+                    ctx->bound_ubo_len   = 0u;
                     ctx_invalidate_dyn_vb_cache(ctx);
                     ctx->vb_gen++;
                 }
@@ -6911,32 +7106,45 @@ static void tex_upload_subbox(d3d_ctx_t *ctx, d3d_surf_t *ts, uint32_t lv,
         dst_stride = box_bw * blk_sz;
         dst_slice  = box_bh * dst_stride;
 
-        /* VirGLRenderer 1.1.0 compressed 3D upload computes comp_size for 1 slice only -> upload 1 slice per call! */
+        /* VirGLRenderer 1.1.0 compressed 3D upload computes comp_size for 1 slice only -> upload 1 slice per call!
+         * [Wave 2] Chunk >32 KB slices into <=32 KB 4-row block-strips via in-band INLINE_WRITE (0 sync drains!) */
         for (sz = 0u; sz < bd; sz++) {
             uint32_t cur_z = bz + sz;
             const uint8_t *sptr = ts->tex_is_vol ? (src_base + cur_z * eff_sp) : src_base;
-            if (dst_slice <= INLINE_WRITE_MAX) {
-                if (x0 == 0u && box_bw == full_bw) {
-                    cb_inline_write_tex_box(ctx, ts->tex_res_id, lv, x0, y0, cur_z,
-                                            uw, uh, 1u, dst_stride, dst_slice,
-                                            sptr + (y0 >> 2) * full_row_b, dst_slice);
-                } else {
-                    uint32_t ndw = (dst_slice + 3u) >> 2;
-                    uint8_t *outp;
-                    cb_ensure(ctx, 12u + ndw);
-                    cb_push(ctx, VIRGL_CMD0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, 0u, 11u + ndw));
-                    cb_push(ctx, ts->tex_res_id); cb_push(ctx, lv); cb_push(ctx, 0u);
-                    cb_push(ctx, dst_stride); cb_push(ctx, dst_slice);
-                    cb_push(ctx, x0); cb_push(ctx, y0); cb_push(ctx, cur_z);
-                    cb_push(ctx, uw); cb_push(ctx, uh); cb_push(ctx, 1u);
-                    ctx->cb[ctx->cb_dwords + ndw - 1u] = 0u;
-                    outp = (uint8_t *)&ctx->cb[ctx->cb_dwords];
-                    for (ry = 0u; ry < box_bh; ry++) {
-                        d3d_memcpy(outp + ry * dst_stride,
-                                   sptr + ((y0 >> 2) + ry) * full_row_b + (x0 >> 2) * blk_sz,
-                                   dst_stride);
+            if (dst_stride > 0u && dst_stride <= INLINE_WRITE_MAX) {
+                uint32_t strip_bh = INLINE_WRITE_MAX / dst_stride;
+                uint32_t by_blk;
+                if (strip_bh == 0u) strip_bh = 1u;
+                for (by_blk = 0u; by_blk < box_bh; by_blk += strip_bh) {
+                    uint32_t cur_bh = box_bh - by_blk;
+                    uint32_t cur_y, cur_uh, cur_bytes;
+                    if (cur_bh > strip_bh) cur_bh = strip_bh;
+                    cur_y     = y0 + (by_blk << 2);
+                    cur_uh    = cur_bh << 2;
+                    if (cur_y + cur_uh > y1) cur_uh = y1 - cur_y;
+                    cur_bytes = cur_bh * dst_stride;
+                    if (x0 == 0u && box_bw == full_bw) {
+                        cb_inline_write_tex_box(ctx, ts->tex_res_id, lv, x0, cur_y, cur_z,
+                                                uw, cur_uh, 1u, dst_stride, cur_bytes,
+                                                sptr + ((y0 >> 2) + by_blk) * full_row_b, cur_bytes);
+                    } else {
+                        uint32_t ndw = (cur_bytes + 3u) >> 2;
+                        uint8_t *outp;
+                        cb_ensure(ctx, 12u + ndw);
+                        cb_push(ctx, VIRGL_CMD0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, 0u, 11u + ndw));
+                        cb_push(ctx, ts->tex_res_id); cb_push(ctx, lv); cb_push(ctx, 0u);
+                        cb_push(ctx, dst_stride); cb_push(ctx, cur_bytes);
+                        cb_push(ctx, x0); cb_push(ctx, cur_y); cb_push(ctx, cur_z);
+                        cb_push(ctx, uw); cb_push(ctx, cur_uh); cb_push(ctx, 1u);
+                        ctx->cb[ctx->cb_dwords + ndw - 1u] = 0u;
+                        outp = (uint8_t *)&ctx->cb[ctx->cb_dwords];
+                        for (ry = 0u; ry < cur_bh; ry++) {
+                            d3d_memcpy(outp + ry * dst_stride,
+                                       sptr + ((y0 >> 2) + by_blk + ry) * full_row_b + (x0 >> 2) * blk_sz,
+                                       dst_stride);
+                        }
+                        ctx->cb_dwords += ndw;
                     }
-                    ctx->cb_dwords += ndw;
                 }
             } else if (ts->tex_backing && dst_slice <= ts->tex_backing_sz) {
                 uint8_t *dstp = (uint8_t *)ts->tex_backing;
@@ -6981,6 +7189,31 @@ static void tex_upload_subbox(d3d_ctx_t *ctx, d3d_surf_t *ts, uint32_t lv,
                 convert_bump_to_snorm16(&ts->ddpf, sptr, spitch, (int16_t *)(outp + sz * dst_slice), bw, bh);
             }
             ctx->cb_dwords += ndw;
+        } else if (dst_stride > 0u && dst_stride <= INLINE_WRITE_MAX) {
+            uint32_t strip_h = INLINE_WRITE_MAX / dst_stride;
+            if (strip_h == 0u) strip_h = 1u;
+            for (sz = 0u; sz < bd; sz++) {
+                const uint8_t *sbase = ts->tex_is_vol ? (src_base + (bz + sz) * eff_sp) : src_base;
+                for (ry = 0u; ry < bh; ry += strip_h) {
+                    uint32_t cur_h = bh - ry;
+                    uint32_t cur_b, ndw;
+                    uint8_t *outp;
+                    if (cur_h > strip_h) cur_h = strip_h;
+                    cur_b = cur_h * dst_stride;
+                    ndw   = (cur_b + 3u) >> 2;
+                    cb_ensure(ctx, 12u + ndw);
+                    cb_push(ctx, VIRGL_CMD0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, 0u, 11u + ndw));
+                    cb_push(ctx, ts->tex_res_id); cb_push(ctx, lv); cb_push(ctx, 0u);
+                    cb_push(ctx, dst_stride); cb_push(ctx, cur_b);
+                    cb_push(ctx, bx); cb_push(ctx, by + ry); cb_push(ctx, bz + sz);
+                    cb_push(ctx, bw); cb_push(ctx, cur_h); cb_push(ctx, 1u);
+                    ctx->cb[ctx->cb_dwords + ndw - 1u] = 0u;
+                    outp = (uint8_t *)&ctx->cb[ctx->cb_dwords];
+                    convert_bump_to_snorm16(&ts->ddpf, sbase + (by + ry) * spitch + bx * src_bpp,
+                                            spitch, (int16_t *)outp, bw, cur_h);
+                    ctx->cb_dwords += ndw;
+                }
+            }
         } else if (ts->tex_backing && dst_slice <= ts->tex_backing_sz) {
             uint32_t max_sl = ts->tex_backing_sz / dst_slice;
             if (max_sl == 0u) max_sl = 1u;
@@ -7041,6 +7274,38 @@ static void tex_upload_subbox(d3d_ctx_t *ctx, d3d_surf_t *ts, uint32_t lv,
                 }
             }
             ctx->cb_dwords += ndw;
+        } else if (dst_stride > 0u && dst_stride <= INLINE_WRITE_MAX) {
+            uint32_t strip_h = INLINE_WRITE_MAX / dst_stride;
+            if (strip_h == 0u) strip_h = 1u;
+            for (sz = 0u; sz < bd; sz++) {
+                const uint8_t *sbase = ts->tex_is_vol ? (src_base + (bz + sz) * eff_sp) : src_base;
+                for (ry = 0u; ry < bh; ry += strip_h) {
+                    uint32_t cur_h = bh - ry;
+                    uint32_t cur_b, ndw, r;
+                    uint8_t *outp;
+                    const uint8_t *sptr;
+                    if (cur_h > strip_h) cur_h = strip_h;
+                    cur_b = cur_h * dst_stride;
+                    ndw   = (cur_b + 3u) >> 2;
+                    sptr  = sbase + (by + ry) * spitch + bx * bpp;
+                    cb_ensure(ctx, 12u + ndw);
+                    cb_push(ctx, VIRGL_CMD0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, 0u, 11u + ndw));
+                    cb_push(ctx, ts->tex_res_id); cb_push(ctx, lv); cb_push(ctx, 0u);
+                    cb_push(ctx, dst_stride); cb_push(ctx, cur_b);
+                    cb_push(ctx, bx); cb_push(ctx, by + ry); cb_push(ctx, bz + sz);
+                    cb_push(ctx, bw); cb_push(ctx, cur_h); cb_push(ctx, 1u);
+                    ctx->cb[ctx->cb_dwords + ndw - 1u] = 0u;
+                    outp = (uint8_t *)&ctx->cb[ctx->cb_dwords];
+                    if (spitch == dst_stride) {
+                        d3d_memcpy(outp, sptr, cur_b);
+                    } else {
+                        for (r = 0u; r < cur_h; r++) {
+                            d3d_memcpy(outp + r * dst_stride, sptr + r * spitch, dst_stride);
+                        }
+                    }
+                    ctx->cb_dwords += ndw;
+                }
+            }
         } else if (ts->tex_backing && dst_slice <= ts->tex_backing_sz) {
             uint32_t max_sl = ts->tex_backing_sz / dst_slice;
             if (max_sl == 0u) max_sl = 1u;
@@ -7102,6 +7367,31 @@ static void tex_upload_subbox(d3d_ctx_t *ctx, d3d_surf_t *ts, uint32_t lv,
                                       sptr, spitch, outp + sz * (bw * bh), bw, bh, want_ck);
             }
             ctx->cb_dwords += ndw;
+        } else if (!(ts->ddpf.dwFlags & DDPF_FOURCC) && dst_stride > 0u && dst_stride <= INLINE_WRITE_MAX) {
+            uint32_t strip_h = INLINE_WRITE_MAX / dst_stride;
+            if (strip_h == 0u) strip_h = 1u;
+            for (sz = 0u; sz < bd; sz++) {
+                const uint8_t *sbase = ts->tex_is_vol ? (src_base + (bz + sz) * eff_sp) : src_base;
+                for (ry = 0u; ry < bh; ry += strip_h) {
+                    uint32_t cur_h = bh - ry;
+                    uint32_t cur_b, ndw;
+                    uint32_t *outp;
+                    if (cur_h > strip_h) cur_h = strip_h;
+                    cur_b = cur_h * dst_stride;
+                    ndw   = (cur_b + 3u) >> 2;
+                    cb_ensure(ctx, 12u + ndw);
+                    cb_push(ctx, VIRGL_CMD0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, 0u, 11u + ndw));
+                    cb_push(ctx, ts->tex_res_id); cb_push(ctx, lv); cb_push(ctx, 0u);
+                    cb_push(ctx, dst_stride); cb_push(ctx, cur_b);
+                    cb_push(ctx, bx); cb_push(ctx, by + ry); cb_push(ctx, bz + sz);
+                    cb_push(ctx, bw); cb_push(ctx, cur_h); cb_push(ctx, 1u);
+                    outp = &ctx->cb[ctx->cb_dwords];
+                    convert_ddpf_to_bgra8(&ts->ddpf, ck_lcl, pal, pal_has_alpha,
+                                          sbase + (by + ry) * spitch + bx * src_bpp,
+                                          spitch, outp, bw, cur_h, want_ck);
+                    ctx->cb_dwords += ndw;
+                }
+            }
         } else if (ts->tex_backing && dst_slice <= ts->tex_backing_sz) {
             uint32_t max_sl = ts->tex_backing_sz / dst_slice;
             if (max_sl == 0u) max_sl = 1u;
@@ -7322,6 +7612,20 @@ static int surf_ensure_gpu_tex(d3d_ctx_t *ctx, d3d_surf_t *ts, int require_rt, i
             } else {
                 backing_sz = (want_rt || slice0_bytes > INLINE_WRITE_MAX) ? slice0_bytes : 0u;
                 if (is_cube) {
+                    ok = gpu_create_res_arr(ctx, VIRGL_PIPE_TEXTURE_CUBE, want_fmt,
+                                            bind, ts->width, ts->height, 6u, nmips - 1u, backing_sz, &rinfo);
+                } else {
+                    ok = gpu_create_res_ex(ctx, VIRGL_PIPE_TEXTURE_2D, want_fmt,
+                                           bind, ts->width, ts->height, nmips - 1u, backing_sz, &rinfo);
+                }
+            }
+            if (!ok && ctx->zombie_n > 0u) {
+                ctx_drain_zombies(ctx, 1);
+                if (is_vol) {
+                    ok = gpu_create_res_3d(ctx, VIRGL_PIPE_TEXTURE_3D, want_fmt,
+                                           VIRGL_BIND_SAMPLER_VIEW, ts->width, ts->height, vol_d, 1u,
+                                           nmips - 1u, backing_sz, &rinfo);
+                } else if (is_cube) {
                     ok = gpu_create_res_arr(ctx, VIRGL_PIPE_TEXTURE_CUBE, want_fmt,
                                             bind, ts->width, ts->height, 6u, nmips - 1u, backing_sz, &rinfo);
                 } else {
@@ -8046,14 +8350,15 @@ static __attribute__((noinline)) void bind_rs_state(d3d_ctx_t *ctx, int is_rhw, 
     if (ctx->rs[D3DRENDERSTATE_LASTPIXEL]) s0 |= (1u << 28);
 
     if (is_pts || fill == PIPE_POLYGON_MODE_POINT) {
-        float ps = clamp_pt_size_val(ctx, u2f(ctx->rs[MY_D3DRS_POINTSIZE]));
-        pts_size_u = f2u(ps);
+        if (per_vtx_psize) {
+            s0 |= VIRGL_RS_S0_POINT_SIZE_PER_VERTEX;
+        } else {
+            float ps = clamp_pt_size_val(ctx, u2f(ctx->rs[MY_D3DRS_POINTSIZE]));
+            pts_size_u = f2u(ps);
+        }
         if (is_pts && sprite_en) {
             s0 |= VIRGL_RS_S0_POINT_QUAD_RASTER | VIRGL_RS_S0_SPRITE_COORD_MODE(PIPE_SPRITE_COORD_UPPER_LEFT);
             sprite_mask = 0x1FEu;
-        }
-        if (per_vtx_psize) {
-            s0 |= VIRGL_RS_S0_POINT_SIZE_PER_VERTEX;
         }
     }
 
@@ -8192,13 +8497,17 @@ static uint32_t get_sampler_handle(d3d_ctx_t *ctx, int stage, uint32_t tk_s,
         aniso = (uint32_t)ma;
     }
 
-    if (!(lb >= -16.0f && lb <= 16.0f)) {
-        if (lb > 16.0f) lb = 16.0f;
-        else if (lb < -16.0f) lb = -16.0f;
-        else lb = 0.0f;
+    if (mipf == PIPE_TEX_MIPFILTER_NONE) {
+        lod_bias_u = 0u;
+    } else {
+        if (!(lb >= -16.0f && lb <= 16.0f)) {
+            if (lb > 16.0f) lb = 16.0f;
+            else if (lb < -16.0f) lb = -16.0f;
+            else lb = 0.0f;
+        }
+        if (lb == 0.0f) lb = 0.0f;
+        lod_bias_u = f2u(lb);
     }
-    if (lb == 0.0f) lb = 0.0f;
-    lod_bias_u = f2u(lb);
 
     s0 = VGL_SAMP_S0_EX(ws, wt, wr, minf, mipf, magf, aniso);
     if (ctx->samp_mru_h && ctx->samp_mru_s0 == s0 && ctx->samp_mru_bc == (uint32_t)border_col &&
@@ -9615,6 +9924,16 @@ static __attribute__((noinline)) void bind_fragment_shader(d3d_ctx_t *ctx, const
                 aop[s] = D3DTOP_DISABLE;
                 aa0[s] = aa1[s] = aa2[s] = 0u;
             }
+            if (cop[s] == D3DTOP_SELECTARG1) ca2[s] = 0u;
+            else if (cop[s] == D3DTOP_SELECTARG2) ca1[s] = 0u;
+            if (cop[s] != MY_D3DTOP_MULTIPLYADD && cop[s] != MY_D3DTOP_LERP) ca0[s] = 0u;
+            if (aop[s] == D3DTOP_SELECTARG1) aa2[s] = 0u;
+            else if (aop[s] == D3DTOP_SELECTARG2) aa1[s] = 0u;
+            if (aop[s] != MY_D3DTOP_MULTIPLYADD && aop[s] != MY_D3DTOP_LERP) aa0[s] = 0u;
+            if (!tss_op_reads_texture(cop[s], ca0[s], ca1[s], ca2[s]) &&
+                !(aop[s] != D3DTOP_DISABLE && tss_op_reads_texture(aop[s], aa0[s], aa1[s], aa2[s]))) {
+                tk[s] = 0u;
+            }
             if ((tk[s] == 1u || tk[s] == 3u) && (proj_mask & (1u << s))) eff_proj_mask |= (1u << s);
             aniso_q[s] = stage_aniso_q(ctx, s, tk[s]);
             if (aniso_q[s] > 0u) any_aniso = 1;
@@ -9658,6 +9977,7 @@ static __attribute__((noinline)) void bind_fragment_shader(d3d_ctx_t *ctx, const
         while (ctx->fs_cache[idx].handle != 0u) {
             if (ctx->fs_cache[idx].hash == hval &&
                 d3d_memeq_dw(ctx->fs_cache[idx].w, key, FS_KEY_DWORDS)) {
+                ctx->fs_cache[idx].last_frame = ctx->frame_seq;
                 h = ctx->fs_cache[idx].handle;
                 break;
             }
@@ -9758,14 +10078,19 @@ static __attribute__((noinline)) void bind_fragment_shader(d3d_ctx_t *ctx, const
             h = ctx->bound_fs;
         } else {
             if (ctx->fs_n >= FS_CACHE_LIMIT) {
-                uint32_t ev = (hval ^ (uint32_t)ctx->fs_n) & FS_CACHE_MASK;
-                uint32_t steps, bi, bj;
+                uint32_t ev = FS_CACHE_SIZE, best_age = 0u, steps, bi, bj;
+                uint32_t now_f = ctx->frame_seq;
                 for (steps = 0u; steps < FS_CACHE_SIZE; steps++) {
-                    if (ctx->fs_cache[ev].handle != 0u &&
-                        ctx->fs_cache[ev].handle != ctx->bound_fs) break;
-                    ev = (ev + 1u) & FS_CACHE_MASK;
+                    if (ctx->fs_cache[steps].handle != 0u &&
+                        ctx->fs_cache[steps].handle != ctx->bound_fs) {
+                        uint32_t age = now_f - ctx->fs_cache[steps].last_frame;
+                        if (ev == FS_CACHE_SIZE || age > best_age) {
+                            ev = steps;
+                            best_age = age;
+                        }
+                    }
                 }
-                if (ctx->fs_cache[ev].handle != 0u) {
+                if (ev < FS_CACHE_SIZE && ctx->fs_cache[ev].handle != 0u) {
                     if (ctx->fs_mru_h == ctx->fs_cache[ev].handle) ctx->fs_mru_h = 0u;
                     cb_destroy_object(ctx, VIRGL_OBJECT_SHADER, ctx->fs_cache[ev].handle);
                     bi = ev; bj = ev;
@@ -9787,8 +10112,9 @@ static __attribute__((noinline)) void bind_fragment_shader(d3d_ctx_t *ctx, const
             h = ctx->next_handle++;
             cb_create_shader(ctx, h, PIPE_SHADER_FRAGMENT, tb.buf);
             d3d_memcpy(ctx->fs_cache[idx].w, key, FS_KEY_DWORDS * 4u);
-            ctx->fs_cache[idx].hash   = hval;
-            ctx->fs_cache[idx].handle = h;
+            ctx->fs_cache[idx].hash       = hval;
+            ctx->fs_cache[idx].handle     = h;
+            ctx->fs_cache[idx].last_frame = ctx->frame_seq;
             ctx->fs_n++;
         }
     }
@@ -10815,52 +11141,70 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
             vk[1] |= (tc << (4u + (uint32_t)li * 2u));
         }
     }
-    /* [2.7 + 2.8 + DX8 Ph2] Pack clip_vecs, point sprites, indexed skinning, tweening & norm_n */
-    vk[1] |= ((clip_vecs & 3u) << 20)
-          |  ((uint32_t)(norm_n & 1) << 23)
-          |  ((uint32_t)(per_vtx_psize & 1) << 24)
-          |  ((uint32_t)(scale_en & 1) << 25)
-          |  ((uint32_t)(L->has_psize & 1) << 26)
-          |  ((uint32_t)(indexed_blend & 1) << 27)
-          |  ((uint32_t)(indexed_0w & 1) << 28)
-          |  ((uint32_t)(tween_en & 1) << 29)
-          |  ((uint32_t)(L->has_blend_idx & 1) << 30)
-          |  ((uint32_t)((L->has_pos2 && L->has_norm2) ? 1 : 0) << 31);
+    /* [2.7 + 2.8 + DX8 Ph2 + Wave 2] Pack canonicalized feature/slot bits (zero dead bits to prevent duplicates!) */
+    {
+        int eff_norm_n         = (need_world_n || (need_cam_n && L->has_normal)) ? norm_n : 0;
+        int eff_local_viewer   = (do_light && do_spec) ? local_viewer : 0;
+        int eff_has_psize      = per_vtx_psize ? L->has_psize : 0;
+        int eff_has_beta       = (vb_cnt > 0) ? L->has_beta : 0;
+        int eff_has_blend_idx  = indexed_blend ? L->has_blend_idx : 0;
+        int eff_tween_norm2    = (tween_en && need_world_n && L->has_norm2) ? 1 : 0;
+        uint32_t eff_norm_in   = (L->has_normal && (need_world_n || need_cam_n)) ? L->norm_in : 0u;
+        uint32_t eff_diff_in   = L->has_diff ? L->diff_in : 0u;
+        uint32_t eff_spec_in   = L->has_spec ? L->spec_in : 0u;
+        uint32_t eff_psize_in  = eff_has_psize ? L->psize_in : 0u;
+        uint32_t eff_bidx_in   = eff_has_blend_idx ? L->blend_idx_in : 0u;
+        uint32_t eff_beta_cnt  = eff_has_beta ? L->beta_cnt : 0u;
+        uint32_t eff_beta_in   = eff_has_beta ? L->beta_in : 0u;
+        uint32_t eff_pos2_in   = tween_en ? L->pos2_in : 0u;
+        uint32_t eff_norm2_in  = eff_tween_norm2 ? L->norm2_in : 0u;
+        int eff_bidx_d3dc      = eff_has_blend_idx ? L->blend_idx_is_d3dcolor : 0;
 
-    /* 5. Build Collision-Free VS Cache Key (0 bitfield overlaps across all 8 stages & decl slots!) */
-    vk[0] = ((uint32_t)is_rhw)
-          | ((uint32_t)(vb_cnt & 3) << 1)
-          | ((uint32_t)L->has_normal << 3)
-          | ((uint32_t)L->has_diff << 4)
-          | ((uint32_t)L->has_spec << 5)
-          | ((uint32_t)do_light << 6)
-          | ((uint32_t)do_spec << 7)
-          | ((uint32_t)local_viewer << 8)
-          | ((fog_mode & 7u) << 9)
-          | ((fog_dist_src & 7u) << 12)
-          | ((mat_d & 3u) << 15)
-          | ((mat_a & 3u) << 17)
-          | ((mat_e & 3u) << 19)
-          | ((mat_s & 3u) << 21)
-          | (((num_stages - 1u) & 7u) << 23)
-          | ((uint32_t)L->has_beta << 26)
-          | ((L->ntex & 15u) << 27);
+        vk[1] |= ((clip_vecs & 3u) << 20)
+              |  ((uint32_t)(eff_norm_n & 1) << 23)
+              |  ((uint32_t)(per_vtx_psize & 1) << 24)
+              |  ((uint32_t)(scale_en & 1) << 25)
+              |  ((uint32_t)(eff_has_psize & 1) << 26)
+              |  ((uint32_t)(indexed_blend & 1) << 27)
+              |  ((uint32_t)(indexed_0w & 1) << 28)
+              |  ((uint32_t)(tween_en & 1) << 29)
+              |  ((uint32_t)(eff_has_blend_idx & 1) << 30)
+              |  ((uint32_t)(eff_tween_norm2 & 1) << 31);
 
-    /* Pack exact attribute input slots in vk[2] & vk[VS_KEY_BASE_EXTRA..+1] */
-    vk[2] = (L->n_elems & 0x1Fu)
-          | ((L->pos_in & 0xFu) << 5)
-          | ((L->norm_in & 0xFu) << 9)
-          | ((L->diff_in & 0xFu) << 13)
-          | ((L->spec_in & 0xFu) << 17)
-          | ((L->psize_in & 0xFu) << 21)
-          | ((L->blend_idx_in & 0xFu) << 25)
-          | ((L->beta_cnt & 7u) << 29);
+        /* 5. Build Collision-Free VS Cache Key (0 bitfield overlaps across all 8 stages & decl slots!) */
+        vk[0] = ((uint32_t)is_rhw)
+              | ((uint32_t)(vb_cnt & 3) << 1)
+              | ((uint32_t)L->has_normal << 3)
+              | ((uint32_t)L->has_diff << 4)
+              | ((uint32_t)L->has_spec << 5)
+              | ((uint32_t)do_light << 6)
+              | ((uint32_t)do_spec << 7)
+              | ((uint32_t)eff_local_viewer << 8)
+              | ((fog_mode & 7u) << 9)
+              | ((fog_dist_src & 7u) << 12)
+              | ((mat_d & 3u) << 15)
+              | ((mat_a & 3u) << 17)
+              | ((mat_e & 3u) << 19)
+              | ((mat_s & 3u) << 21)
+              | (((num_stages - 1u) & 7u) << 23)
+              | ((uint32_t)eff_has_beta << 26);
 
-    vk[VS_KEY_BASE_EXTRA] = (L->beta_in & 0xFu)
-                          | ((L->pos2_in & 0xFu) << 4)
-                          | ((L->norm2_in & 0xFu) << 8)
-                          | ((uint32_t)(L->blend_idx_is_d3dcolor & 1) << 12);
-    vk[VS_KEY_BASE_EXTRA + 1u] = 0u;
+        /* Pack exact attribute input slots in vk[2] & vk[VS_KEY_BASE_EXTRA..+1] */
+        vk[2] = (L->n_elems & 0x1Fu)
+              | ((L->pos_in & 0xFu) << 5)
+              | ((eff_norm_in & 0xFu) << 9)
+              | ((eff_diff_in & 0xFu) << 13)
+              | ((eff_spec_in & 0xFu) << 17)
+              | ((eff_psize_in & 0xFu) << 21)
+              | ((eff_bidx_in & 0xFu) << 25)
+              | ((eff_beta_cnt & 7u) << 29);
+
+        vk[VS_KEY_BASE_EXTRA] = (eff_beta_in & 0xFu)
+                              | ((eff_pos2_in & 0xFu) << 4)
+                              | ((eff_norm2_in & 0xFu) << 8)
+                              | ((uint32_t)(eff_bidx_d3dc & 1) << 12);
+        vk[VS_KEY_BASE_EXTRA + 1u] = 0u;
+    }
 
     for (s = 0u; s < num_stages; s++) {
         uint32_t sk = (tci_mode[s] & 3u)
@@ -10940,6 +11284,7 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
             while (ctx->vs_cache[idx].handle != 0u) {
                 if (ctx->vs_cache[idx].hash == hval &&
                     d3d_memeq_dw(ctx->vs_cache[idx].k, vk, VS_KEY_DWORDS)) {
+                    ctx->vs_cache[idx].last_frame = ctx->frame_seq;
                     vs_h = ctx->vs_cache[idx].handle;
                     break;
                 }
@@ -11446,14 +11791,19 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                 vs_h = ctx->bound_vs;
             } else {
                 if (ctx->vs_n >= VS_CACHE_LIMIT) {
-                    uint32_t ev = (hval ^ (uint32_t)ctx->vs_n) & VS_CACHE_MASK;
-                    uint32_t steps, bi, bj;
+                    uint32_t ev = VS_CACHE_SIZE, best_age = 0u, steps, bi, bj;
+                    uint32_t now_f = ctx->frame_seq;
                     for (steps = 0u; steps < VS_CACHE_SIZE; steps++) {
-                        if (ctx->vs_cache[ev].handle != 0u &&
-                            ctx->vs_cache[ev].handle != ctx->bound_vs) break;
-                        ev = (ev + 1u) & VS_CACHE_MASK;
+                        if (ctx->vs_cache[steps].handle != 0u &&
+                            ctx->vs_cache[steps].handle != ctx->bound_vs) {
+                            uint32_t age = now_f - ctx->vs_cache[steps].last_frame;
+                            if (ev == VS_CACHE_SIZE || age > best_age) {
+                                ev = steps;
+                                best_age = age;
+                            }
+                        }
                     }
-                    if (ctx->vs_cache[ev].handle != 0u) {
+                    if (ev < VS_CACHE_SIZE && ctx->vs_cache[ev].handle != 0u) {
                         if (ctx->vs_mru_h == ctx->vs_cache[ev].handle) ctx->vs_mru_h = 0u;
                         cb_destroy_object(ctx, VIRGL_OBJECT_SHADER, ctx->vs_cache[ev].handle);
                         bi = ev; bj = ev;
@@ -11475,8 +11825,9 @@ static __attribute__((noinline)) void sync_viewport_vs_and_consts(d3d_ctx_t *ctx
                 vs_h = ctx->next_handle++;
                 cb_create_shader(ctx, vs_h, PIPE_SHADER_VERTEX, tb.buf);
                 d3d_memcpy(ctx->vs_cache[idx].k, vk, VS_KEY_DWORDS * 4u);
-                ctx->vs_cache[idx].hash   = hval;
-                ctx->vs_cache[idx].handle = vs_h;
+                ctx->vs_cache[idx].hash       = hval;
+                ctx->vs_cache[idx].handle     = vs_h;
+                ctx->vs_cache[idx].last_frame = ctx->frame_seq;
                 ctx->vs_n++;
             }
         }
@@ -11752,10 +12103,16 @@ static int ctx_try_get_static_buf_by_fp_cached(d3d_ctx_t *ctx, uint32_t vb_fp,
     if (!gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
                            want_ib ? VIRGL_BIND_INDEX_BUFFER : VIRGL_BIND_VERTEX_BUFFER,
                            snap_size, 1u, 0u, 0u, &rinfo)) {
-        if (ctx->static_vb_free_top < MAX_STATIC_VBS) {
-            ctx->static_vb_free[ctx->static_vb_free_top++] = (uint16_t)free_slot;
+        if (ctx->zombie_n == 0u ||
+            (ctx_drain_zombies(ctx, 1),
+             !gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
+                                want_ib ? VIRGL_BIND_INDEX_BUFFER : VIRGL_BIND_VERTEX_BUFFER,
+                                snap_size, 1u, 0u, 0u, &rinfo))) {
+            if (ctx->static_vb_free_top < MAX_STATIC_VBS) {
+                ctx->static_vb_free[ctx->static_vb_free_top++] = (uint16_t)free_slot;
+            }
+            return 0;
         }
-        return 0;
     }
     /* Brand-new GPU resource has never been drawn yet: direct chunked inline upload is 100% race-free! */
     cb_inline_write_buf_chunked(ctx, rinfo.res_id, 0u, raw_vb_base, snap_size);
@@ -12049,7 +12406,7 @@ static void dx8_apply_vs_decl_consts(d3d_ctx_t *ctx, DWORD handle) {
             if (!d3d_memeq_dw(ctx->vs8_consts[r], vs->decl_consts.const_vals[r], 4u)) {
                 d3d_memcpy(ctx->vs8_consts[r], vs->decl_consts.const_vals[r], 16u);
                 ctx->vs8_consts_dirty = 1;
-                ctx->dirty |= CTX_DIRTY_VS_PROG;
+                ctx->dirty |= CTX_DIRTY_VS_PROG_CONST;
             }
         }
     }
@@ -12316,11 +12673,88 @@ static void bind_ps_fallback_fs(d3d_ctx_t *ctx) {
     }
 }
 
+/* [Wave 2] Zero-copy 256-byte-aligned UBO ring streaming for DX8 vs_1_0 / vs_1_1 CONST[1][0..max_c-1]:
+ * Shrinks per-draw cb[] command footprint from 391 DW (1,564 B) SET_CONSTANT_BUFFER to 6 DW SET_UNIFORM_BUFFER! */
+static void sync_dx8_vs_ubo_consts(d3d_ctx_t *ctx, dx8_vs_t *vs) {
+    uint32_t max_c = (uint32_t)vs->info.max_const_used;
+    uint32_t need_bytes;
+    int cur_has_defs;
+    if (max_c == 0u) return;
+    if (max_c > VS8_MAX_CONSTS) max_c = VS8_MAX_CONSTS;
+    need_bytes   = max_c * 16u;
+    cur_has_defs = (vs->def_consts != NULL) ? 1 : 0;
+
+    if (ctx->vs8_consts_dirty || !ctx->bound_ubo_res ||
+        need_bytes > ctx->bound_ubo_len ||
+        (cur_has_defs && ctx->last_vs8_def_obj != vs) ||
+        (!cur_has_defs && ctx->last_vs8_had_defs)) {
+        uint8_t idx = ctx->ubo_buf_idx;
+        uint32_t cur_ubo = ctx->ubo_res_id[idx];
+        uint32_t ubo_off;
+        uint32_t *p;
+        if (!cur_ubo) return;
+        ubo_off = (ctx->ubo_cursor + 255u) & ~255u;
+        if (ubo_off + need_bytes > DYN_UBO_BYTES) {
+            gpu_drain_and_reset_ubo(ctx);
+            idx     = ctx->ubo_buf_idx;
+            cur_ubo = ctx->ubo_res_id[idx];
+            ubo_off = 0u;
+        }
+        if (__builtin_expect(ctx->ubo_backing[idx] != NULL, 1)) {
+            uint8_t *dst = ctx->ubo_backing[idx] + ubo_off;
+            d3d_memcpy(dst, ctx->vs8_consts, need_bytes);
+            if (vs->def_consts) {
+                uint32_t r;
+                for (r = 0u; r < max_c; r++) {
+                    if (vs->def_consts->const_mask[r >> 5] & (1u << (r & 31u))) {
+                        d3d_copy16(dst + r * 16u, vs->def_consts->const_vals[r]);
+                    }
+                }
+            }
+            ctx->ubo_cursor = ubo_off + need_bytes;
+            ctx->ubo_slot_epoch[idx] = ctx->pres_epoch;
+        } else {
+            uint32_t ndw = need_bytes >> 2;
+            uint32_t *iw = cb_alloc(ctx, 12u + ndw);
+            uint8_t *dst = (uint8_t *)(iw + 12u);
+            iw[0]  = VIRGL_CMD0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, 0u, 11u + ndw);
+            iw[1]  = cur_ubo; iw[2] = 0u; iw[3] = 0u;
+            iw[4]  = need_bytes; iw[5] = 0u;
+            iw[6]  = ubo_off; iw[7] = 0u; iw[8] = 0u;
+            iw[9]  = need_bytes; iw[10] = 1u; iw[11] = 1u;
+            d3d_memcpy(dst, ctx->vs8_consts, need_bytes);
+            if (vs->def_consts) {
+                uint32_t r;
+                for (r = 0u; r < max_c; r++) {
+                    if (vs->def_consts->const_mask[r >> 5] & (1u << (r & 31u))) {
+                        d3d_copy16(dst + r * 16u, vs->def_consts->const_vals[r]);
+                    }
+                }
+            }
+            ctx->ubo_cursor = ubo_off + need_bytes;
+            ctx->ubo_slot_epoch[idx] = ctx->pres_epoch;
+        }
+        p = cb_alloc(ctx, 6u);
+        p[0] = VIRGL_CMD0(VIRGL_CCMD_SET_UNIFORM_BUFFER, 0u, 5u);
+        p[1] = PIPE_SHADER_VERTEX;
+        p[2] = 1u;
+        p[3] = ubo_off;
+        p[4] = need_bytes;
+        p[5] = cur_ubo;
+        ctx->bound_ubo_res     = cur_ubo;
+        ctx->bound_ubo_off     = ubo_off;
+        ctx->bound_ubo_len     = need_bytes;
+        ctx->vs8_consts_dirty  = 0;
+        ctx->last_vs8_had_defs = (uint8_t)cur_has_defs;
+        ctx->last_vs8_def_obj  = cur_has_defs ? vs : NULL;
+    }
+}
+
 static __attribute__((noinline)) void bind_dx8_prog_vs(d3d_ctx_t *ctx, dx8_vs_t *vs,
                              uint32_t *out_fs_fog_mode, uint32_t *out_fs_fog_use_z) {
     uint32_t vw = ctx->vp_w ? ctx->vp_w : ctx->rt_w;
     uint32_t vh = ctx->vp_h ? ctx->vp_h : ctx->rt_h;
-    uint32_t aux_slot, need_n, pmin_u, pmax_u;
+    uint32_t pmin_u, pmax_u;
     ctx_sync_viewport(ctx, 0);
 
     if (vs->ve_handle && ctx->bound_ve != vs->ve_handle) {
@@ -12362,10 +12796,6 @@ static __attribute__((noinline)) void bind_dx8_prog_vs(d3d_ctx_t *ctx, dx8_vs_t 
         if (out_fs_fog_use_z) *out_fs_fog_use_z = fuz;
     }
 
-    aux_slot = (uint32_t)vs->info.aux_const_slot;
-    if (aux_slot > VS8_MAX_CONSTS) aux_slot = VS8_MAX_CONSTS;
-    need_n = aux_slot + 1u;
-
     {
         DWORD r_pmin = ctx->rs[MY_D3DRS_POINTSIZE_MIN];
         DWORD r_pmax = ctx->rs[MY_D3DRS_POINTSIZE_MAX];
@@ -12385,49 +12815,29 @@ static __attribute__((noinline)) void bind_dx8_prog_vs(d3d_ctx_t *ctx, dx8_vs_t 
         pmax_u = ctx->cached_pt_pmax_u;
     }
 
-    {
-        int cur_has_defs = (vs->def_consts != NULL) ? 1 : 0;
-        if (ctx->vs8_consts_dirty || ctx->vs_const_mode != 100 ||
-            need_n > ctx->vs_const_uploaded_n ||
-            aux_slot != ctx->last_vs8_aux_slot ||
-            vw != ctx->last_vs8_vw || vh != ctx->last_vs8_vh ||
-            pmin_u != ctx->last_vs8_pmin || pmax_u != ctx->last_vs8_pmax ||
-            (cur_has_defs && ctx->last_vs8_def_obj != vs) ||
-            (!cur_has_defs && ctx->last_vs8_had_defs)) {
-            uint32_t *p = cb_alloc(ctx, 3u + need_n * 4u);
-            uint32_t *dst_c = p + 3u;
-            p[0] = VIRGL_CMD0(VIRGL_CCMD_SET_CONSTANT_BUFFER, 0u, 2u + need_n * 4u);
-            p[1] = PIPE_SHADER_VERTEX;
-            p[2] = 0u;
-            if (aux_slot > 0u) {
-                d3d_memcpy(dst_c, ctx->vs8_consts, aux_slot * 16u);
-                if (vs->def_consts) {
-                    uint32_t r;
-                    for (r = 0u; r < aux_slot && r < VS8_MAX_CONSTS; r++) {
-                        if (vs->def_consts->const_mask[r >> 5] & (1u << (r & 31u))) {
-                            d3d_copy16(&dst_c[r * 4u], vs->def_consts->const_vals[r]);
-                        }
-                    }
-                }
-                dst_c += aux_slot * 4u;
-            }
-            /* CONST[aux_const_slot] = { +1.0f/vw, -1.0f/vh, pt_min, pt_max } */
-            dst_c[0] = f2u(ctx->vp_inv_w);
-            dst_c[1] = f2u(ctx->vp_neg_inv_h);
-            dst_c[2] = pmin_u;
-            dst_c[3] = pmax_u;
-            ctx->vs8_consts_dirty    = 0;
-            ctx->vs_const_mode       = 100;
-            ctx->vs_const_uploaded_n = need_n;
-            ctx->last_vs8_vw         = vw;
-            ctx->last_vs8_vh         = vh;
-            ctx->last_vs8_pmin       = pmin_u;
-            ctx->last_vs8_pmax       = pmax_u;
-            ctx->last_vs8_aux_slot   = aux_slot;
-            ctx->last_vs8_had_defs   = (uint8_t)cur_has_defs;
-            ctx->last_vs8_def_obj    = cur_has_defs ? vs : NULL;
-        }
+    /* CONST[0] = 1-vec4 aux uniform { +1.0f/vw, -1.0f/vh, pt_min, pt_max } (uploaded ONLY on VP/ptsize/mode change!) */
+    if (ctx->vs_const_mode != 100 || ctx->vs_const_uploaded_n < 1u ||
+        vw != ctx->last_vs8_vw || vh != ctx->last_vs8_vh ||
+        pmin_u != ctx->last_vs8_pmin || pmax_u != ctx->last_vs8_pmax) {
+        uint32_t *p = cb_alloc(ctx, 7u);
+        p[0] = VIRGL_CMD0(VIRGL_CCMD_SET_CONSTANT_BUFFER, 0u, 6u);
+        p[1] = PIPE_SHADER_VERTEX;
+        p[2] = 0u;
+        p[3] = f2u(ctx->vp_inv_w);
+        p[4] = f2u(ctx->vp_neg_inv_h);
+        p[5] = pmin_u;
+        p[6] = pmax_u;
+        ctx->vs_const_mode       = 100;
+        ctx->vs_const_uploaded_n = 1u;
+        ctx->last_vs8_vw         = vw;
+        ctx->last_vs8_vh         = vh;
+        ctx->last_vs8_pmin       = pmin_u;
+        ctx->last_vs8_pmax       = pmax_u;
+        ctx->last_vs8_aux_slot   = 0u;
     }
+
+    /* CONST[1][0..max_c-1] = DX8 vs_1_1 constants streamed via 256B-aligned UBO ring */
+    sync_dx8_vs_ubo_consts(ctx, vs);
 }
 
 static __attribute__((noinline)) void bind_dx8_prog_ps(d3d_ctx_t *ctx, dx8_ps_t *ps,
@@ -12454,7 +12864,9 @@ static __attribute__((noinline)) void bind_dx8_prog_ps(d3d_ctx_t *ctx, dx8_ps_t 
         ttargets[s] = tt;
         vkey |= ((uint64_t)tt << (s * 2u));
         if (used_mask & (1u << s)) {
-            masked_bump |= (uint16_t)(bump_signed_modes & (3u << (s * 2u)));
+            if (ps->uses_bump_mask & (1u << s)) {
+                masked_bump |= (uint16_t)(bump_signed_modes & (3u << (s * 2u)));
+            }
             if (!is_ps14 && s < 4u && (ctx->tss[s][D3DTSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED)) {
                 ps_proj_mask |= (uint8_t)(1u << s);
             }
@@ -12476,6 +12888,7 @@ static __attribute__((noinline)) void bind_dx8_prog_ps(d3d_ctx_t *ctx, dx8_ps_t 
 
     for (i = 0; i < (int)MAX_DX8_PS_VARS; i++) {
         if (ps->vars[i].used && ps->vars[i].key == vkey) {
+            ps->vars[i].last_frame = ctx->frame_seq;
             var = &ps->vars[i];
             break;
         }
@@ -12507,19 +12920,26 @@ static __attribute__((noinline)) void bind_dx8_prog_ps(d3d_ctx_t *ctx, dx8_ps_t 
             if (!ps->vars[i].used) { var = &ps->vars[i]; break; }
         }
         if (!var) {
-            int ev = ps->var_evict % (int)MAX_DX8_PS_VARS;
+            int ev = -1;
+            uint32_t best_age = 0u, now_f = ctx->frame_seq;
             for (i = 0; i < (int)MAX_DX8_PS_VARS; i++) {
-                if (ps->vars[ev].virgl_ps_handle != ctx->bound_fs) break;
-                ev = (ev + 1) % (int)MAX_DX8_PS_VARS;
+                if (ps->vars[i].virgl_ps_handle != ctx->bound_fs) {
+                    uint32_t age = now_f - ps->vars[i].last_frame;
+                    if (ev < 0 || age > best_age) {
+                        ev = i;
+                        best_age = age;
+                    }
+                }
             }
+            if (ev < 0) ev = 0;
             if (ps->vars[ev].virgl_ps_handle) {
                 cb_destroy_object(ctx, VIRGL_OBJECT_SHADER, ps->vars[ev].virgl_ps_handle);
             }
-            ps->var_evict = (ev + 1) % (int)MAX_DX8_PS_VARS;
             var = &ps->vars[ev];
         }
         var->used            = 1;
         var->key             = vkey;
+        var->last_frame      = ctx->frame_seq;
         var->info            = info;
         var->virgl_ps_handle = ctx->next_handle++;
         cb_create_shader(ctx, var->virgl_ps_handle, PIPE_SHADER_FRAGMENT, ctx->tgsi_scratch);
@@ -12653,8 +13073,17 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
         ctx->dirty |= CTX_DIRTY_RS | CTX_DIRTY_FFP_VS;
     }
     if (prog_vs != ctx->last_draw_prog_vs) {
-        ctx->dirty |= CTX_DIRTY_VS_PROG | CTX_DIRTY_FFP_VS | CTX_DIRTY_VE | CTX_DIRTY_RS |
-                      CTX_DIRTY_FFP_FS | CTX_DIRTY_PS_PROG;
+        if ((prog_vs != NULL) != (ctx->last_draw_prog_vs != NULL)) {
+            /* Crossing FFP <-> vs_1_1 boundary: full pipeline re-sync */
+            ctx->dirty |= CTX_DIRTY_VS_PROG | CTX_DIRTY_FFP_VS | CTX_DIRTY_VE | CTX_DIRTY_RS |
+                          CTX_DIRTY_FFP_FS | CTX_DIRTY_PS_PROG;
+        } else {
+            /* Switching between two programmable vs_1_1 shaders: never dirty FS/PS/FFP! */
+            ctx->dirty |= CTX_DIRTY_VS_PROG | CTX_DIRTY_VE;
+            if (is_pts && prog_vs->info.writes_pts != ctx->last_draw_prog_vs->info.writes_pts) {
+                ctx->dirty |= CTX_DIRTY_RS;
+            }
+        }
     }
     if (prog_ps != ctx->last_draw_prog_ps) {
         ctx->dirty |= CTX_DIRTY_PS_PROG | CTX_DIRTY_FFP_FS | CTX_DIRTY_FFP_VS |
@@ -12676,8 +13105,11 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
     if (ctx->bound_zs_smask != ctx->cur_zs_smask) {
         ctx->dirty |= CTX_DIRTY_DSA;
     }
-    if (prog_vs && (ctx->vs8_consts_dirty || ctx->clip_state_dirty)) {
+    if (prog_vs && ctx->clip_state_dirty) {
         ctx->dirty |= CTX_DIRTY_VS_PROG;
+    }
+    if (prog_vs && ctx->vs8_consts_dirty) {
+        ctx->dirty |= CTX_DIRTY_VS_PROG_CONST;
     }
     if (prog_ps && (ctx->ps8_consts_dirty || ctx->fs_bump_dirty || ctx->fs_fog_dirty)) {
         ctx->dirty |= CTX_DIRTY_PS_PROG;
@@ -12761,8 +13193,12 @@ static __attribute__((noinline)) void bind_pipeline_for_draw_slow(d3d_ctx_t *ctx
                 ctx->last_fs_fog_en   = (uint8_t)fs_fog_use_z;
                 ctx->dirty |= CTX_DIRTY_FFP_FS | CTX_DIRTY_PS_PROG;
             }
-            ctx->dirty &= ~(CTX_DIRTY_VS_PROG | CTX_DIRTY_VE);
+            ctx->dirty &= ~(CTX_DIRTY_VS_PROG | CTX_DIRTY_VS_PROG_CONST | CTX_DIRTY_VE);
         } else {
+            if (ctx->dirty & CTX_DIRTY_VS_PROG_CONST) {
+                sync_dx8_vs_ubo_consts(ctx, prog_vs);
+                ctx->dirty &= ~CTX_DIRTY_VS_PROG_CONST;
+            }
             proj_mask    = (uint32_t)ctx->last_proj_mask;
             fs_fog_mode  = (uint32_t)ctx->last_fs_fog_mode;
             fs_fog_use_z = (uint32_t)ctx->last_fs_fog_en;
@@ -12848,8 +13284,9 @@ static inline void bind_pipeline_for_draw(d3d_ctx_t *ctx, DWORD fvf, const fvf_l
     int is_rhw     = (!prog_vs && L->is_rhw) ? 1 : 0;
     DWORD decl_hdl = decl_vs ? decl_vs->handle : 0u;
     if (__builtin_expect(
-            ((ctx->dirty | (uint32_t)ctx->fb_dirty |
-              (uint32_t)ctx->rt_needs_upload | (uint32_t)ctx->zs_needs_upload) == 0u) &&
+            ((ctx->dirty & ~CTX_DIRTY_VS_PROG_CONST) | (uint32_t)ctx->fb_dirty |
+             (uint32_t)ctx->vp_dirty |
+             (uint32_t)ctx->rt_needs_upload | (uint32_t)ctx->zs_needs_upload) == 0u &&
             ctx->cached_surf_gen == g_surf_gen &&
             ctx->cached_tex_mod_gen == g_tex_mod_gen &&
             !ctx->any_bound_sysmem_tex &&
@@ -12859,6 +13296,10 @@ static inline void bind_pipeline_for_draw(d3d_ctx_t *ctx, DWORD fvf, const fvf_l
             is_rhw == ctx->last_draw_is_rhw &&
             prog_vs == ctx->last_draw_prog_vs &&
             ctx->cur_ps_obj == ctx->last_draw_prog_ps, 1)) {
+        if (ctx->dirty & CTX_DIRTY_VS_PROG_CONST) {
+            if (prog_vs) sync_dx8_vs_ubo_consts(ctx, prog_vs);
+            ctx->dirty = 0u;
+        }
         return;
     }
     bind_pipeline_for_draw_slow(ctx, fvf, L, pipe_prim, prog_vs, decl_vs);
@@ -14019,13 +14460,17 @@ static void destroy_ctx_slot(int slot) {
     ctx->static_vb_bytes = 0u;
     ctx->static_ib_bytes = 0u;
 
+    /* Drain any deferred zombie resources before tearing down the context */
+    ctx_drain_zombies(ctx, 1);
+
     if (ctx->bb_res_id)     gpu_destroy_res(ctx, ctx->bb_res_id);
     if (ctx->pres_res_id)   gpu_destroy_res(ctx, ctx->pres_res_id);
     if (ctx->bb_zs_res_id)  gpu_destroy_res(ctx, ctx->bb_zs_res_id);
-    if (ctx->vb_res_id[0])  gpu_destroy_res(ctx, ctx->vb_res_id[0]);
-    if (ctx->vb_res_id[1])  gpu_destroy_res(ctx, ctx->vb_res_id[1]);
-    if (ctx->ib_res_id[0])  gpu_destroy_res(ctx, ctx->ib_res_id[0]);
-    if (ctx->ib_res_id[1])  gpu_destroy_res(ctx, ctx->ib_res_id[1]);
+    for (i = 0; i < (int)DYN_RING_SLOTS; i++) {
+        if (ctx->vb_res_id[i])  gpu_destroy_res(ctx, ctx->vb_res_id[i]);
+        if (ctx->ib_res_id[i])  gpu_destroy_res(ctx, ctx->ib_res_id[i]);
+        if (ctx->ubo_res_id[i]) gpu_destroy_res(ctx, ctx->ubo_res_id[i]);
+    }
     if (ctx->white_res_id)  gpu_destroy_res(ctx, ctx->white_res_id);
     if (ctx->black_res_id)  gpu_destroy_res(ctx, ctx->black_res_id);
     if (ctx->gamma_lut_res) gpu_destroy_res(ctx, ctx->gamma_lut_res);
@@ -14201,8 +14646,8 @@ static DWORD WINAPI ContextCreate32(LPD3DHAL_CONTEXTCREATEDATA pd) {
     init_rt = resolve_surf_lcl_preserve_state(dd_lcl, rt_lcl, 1);
     init_zs = resolve_surf_lcl_preserve_state(dd_lcl, zs_lcl, 0);
 
-    /* [Wave C + Batch 2] Allocate double-buffered 4 MB streaming dynamic vertex buffers
-     * with independent PR_SHARED backing pages for zero-copy coalesced VIRGL_CCMD_TRANSFER3D! */
+    /* [Wave C + Batch 2 + Wave 2] Allocate triple-buffered 4 MB streaming dynamic vertex buffers
+     * with independent PR_SHARED backing pages (graceful fallback to 2 or 1 slots if RAM constrained) */
     if (!gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
                            VIRGL_BIND_VERTEX_BUFFER, DYN_VB_BYTES, 1u, 0u, DYN_VB_BYTES, &rinfo)) {
         g_ctxs[slot] = ctx;
@@ -14212,18 +14657,25 @@ static DWORD WINAPI ContextCreate32(LPD3DHAL_CONTEXTCREATEDATA pd) {
     }
     ctx->vb_res_id[0]  = rinfo.res_id;
     ctx->vb_backing[0] = (uint8_t *)(uintptr_t)rinfo.backing_linear;
-    if (gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
-                          VIRGL_BIND_VERTEX_BUFFER, DYN_VB_BYTES, 1u, 0u, DYN_VB_BYTES, &rinfo)) {
-        ctx->vb_res_id[1]  = rinfo.res_id;
-        ctx->vb_backing[1] = (uint8_t *)(uintptr_t)rinfo.backing_linear;
-    } else if (gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
-                                 VIRGL_BIND_VERTEX_BUFFER, DYN_VB_BYTES, 1u, 0u, 0u, &rinfo)) {
-        ctx->vb_res_id[1]  = rinfo.res_id;
-        ctx->vb_backing[1] = NULL;
+    ctx->vb_num_slots  = 1u;
+    for (i = 1; i < (int)DYN_RING_SLOTS; i++) {
+        if (gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
+                              VIRGL_BIND_VERTEX_BUFFER, DYN_VB_BYTES, 1u, 0u, DYN_VB_BYTES, &rinfo)) {
+            ctx->vb_res_id[i]  = rinfo.res_id;
+            ctx->vb_backing[i] = (uint8_t *)(uintptr_t)rinfo.backing_linear;
+            ctx->vb_num_slots  = (uint8_t)(i + 1);
+        } else if (i == 1 && gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
+                                               VIRGL_BIND_VERTEX_BUFFER, DYN_VB_BYTES, 1u, 0u, 0u, &rinfo)) {
+            ctx->vb_res_id[1]  = rinfo.res_id;
+            ctx->vb_backing[1] = NULL;
+            ctx->vb_num_slots  = 2u;
+            break;
+        } else {
+            break;
+        }
     }
 
-    /* [Wave C + Batch 2] Allocate double-buffered 1 MB streaming hardware index buffers
-     * with independent PR_SHARED backing pages for zero-copy coalesced VIRGL_CCMD_TRANSFER3D! */
+    /* [Wave C + Batch 2 + Wave 2] Allocate triple-buffered 1 MB streaming hardware index buffers */
     if (!gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
                            VIRGL_BIND_INDEX_BUFFER, DYN_IB_BYTES, 1u, 0u, DYN_IB_BYTES, &rinfo)) {
         g_ctxs[slot] = ctx;
@@ -14233,14 +14685,47 @@ static DWORD WINAPI ContextCreate32(LPD3DHAL_CONTEXTCREATEDATA pd) {
     }
     ctx->ib_res_id[0]  = rinfo.res_id;
     ctx->ib_backing[0] = (uint8_t *)(uintptr_t)rinfo.backing_linear;
+    ctx->ib_num_slots  = 1u;
+    for (i = 1; i < (int)DYN_RING_SLOTS; i++) {
+        if (gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
+                              VIRGL_BIND_INDEX_BUFFER, DYN_IB_BYTES, 1u, 0u, DYN_IB_BYTES, &rinfo)) {
+            ctx->ib_res_id[i]  = rinfo.res_id;
+            ctx->ib_backing[i] = (uint8_t *)(uintptr_t)rinfo.backing_linear;
+            ctx->ib_num_slots  = (uint8_t)(i + 1);
+        } else if (i == 1 && gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
+                                               VIRGL_BIND_INDEX_BUFFER, DYN_IB_BYTES, 1u, 0u, 0u, &rinfo)) {
+            ctx->ib_res_id[1]  = rinfo.res_id;
+            ctx->ib_backing[1] = NULL;
+            ctx->ib_num_slots  = 2u;
+            break;
+        } else {
+            break;
+        }
+    }
+
+    /* [Wave 2] Allocate triple-buffered 1 MB streaming UBO ring for DX8 vs_1_0 / vs_1_1 CONST[1] */
     if (gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
-                          VIRGL_BIND_INDEX_BUFFER, DYN_IB_BYTES, 1u, 0u, DYN_IB_BYTES, &rinfo)) {
-        ctx->ib_res_id[1]  = rinfo.res_id;
-        ctx->ib_backing[1] = (uint8_t *)(uintptr_t)rinfo.backing_linear;
+                          VIRGL_BIND_CONSTANT_BUFFER, DYN_UBO_BYTES, 1u, 0u, DYN_UBO_BYTES, &rinfo)) {
+        ctx->ubo_res_id[0]  = rinfo.res_id;
+        ctx->ubo_backing[0] = (uint8_t *)(uintptr_t)rinfo.backing_linear;
+        ctx->ubo_num_slots  = 1u;
     } else if (gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
-                                 VIRGL_BIND_INDEX_BUFFER, DYN_IB_BYTES, 1u, 0u, 0u, &rinfo)) {
-        ctx->ib_res_id[1]  = rinfo.res_id;
-        ctx->ib_backing[1] = NULL;
+                                 VIRGL_BIND_CONSTANT_BUFFER, DYN_UBO_BYTES, 1u, 0u, 0u, &rinfo)) {
+        ctx->ubo_res_id[0]  = rinfo.res_id;
+        ctx->ubo_backing[0] = NULL;
+        ctx->ubo_num_slots  = 1u;
+    }
+    if (ctx->ubo_num_slots > 0u) {
+        for (i = 1; i < (int)DYN_RING_SLOTS; i++) {
+            if (gpu_create_res_ex(ctx, VIRGL_PIPE_BUFFER, PIPE_FORMAT_R8_UNORM,
+                                  VIRGL_BIND_CONSTANT_BUFFER, DYN_UBO_BYTES, 1u, 0u, DYN_UBO_BYTES, &rinfo)) {
+                ctx->ubo_res_id[i]  = rinfo.res_id;
+                ctx->ubo_backing[i] = (uint8_t *)(uintptr_t)rinfo.backing_linear;
+                ctx->ubo_num_slots  = (uint8_t)(i + 1);
+            } else {
+                break;
+            }
+        }
     }
 
     /* 1x1 white fallback texture */
@@ -15767,8 +16252,9 @@ static __attribute__((noinline)) void dx8_draw_streams_indexed(
         }
     }
 
-    /* [Wave C] ZERO-SCAN FAST PATH: Static VB(s) + Promoted Static IB + Native DRAW_VBO index_bias! */
-    if (all_static && sib_res != 0u && !base_is_bytes && base_vtx >= 0 &&
+    /* [Wave C + Wave 2] ZERO-SCAN FAST PATH: Static VB(s) + Promoted Static IB + Native signed DRAW_VBO index_bias! */
+    if (all_static && sib_res != 0u && !base_is_bytes &&
+        (base_vtx >= 0 || (num_verts_hint > 0u && (int64_t)base_vtx + (int64_t)min_idx_hint >= 0)) &&
         (uint64_t)start_idx_bytes + (uint64_t)icount * (uint64_t)ib_stride <= (uint64_t)sib_sz) {
         int wrap_needed = 0;
         int bounds_ok = 1;
@@ -15779,13 +16265,14 @@ static __attribute__((noinline)) void dx8_draw_streams_indexed(
             if (ctx_get_active_wrap_uv_mask(ctx, &vs->ff_layout, uv_wrap)) wrap_needed = 1;
         }
         if (!wrap_needed && num_verts_hint > 0u) {
-            if ((uint64_t)min_idx_hint + (uint64_t)num_verts_hint > 0x100000000ULL) {
+            int64_t lo_v = (int64_t)base_vtx + (int64_t)min_idx_hint;
+            int64_t hi_v = lo_v + (int64_t)num_verts_hint;
+            if (lo_v < 0 || hi_v <= lo_v || hi_v > 0x7FFFFFFFLL) {
                 bounds_ok = 0;
             } else {
                 for (s = 0u; s < num_slots; s++) {
                     if ((mask & (1u << s)) && s_stride[s] > 0u) {
-                        uint64_t hi_b = ((uint64_t)(uint32_t)base_vtx + (uint64_t)min_idx_hint +
-                                         (uint64_t)num_verts_hint) * (uint64_t)s_stride[s];
+                        uint64_t hi_b = (uint64_t)hi_v * (uint64_t)s_stride[s];
                         if (hi_b > (uint64_t)s_svb_sz[s]) { bounds_ok = 0; break; }
                     }
                 }
@@ -16304,8 +16791,9 @@ static __attribute__((noinline)) void dx8_draw_indexed(d3d_ctx_t *ctx, dp2_vb_st
     ctx_try_get_static_buf_by_fp_cached(ctx, ibs->fp_vidmem, NULL, ib_base, 1,
                                         &ctx->ib_vb_cache, &sib_res, &sib_sz, NULL, &sib_ug);
 
-    /* [Wave C] ZERO-SCAN FAST PATH: Static VB + Promoted Static IB + Native DRAW_VBO index_bias! */
-    if (dvbs->is_static && sib_res != 0u && !base_is_bytes && base_vtx >= 0 &&
+    /* [Wave C + Wave 2] ZERO-SCAN FAST PATH: Static VB + Promoted Static IB + Native signed DRAW_VBO index_bias! */
+    if (dvbs->is_static && sib_res != 0u && !base_is_bytes &&
+        (base_vtx >= 0 || (num_verts_hint > 0u && (int64_t)base_vtx + (int64_t)min_idx_hint >= 0)) &&
         stride_div_exact(dvbs->u_vb_off, dvbs->vtx_size, &vb_vtx) &&
         (uint64_t)start_idx_bytes + (uint64_t)icount * (uint64_t)ib_stride <= (uint64_t)sib_sz) {
         int wrap_needed = 0;
@@ -16317,12 +16805,12 @@ static __attribute__((noinline)) void dx8_draw_indexed(d3d_ctx_t *ctx, dp2_vb_st
             if (ctx_get_active_wrap_uv_mask(ctx, dvbs->layout, uv_wrap)) wrap_needed = 1;
         }
         if (!wrap_needed && num_verts_hint > 0u) {
-            if ((uint64_t)min_idx_hint + (uint64_t)num_verts_hint > 0x100000000ULL) {
+            int64_t lo_v = (int64_t)base_vtx + (int64_t)min_idx_hint;
+            int64_t hi_v = lo_v + (int64_t)num_verts_hint;
+            if (lo_v < 0 || hi_v <= lo_v || hi_v > 0x7FFFFFFFLL) {
                 bounds_ok = 0;
             } else {
-                uint64_t hi_b = ((uint64_t)(uint32_t)base_vtx + (uint64_t)min_idx_hint +
-                                 (uint64_t)num_verts_hint) * (uint64_t)dvbs->vtx_size +
-                                (uint64_t)dvbs->u_vb_off;
+                uint64_t hi_b = (uint64_t)hi_v * (uint64_t)dvbs->vtx_size + (uint64_t)dvbs->u_vb_off;
                 if (hi_b > (uint64_t)dvbs->static_vb_size) bounds_ok = 0;
             }
         }
@@ -17006,7 +17494,11 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
                         if (!d3d_memeq16_dw(ctx->m_proj, &st[i].matrix)) {
                             d3d_copy64(ctx->m_proj, &st[i].matrix);
                             ctx->mat_vp_dirty = 1;
-                            ctx->dirty       |= CTX_DIRTY_FFP_VS | CTX_DIRTY_VS_PROG;
+                            if (ctx->rs[D3DRENDERSTATE_FOGENABLE]) {
+                                ctx->dirty |= CTX_DIRTY_FFP_VS | CTX_DIRTY_VS_PROG;
+                            } else {
+                                ctx->dirty |= CTX_DIRTY_FFP_VS_CONST;
+                            }
                         }
                     } else if (tt >= D3DTRANSFORMSTATE_TEXTURE0 &&
                                tt < D3DTRANSFORMSTATE_TEXTURE0 + MAX_TEX_STAGES) {
@@ -17688,8 +18180,12 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
                         ctx->cur_vs_hdl = hdl;
                         ctx->cur_vs_obj = (hdl & 1u) ? dx8_vs_find(ctx, hdl) : NULL;
                         ctx->dirty |= CTX_DIRTY_VS_PROG | CTX_DIRTY_FFP_VS | CTX_DIRTY_VE;
+                        if (ctx->cur_vs_obj && ctx->cur_vs_obj->decl.num_const_defs > 0u) {
+                            dx8_apply_vs_decl_consts(ctx, hdl);
+                        }
+                    } else if (ctx->cur_vs_obj && ctx->cur_vs_obj->decl.num_const_defs > 0u) {
+                        dx8_apply_vs_decl_consts(ctx, hdl);
                     }
-                    if (hdl & 1u) dx8_apply_vs_decl_consts(ctx, hdl);
                 }
             } else if (ctx->rec_sb) {
                 for (i = 0; i < cnt; i++) {
@@ -17720,12 +18216,12 @@ static DWORD WINAPI DrawPrimitives2_32(LPD3DHAL_DRAWPRIMITIVES2DATA pd) {
                             if (!d3d_memeq4_dw(ctx->vs8_consts[sc->dwRegister], p)) {
                                 d3d_copy16(ctx->vs8_consts[sc->dwRegister], p);
                                 ctx->vs8_consts_dirty = 1;
-                                ctx->dirty           |= CTX_DIRTY_VS_PROG;
+                                ctx->dirty           |= CTX_DIRTY_VS_PROG_CONST;
                             }
                         } else if (!d3d_memeq_dw(ctx->vs8_consts[sc->dwRegister], p, ncpy * 4u)) {
                             d3d_memcpy(ctx->vs8_consts[sc->dwRegister], p, ncpy << 4);
                             ctx->vs8_consts_dirty = 1;
-                            ctx->dirty           |= CTX_DIRTY_VS_PROG;
+                            ctx->dirty           |= CTX_DIRTY_VS_PROG_CONST;
                         }
                     }
                     p += payload;

@@ -687,6 +687,8 @@ typedef struct compositor {
     bool            shutting_down;        /* Main Thread teardown guard: blocks rel_active/grab/warp/cursor side effects */
     bool            in_swap;              /* True while Render Thread sleeps inside eglSwapBuffers(1) (Guarded by c->lock) */
     bool            in_swap_shadow_safe;  /* True when active_w98_tex is win98_shadow_tex && win98_shadow_valid (Guarded by c->lock) */
+    bool            in_w98_snapshot;      /* True ONLY while Render Thread snapshots win98_tex -> win98_shadow_tex (Guarded by c->lock) */
+    bool            win98_shadow_ready;   /* Mirrored win98_shadow_valid && win98_is_dmabuf (Guarded by c->lock) */
     bool            render_dirty;
     bool            slot_dirty;           /* True when a Stage-3 portal slot committed a new frame */
     bool            allow_tearing;        /* Opt-in WIN98_ALLOW_TEARING=1 (default false -> tear-free VSync!) */
@@ -2647,12 +2649,13 @@ static void win98_snapshot_shadow_rt(compositor_t *c, bool rebind_src,
     bool src_att_changed = false;
     bool dst_att_changed = false;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, c->win98_src_fbo);
-    if (did_rebind || c->win98_src_fbo_tex != c->win98_tex) {
+    if (c->win98_src_fbo_tex != c->win98_tex) {
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                                GL_TEXTURE_2D, c->win98_tex, 0);
         c->win98_src_fbo_tex = c->win98_tex;
         src_att_changed = true;
     }
+    (void)did_rebind;
 
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c->win98_dst_fbo);
     if (c->win98_dst_fbo_tex != c->win98_shadow_tex) {
@@ -2769,6 +2772,13 @@ static void *render_thread_fn(void *arg) {
                 c->pending_w98_dmabuf.valid = false;
                 for (int i = 0; i < 4; i++) c->pending_w98_dmabuf.fd[i] = -1;
             }
+            if (do_w98_disable || pw98.valid) {
+                c->win98_shadow_ready = false;
+            }
+            bool will_snapshot = (do_w98_update || do_w98_settle || pw98.valid);
+            if (will_snapshot) {
+                c->in_w98_snapshot = true;
+            }
             if (c->pixman_rgba && (c->pixman_full_dirty || c->pixman_rect_dirty)) {
                 pix_w = c->pixman_w;
                 pix_h = c->pixman_h;
@@ -2871,14 +2881,14 @@ static void *render_thread_fn(void *arg) {
             }
 
             /* Snapshot QEMU live DMA-BUF into private normalized win98_shadow_tex */
-            if (c->win98_is_dmabuf && c->win98_has_frame && (do_w98_update || do_w98_settle || pw98.valid)) {
+            if (c->win98_is_dmabuf && c->win98_has_frame && will_snapshot) {
                 win98_snapshot_shadow_rt(c, !pw98.valid, do_w98_dirty_full || do_w98_settle, do_w98_dirty_valid,
                                          w98_dx0, w98_dy0, w98_dx1, w98_dy1);
             }
 
             /* Wait on tiny copy_fence so GPU is 100% done reading QEMU's win98_tex, then
-             * immediately unblock QEMU's deferred UpdateDMABUF reply BEFORE eglSwapBuffers(1)! */
-            if (do_w98_update) {
+             * immediately unblock any UpdateDMABUF that arrived during the snapshot! */
+            if (will_snapshot) {
                 if (c->win98_is_dmabuf && c->win98_shadow_valid) {
                     if (c->has_fence_sync && c->eglCreateSyncKHR &&
                         c->eglClientWaitSyncKHR && c->eglDestroySyncKHR) {
@@ -2896,9 +2906,11 @@ static void *render_thread_fn(void *arg) {
                 }
                 bool need_wake = false;
                 pthread_mutex_lock(&c->lock);
-                c->win98_update_done_seq = w98_upd_seq;
-                if (c->win98_update_done_seq == c->win98_update_seq &&
-                    c->pending_update_inv != NULL) {
+                c->in_w98_snapshot = false;
+                c->win98_shadow_ready = (c->win98_is_dmabuf && c->win98_shadow_valid);
+                c->win98_update_done_seq = c->win98_update_seq;
+                (void)w98_upd_seq;
+                if (c->pending_update_inv != NULL) {
                     c->win98_update_reply_ready = true;
                     need_wake = true;
                 }
@@ -2911,7 +2923,12 @@ static void *render_thread_fn(void *arg) {
             }
 
             pthread_mutex_lock(&c->lock);
-            continue;
+            /* Only loop back if there is nothing to present; when render_dirty is true,
+             * fall straight through to Phase B/C + eglSwapBuffers so high-FPS 3D streams
+             * NEVER starve monitor VSync (at most 1 shadow snapshot per monitor frame!). */
+            if (!c->render_dirty && !c->dump_native_req) {
+                continue;
+            }
         }
 
         /* Phase B: Gamescope-style Adaptive Sawtooth Late-Latch Pacing.
@@ -3751,11 +3768,24 @@ static void *render_thread_fn(void *arg) {
 
         /* 5. Present on physical monitor (Tear-free VSync + Direct Flip + __GL_MaxFramesAllowed=1) */
         {
+            bool wake_before_swap = false;
             pthread_mutex_lock(&c->lock);
             int want_iv = (c->allow_tearing && c->low_latency_present) ? 0 : 1;
             c->in_swap             = true;
             c->in_swap_shadow_safe = (active_w98_tex == c->win98_shadow_tex && c->win98_shadow_valid);
+            /* Belt-and-suspenders: NEVER enter a 16.67 ms eglSwapBuffers(1) sleep with a
+             * parked UpdateDMABUF reply (which holds QEMU's renderer_blocked=1)! */
+            if (c->in_swap_shadow_safe && c->pending_update_inv != NULL) {
+                c->win98_update_done_seq    = c->win98_update_seq;
+                c->win98_update_reply_ready = true;
+                wake_before_swap            = true;
+            }
             pthread_mutex_unlock(&c->lock);
+            if (wake_before_swap) {
+                uint64_t one = 1;
+                ssize_t wr = write(c->draw_done_efd, &one, sizeof(one));
+                (void)wr;
+            }
             if (want_iv != cur_swap_iv) {
                 eglSwapInterval(c->egl_dpy, want_iv);
                 cur_swap_iv = want_iv;
@@ -9812,14 +9842,16 @@ static void on_listener_method(GDBusConnection *conn, const gchar *sender,
         bool rect_changed = false;
         bool return_now = false;
 
+        bool any_slots = false;
         pthread_mutex_lock(&c->lock);
         if (c->pending_update_inv) {
             stale_inv = c->pending_update_inv;
             c->pending_update_inv = NULL;
         }
-        if (c->in_swap && c->in_swap_shadow_safe) {
-            /* Render Thread is asleep inside eglSwapBuffers(1) and sampled win98_shadow_tex (NOT win98_tex):
-             * reply immediately so viogpu9.vxd drains Win98 native drags in <0.5 ms tear-free! */
+        /* win98_tex is ONLY sampled during Phase A win98_snapshot_shadow_rt (in_w98_snapshot=true).
+         * During Phase C composite (reads win98_shadow_tex), eglSwapBuffers(1), and idle, replying
+         * immediately avoids trapping QEMU's renderer_blocked=1 across a 16.67 ms VSync wait! */
+        if (!c->in_w98_snapshot && c->win98_shadow_ready && !c->pending_w98_dmabuf.valid) {
             return_now = true;
             c->win98_update_reply_ready = false;
         } else {
@@ -9846,29 +9878,45 @@ static void on_listener_method(GDBusConnection *conn, const gchar *sender,
                 if (uy + uh > c->win98_dy1) c->win98_dy1 = uy + uh;
             }
         }
-        rect_changed = latch_shm_rects_locked(c);
+        for (unsigned si = 0; si < STAGE3_MAX_SLOTS; si++) {
+            if (c->slots[si].attached || c->slots[si].tomb_active) {
+                any_slots = true;
+                break;
+            }
+        }
+        if (any_slots) {
+            rect_changed = latch_shm_rects_locked(c);
+        }
         c->win98_update_pending = true;
         c->render_dirty = true;
-        pthread_cond_signal(&c->cond);
+        if (!c->in_swap) {
+            pthread_cond_signal(&c->cond);
+        }
         pthread_mutex_unlock(&c->lock);
 
         if (stale_inv) {
             g_dbus_method_invocation_return_value(stale_inv, NULL);
         }
-        sweep_expired_tombstones_mt(c);
-        arm_w98_shm_recheck_timer_mt(c);
-        if (rect_changed) {
-            recompute_slot_occlusion_mt(c);
+        if (any_slots) {
+            sweep_expired_tombstones_mt(c);
+            arm_w98_shm_recheck_timer_mt(c);
+            if (rect_changed) {
+                recompute_slot_occlusion_mt(c);
+            }
+            wl_seat_check_focus_loss_mt(c);
+        } else {
+            bool want_rel = (c->has_xi2 && c->vmmous_shm &&
+                             (c->manual_rel_lock || (!c->cursor_shown && c->logged_hw_cursor)));
+            if (want_rel != c->win98_rel_active) {
+                sync_win98_rel_mode_mt(c);
+            }
         }
-        wl_seat_check_focus_loss_mt(c);
         if ((!c->has_explicit_sync || c->is_nvidia) && c->win98_settle_timer_src == 0) {
             c->win98_settle_timer_src = g_timeout_add(20, on_win98_settle_tick, c);
         }
         if (return_now) {
             g_dbus_method_invocation_return_value(inv, NULL);
         }
-        /* When !in_swap: Render Thread snapshots win98_tex -> win98_shadow_tex + waits
-         * copy_fence, then wakes on_draw_done() in <0.5 ms to unblock QEMU tear-free! */
         return;
     }
 

@@ -41,9 +41,8 @@ typedef struct vs8_info_t {
     uint32_t version;        /* 0xFFFE0100 (vs_1_0) or 0xFFFE0101 (vs_1_1) */
     uint32_t out_len;        /* length of emitted TGSI string excluding NUL */
     uint8_t  tex_out_mask;   /* bits 0..7 for oT0..oT7 written */
-    uint8_t  max_const_used; /* 0..96 (96 if relative a0.x used) */
-    uint8_t  aux_const_slot; /* uses_addr ? 96u : max_const_used;
-                              * CONST[aux] = { +1.0f/vw, -1.0f/vh, pt_min, pt_max } */
+    uint8_t  max_const_used; /* 0..96 (96 if relative a0.x used) in UBO CONST[1] */
+    uint8_t  aux_const_slot; /* Always 0u: CONST[0] = { +1.0f/vw, -1.0f/vh, pt_min, pt_max } */
     uint8_t  writes_od0;     /* 1 if oD0 written */
     uint8_t  writes_od1;     /* 1 if oD1 written (any of .xyzw) */
     uint8_t  writes_od1_a;   /* 1 if oD1.w (bit 3) written */

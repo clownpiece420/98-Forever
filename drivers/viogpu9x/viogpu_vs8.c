@@ -946,7 +946,7 @@ static void vs8_emit_load_rel(vs8_compile_ctx_t *c, uint32_t off, uint32_t rel_t
                 "ARL ADDR[0].x, TEMP[20].xxxx\n"
                 "MUL TEMP[");
     vs8_putu(b, rel_tmp);
-    vs8_puts(b, "], CONST[ADDR[0].x], TEMP[20].yyyy\n");
+    vs8_puts(b, "], CONST[1][ADDR[0].x], TEMP[20].yyyy\n");
 }
 
 static void vs8_emit_src(const vs8_compile_ctx_t *c, vs8_buf_t *b, uint32_t tok,
@@ -1006,7 +1006,7 @@ static void vs8_emit_src(const vs8_compile_ctx_t *c, vs8_buf_t *b, uint32_t tok,
             vs8_putu(b, (uint32_t)c->def_imm[rnum]);
             vs8_putc(b, ']');
         } else {
-            vs8_puts(b, "CONST[");
+            vs8_puts(b, "CONST[1][");
             vs8_putu(b, rnum);
             vs8_putc(b, ']');
         }
@@ -1170,10 +1170,9 @@ static int vs8_prescan(vs8_compile_ctx_t *c)
         return 0;
     }
 
-    /* Compute max_const_used and aux_const_slot */
+    /* Compute max_const_used (UBO CONST[1][0..max_c-1]) and aux_const_slot (CONST[0]) */
     if (c->info.uses_addr) {
         c->info.max_const_used = (uint8_t)VS8_MAX_CONSTS;
-        c->info.aux_const_slot = (uint8_t)VS8_MAX_CONSTS;
     } else {
         uint32_t max_c = 0u;
         for (r = 0u; r < VS8_MAX_CONSTS; r++) {
@@ -1184,8 +1183,8 @@ static int vs8_prescan(vs8_compile_ctx_t *c)
             }
         }
         c->info.max_const_used = (uint8_t)max_c;
-        c->info.aux_const_slot = (uint8_t)max_c;
     }
+    c->info.aux_const_slot = 0u;
 
     return 1;
 }
@@ -1248,11 +1247,12 @@ static void vs8_emit_header_and_prologue(vs8_compile_ctx_t *c)
     vs8_putu(b, (uint32_t)c->clipv_out_idx);
     vs8_puts(b, "], CLIPVERTEX\n");
 
-    if (c->info.aux_const_slot == 0u) {
-        vs8_puts(b, "DCL CONST[0]\n");
-    } else {
-        vs8_puts(b, "DCL CONST[0..");
-        vs8_putu(b, (uint32_t)c->info.aux_const_slot);
+    vs8_puts(b, "DCL CONST[0]\n");
+    if (c->info.max_const_used == 1u) {
+        vs8_puts(b, "DCL CONST[1][0]\n");
+    } else if (c->info.max_const_used > 1u) {
+        vs8_puts(b, "DCL CONST[1][0..");
+        vs8_putu(b, (uint32_t)c->info.max_const_used - 1u);
         vs8_puts(b, "]\n");
     }
 
