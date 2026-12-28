@@ -1171,7 +1171,7 @@ static int vs8_prescan(vs8_compile_ctx_t *c)
     }
 
     /* Compute max_const_used (UBO CONST[1][0..max_c-1]) and aux_const_slot (CONST[0]) */
-    if (c->info.uses_addr) {
+    if (c->has_rel) {
         c->info.max_const_used = (uint8_t)VS8_MAX_CONSTS;
     } else {
         uint32_t max_c = 0u;

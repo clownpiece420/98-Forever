@@ -1047,11 +1047,14 @@ if [[ "${WIN98_DRY_RUN}" == "1" ]]; then
   fi
 fi
 
+NICE_CMD=""
+nice -n -5 true 2>/dev/null && NICE_CMD="nice -n -5"
+
 # Start private D-Bus session daemon for QEMU `-display dbus,gl=on` when Stage-3 is active
 if [[ "${WIN98_DRY_RUN}" != "1" && "${USE_STAGE3}" == "1" ]]; then
   pkill -f "address=unix:path=${QEMU_DBUS_SOCK}" 2>/dev/null || true
   rm -f "${QEMU_DBUS_SOCK}" "${COMPOSITOR_CTRL_SOCK}"
-  dbus-daemon --session --address="unix:path=${QEMU_DBUS_SOCK}" --nofork >"${WIN98_LOG_DIR}/qemu-dbus.log" 2>&1 &
+  ${NICE_CMD} dbus-daemon --session --address="unix:path=${QEMU_DBUS_SOCK}" --nofork >"${WIN98_LOG_DIR}/qemu-dbus.log" 2>&1 &
   DBUS_DISPLAY_PID=$!
   for _ in $(seq 1 20); do [[ -S "${QEMU_DBUS_SOCK}" ]] && break; sleep 0.05; done
   if [[ -S "${QEMU_DBUS_SOCK}" ]]; then
@@ -1146,8 +1149,6 @@ if [[ "${WIN98_DRY_RUN}" != "1" && -x /usr/local/bin/portal-hostd ]]; then
   chmod 660 "${PORTAL_SHM}" 2>/dev/null || true
   COMP_ENV="none"
   [[ "${USE_STAGE3}" == "1" ]] && COMP_ENV="${COMPOSITOR_CTRL_SOCK}"
-  NICE_CMD=""
-  nice -n -5 true 2>/dev/null && NICE_CMD="nice -n -5"
   WIN98_RENDER_NODE="${RENDER_NODE:-/dev/dri/renderD128}" \
   WIN98_VTD_TSC="${WIN98_VTD_TSC}" \
   WIN98_NV550_SYNC="${WIN98_NV550_SYNC}" \
@@ -1385,15 +1386,15 @@ build_qemu_args() {
     if [[ "${want_stage3}" == "1" && "${want_gl}" == "1" ]]; then
       local dbus_opt="dbus,addr=unix:path=${QEMU_DBUS_SOCK},gl=on"
       [[ -n "${RENDER_NODE}" ]] && dbus_opt+=",rendernode=${RENDER_NODE}"
-      QEMU_ARGS+=(-display "${dbus_opt}" -device "virtio-vga-gl,id=vga0,addr=0x2${blob_opt}")
+      QEMU_ARGS+=(-display "${dbus_opt}" -device "virtio-vga-gl,id=vga0,addr=0x2${blob_opt},ioeventfd=on")
     elif [[ "${want_gl}" == "1" ]]; then
-      QEMU_ARGS+=(-display "gtk,gl=on,full-screen=on,zoom-to-fit=on" -device "virtio-vga-gl,id=vga0,addr=0x2${blob_opt}")
+      QEMU_ARGS+=(-display "gtk,gl=on,full-screen=on,zoom-to-fit=on" -device "virtio-vga-gl,id=vga0,addr=0x2${blob_opt},ioeventfd=on")
     else
       QEMU_ARGS+=(-display "gtk,gl=off,full-screen=on,zoom-to-fit=on" -device virtio-vga,id=vga0,addr=0x2)
     fi
   else
     if [[ "${want_gl}" == "1" && -n "${RENDER_NODE}" ]]; then
-      QEMU_ARGS+=(-display "egl-headless,rendernode=${RENDER_NODE}" -device "virtio-vga-gl,id=vga0,addr=0x2${blob_opt}")
+      QEMU_ARGS+=(-display "egl-headless,rendernode=${RENDER_NODE}" -device "virtio-vga-gl,id=vga0,addr=0x2${blob_opt},ioeventfd=on")
     else
       QEMU_ARGS+=(-display none -device virtio-vga,id=vga0,addr=0x2)
     fi
@@ -1542,14 +1543,19 @@ if m:
             open(out_ini, "w").write("\n".join(lines) + "\n")
 PYEDID
 
-# Launch QEMU with -display dbus,gl=on in background (with NVIDIA GL yield + persistent shader cache!)
+# Keep NVIDIA GPUs out of P8 (139 MHz) idle clocks during bursty VirGL 3D rendering
+if command -v nvidia-settings >/dev/null 2>&1; then
+  nvidia-settings -a "[gpu:0]/GPUPowerMizerMode=1" >/dev/null 2>&1 || true
+fi
+
+# Launch QEMU with -display dbus,gl=on in background (inherits -5 from xinit; NVIDIA GL yield avoids starving Xorg/compositor on 2-core CPUs!)
 mkdir -p "${WIN98_DATA_DIR}/.cache/nv-virgl" 2>/dev/null || true
 __GL_YIELD=USLEEP \
 __GL_THREADED_OPTIMIZATIONS=0 \
 __GL_SHADER_DISK_CACHE=1 \
 __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1 \
 __GL_SHADER_DISK_CACHE_PATH="${WIN98_DATA_DIR}/.cache/nv-virgl" \
-  ${NICE_CMD:-} "\$@" >"${WIN98_LOG_DIR}/qemu-stage3.log" 2>&1 &
+  "\$@" >"${WIN98_LOG_DIR}/qemu-stage3.log" 2>&1 &
 QPID=\$!
 
 # Launch Stage-3 GPU DMA-BUF Chroma-Key Compositor fullscreen on :0 (zero swap queue + elevated priority!)
@@ -1599,7 +1605,7 @@ fi
 XEOF
   chmod +x "${RUN_DIR}/xinitrc"
   rm -f "${RUN_DIR}/qemu.rc"
-  xinit "${RUN_DIR}/xinitrc" "${QEMU_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >"${WIN98_LOG_DIR}/xorg-kiosk.log" 2>&1
+  ${NICE_CMD:-} xinit "${RUN_DIR}/xinitrc" "${QEMU_ARGS[@]}" -- :0 vt1 -keeptty -nolisten tcp >"${WIN98_LOG_DIR}/xorg-kiosk.log" 2>&1
   rc=$?
   [[ -r "${RUN_DIR}/qemu.rc" ]] && rc="$(cat "${RUN_DIR}/qemu.rc" 2>/dev/null || echo "${rc}")"
   rm -f "${RUN_DIR}/qemu.rc"

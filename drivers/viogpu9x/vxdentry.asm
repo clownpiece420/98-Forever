@@ -37,6 +37,13 @@ EXTRN _g_prev_vtd_usc:DWORD
 EXTRN _g_vt_usc_last_lo:DWORD
 EXTRN _g_vt_usc_last_hi:DWORD
 EXTRN _g_vt_usc_min_cyc:DWORD
+EXTRN _g_vt_sys_base_tsc_lo:DWORD
+EXTRN _g_vt_sys_base_tsc_hi:DWORD
+EXTRN _g_vt_base_sys_ms:DWORD
+EXTRN _g_vt_ms_mult:DWORD
+EXTRN _g_vt_ms_shift_m32:DWORD
+EXTRN _g_vt_in_usc:DWORD
+EXTRN _g_vt_usc_catchup_ms:DWORD
 
 ; ============================================================================
 ; VxD Device Descriptor Block (DDB) - exported as ordinal @1 in LE Entry Table
@@ -213,6 +220,48 @@ _vmm_GetSystemTime PROC NEAR
     dd   0001003Fh
     ret
 _vmm_GetSystemTime ENDP
+
+; Register-based ASYNC VMM service: Get_Last_Updated_System_Time (0x000100CF) -> EAX = ms
+    ALIGN 16
+PUBLIC _vmm_GetLastUpdatedSystemTime
+_vmm_GetLastUpdatedSystemTime PROC NEAR
+    int  20h
+    dd   000100CFh
+    ret
+_vmm_GetLastUpdatedSystemTime ENDP
+
+; Register-based ASYNC VMM service: Update_System_Clock (0x000100C0, ECX = delta_ms)
+; MUST be called with CLI! Preserves all GPRs.
+    ALIGN 16
+PUBLIC _vmm_UpdateSystemClock
+_vmm_UpdateSystemClock PROC NEAR
+    push ecx
+    mov  ecx, dword ptr [esp+8]     ; arg1: delta_ms -> ECX
+    call _vmm_UpdateSystemClock_raw
+    pop  ecx
+    ret
+_vmm_UpdateSystemClock ENDP
+
+    ALIGN 16
+_vmm_UpdateSystemClock_raw PROC NEAR
+    push eax
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    push ebp
+    int  20h
+    dd   000100C0h                  ; VMM Update_System_Clock (ECX = msElapsed, CLI required)
+    pop  ebp
+    pop  edi
+    pop  esi
+    pop  edx
+    pop  ecx
+    pop  ebx
+    pop  eax
+    ret
+_vmm_UpdateSystemClock_raw ENDP
 
 ; Register-based ASYNC VMM service: Get_VMM_Reenter_Count (0x00010006) -> EAX = count
     ALIGN 16
@@ -556,7 +605,7 @@ _cpu_has_rdtsc ENDP
 
 ; void __cdecl viotime_seed_baseline(void)
 ; MUST be called with CLI and _g_prev_vtd_rt != 0!
-; Samples stock VTD_Get_Real_Time once + RDTSC immediately for seamless continuity.
+; Samples stock VTD_Get_Real_Time + VMM_System_Time + RDTSC atomically for continuity.
     ALIGN 16
 PUBLIC _viotime_seed_baseline
 _viotime_seed_baseline PROC NEAR
@@ -565,9 +614,13 @@ _viotime_seed_baseline PROC NEAR
     mov  dword ptr [_g_vt_base_tick_hi], edx
     mov  dword ptr [_g_vt_last_tick_lo], eax
     mov  dword ptr [_g_vt_last_tick_hi], edx
+    call _vmm_GetLastUpdatedSystemTime ; EAX = current VMM_System_Time (ms)
+    mov  dword ptr [_g_vt_base_sys_ms], eax
     db   0Fh, 31h                   ; rdtsc -> EDX:EAX
     mov  dword ptr [_g_vt_base_tsc_lo], eax
     mov  dword ptr [_g_vt_base_tsc_hi], edx
+    mov  dword ptr [_g_vt_sys_base_tsc_lo], eax
+    mov  dword ptr [_g_vt_sys_base_tsc_hi], edx
     ret
 _viotime_seed_baseline ENDP
 
@@ -649,9 +702,11 @@ vt_passthrough:
 _viotime_vtd_hook ENDP
 
 ; _viotime_usc_hook: Hook_Proc for VTD_Update_System_Clock (0x00050001)
-;   Coalesces sub-millisecond VTD_Update_System_Clock storms (e.g. tight timeGetTime()
-;   loops in DirectX games/benchmarks) via 0-VMEXIT RDTSC while syncing stock VTD
-;   every >= 0.80 ms so VMM_System_Time remains 100% drift-free and wrap-safe.
+;   1) Coalesces sub-0.50ms VTD_Update_System_Clock storms via 0-VMEXIT RDTSC.
+;   2) Calls stock VTD_Update_System_Clock to keep VTD's PIT latch drained.
+;   3) Reconciles VMM_System_Time against Host Invariant TSC via VMM Update_System_Clock
+;      so KVM PIT tick loss during QEMU BQL stalls (UHCI/pcspk/VirGL) NEVER causes
+;      GetTickCount()/timeGetTime()/GetLocalTime() slowdown or slow-motion games!
 ;   Preserves ALL GPRs (EAX..EBP) and ALL EFLAGS.
     ALIGN 16
 _viotime_usc_preamble:
@@ -662,11 +717,15 @@ PUBLIC _viotime_usc_hook
 _viotime_usc_hook PROC NEAR
     pushfd
     cmp  dword ptr [_g_viotime_active], 0
-    je   short usc_passthrough
+    je   usc_passthrough
 
     push eax
     push edx
     cli
+
+    ; Reentrancy guard (never recurse into stock VTD or Update_System_Clock)
+    cmp  dword ptr [_g_vt_in_usc], 0
+    jne  short usc_fast_ret
 
     db   0Fh, 31h                   ; rdtsc -> EDX:EAX (0 VMEXITs!)
     sub  eax, dword ptr [_g_vt_usc_last_lo]
@@ -677,17 +736,90 @@ _viotime_usc_hook PROC NEAR
     cmp  eax, dword ptr [_g_vt_usc_min_cyc]
     jae  short usc_do_sync
 
+usc_fast_ret:
     pop  edx
     pop  eax
     popfd
     ret
 
 usc_do_sync:
+    mov  dword ptr [_g_vt_in_usc], 1
     db   0Fh, 31h                   ; refresh TSC baseline before stock VTD sync
     mov  dword ptr [_g_vt_usc_last_lo], eax
     mov  dword ptr [_g_vt_usc_last_hi], edx
+
+    push ebx
+    push ecx
+    push esi
+    call dword ptr [_g_prev_vtd_usc]
+    cli                             ; guarantee CLI for Update_System_Clock
+
+    cmp  dword ptr [_g_vt_ms_mult], 0
+    je   short usc_done
+
+    ; cur_ms = Get_Last_Updated_System_Time() (0 VMEXITs, no recursion)
+    call _vmm_GetLastUpdatedSystemTime
+    mov  esi, eax                   ; ESI = cur_ms
+
+    ; expected_ms = g_vt_base_sys_ms + ((now_tsc - g_vt_sys_base_tsc) * ms_mult) >> ms_shift
+    db   0Fh, 31h                   ; EDX:EAX = now_tsc
+    push edx                        ; [esp+4] = now_tsc_hi
+    push eax                        ; [esp+0] = now_tsc_lo
+    sub  eax, dword ptr [_g_vt_sys_base_tsc_lo]
+    sbb  edx, dword ptr [_g_vt_sys_base_tsc_hi]
+    jc   short usc_reanchor
+
+    ; Exact overflow-free 64x32 -> upper 64 bits (mult <= 0x7FFFFFFF)
+    mov  ecx, dword ptr [_g_vt_ms_mult]
+    mov  ebx, edx                   ; EBX = d_hi
+    mul  ecx                        ; EDX:EAX = d_lo * ms_mult (EDX = p0_hi)
+    push edx                        ; save p0_hi
+    mov  eax, ebx                   ; EAX = d_hi
+    mul  ecx                        ; EDX:EAX = d_hi * ms_mult
+    pop  ebx                        ; EBX = p0_hi
+    add  eax, ebx
+    adc  edx, 0
+
+    mov  ecx, dword ptr [_g_vt_ms_shift_m32]
+    shrd eax, edx, cl               ; EAX = elapsed_ms (mod 2^32)
+
+    add  eax, dword ptr [_g_vt_base_sys_ms] ; EAX = expected_ms
+    sub  eax, esi                   ; EAX = signed deficit = expected_ms - cur_ms
+
+    ; Re-anchor on massive jumps (>30s, e.g. VM pause / host suspend)
+    cmp  eax, 30000
+    jg   short usc_reanchor
+    cmp  eax, -30000
+    jl   short usc_reanchor
+    ; Only catch up when behind by >= 2 ms (inject deficit - 1 -> 0..1ms margin, zero overshoot)
+    cmp  eax, 2
+    jl   short usc_pop_done
+
+    lea  ecx, [eax - 1]
+    add  dword ptr [_g_vt_usc_catchup_ms], ecx
+    call _vmm_UpdateSystemClock_raw
+    jmp  short usc_pop_done
+
+usc_reanchor:
+    pop  eax                        ; now_tsc_lo
+    pop  edx                        ; now_tsc_hi
+    mov  dword ptr [_g_vt_sys_base_tsc_lo], eax
+    mov  dword ptr [_g_vt_sys_base_tsc_hi], edx
+    mov  dword ptr [_g_vt_base_sys_ms], esi
+    jmp  short usc_done
+
+usc_pop_done:
+    add  esp, 8                     ; discard saved now_tsc_lo/hi
+
+usc_done:
+    pop  esi
+    pop  ecx
+    pop  ebx
+    mov  dword ptr [_g_vt_in_usc], 0
     pop  edx
     pop  eax
+    popfd
+    ret
 
 usc_passthrough:
     popfd

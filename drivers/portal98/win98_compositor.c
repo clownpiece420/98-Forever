@@ -2024,8 +2024,30 @@ static bool init_egl_gl_rt(compositor_t *c) {
 
     bool egl_current = false;
     eglBindAPI(EGL_OPENGL_ES_API);
-    const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
-    c->egl_ctx = eglCreateContext(c->egl_dpy, c->egl_cfg, EGL_NO_CONTEXT, ctx_attr);
+    const char *exts = eglQueryString(c->egl_dpy, EGL_EXTENSIONS);
+    EGLint ctx_prio_val = 0;
+    c->egl_ctx = EGL_NO_CONTEXT;
+#ifndef EGL_CONTEXT_PRIORITY_LEVEL_IMG
+#define EGL_CONTEXT_PRIORITY_LEVEL_IMG  0x3100
+#define EGL_CONTEXT_PRIORITY_HIGH_IMG   0x3101
+#define EGL_CONTEXT_PRIORITY_MEDIUM_IMG 0x3102
+#define EGL_CONTEXT_PRIORITY_LOW_IMG    0x3103
+#endif
+    if (has_egl_ext(exts, "EGL_IMG_context_priority")) {
+        const EGLint hi_attr[] = {
+            EGL_CONTEXT_CLIENT_VERSION, 3,
+            EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_HIGH_IMG,
+            EGL_NONE
+        };
+        c->egl_ctx = eglCreateContext(c->egl_dpy, c->egl_cfg, EGL_NO_CONTEXT, hi_attr);
+        if (c->egl_ctx != EGL_NO_CONTEXT) {
+            eglQueryContext(c->egl_dpy, c->egl_ctx, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &ctx_prio_val);
+        }
+    }
+    if (c->egl_ctx == EGL_NO_CONTEXT) {
+        const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+        c->egl_ctx = eglCreateContext(c->egl_dpy, c->egl_cfg, EGL_NO_CONTEXT, ctx_attr);
+    }
     c->egl_surf = eglCreateWindowSurface(c->egl_dpy, c->egl_cfg, (EGLNativeWindowType)c->xwin, NULL);
     if (c->egl_ctx == EGL_NO_CONTEXT || c->egl_surf == EGL_NO_SURFACE) {
         fprintf(stderr, "[win98-compositor] ERROR: EGL context/surface creation failed (0x%x)!\n", eglGetError());
@@ -2043,7 +2065,12 @@ static bool init_egl_gl_rt(compositor_t *c) {
     c->is_nvidia = (gl_vendor && strstr(gl_vendor, "NVIDIA") != NULL) ||
                    (egl_vendor && strstr(egl_vendor, "NVIDIA") != NULL);
 
-    const char *exts = eglQueryString(c->egl_dpy, EGL_EXTENSIONS);
+    if (ctx_prio_val != 0) {
+        const char *pn = (ctx_prio_val == EGL_CONTEXT_PRIORITY_HIGH_IMG) ? "HIGH"
+                       : (ctx_prio_val == EGL_CONTEXT_PRIORITY_MEDIUM_IMG) ? "MEDIUM"
+                       : (ctx_prio_val == EGL_CONTEXT_PRIORITY_LOW_IMG) ? "LOW" : "OTHER";
+        fprintf(stderr, "[win98-compositor] EGL context priority: %s (0x%x)\n", pn, (unsigned)ctx_prio_val);
+    }
     c->has_dmabuf_import    = has_egl_ext(exts, "EGL_EXT_image_dma_buf_import");
     c->has_dmabuf_modifiers = has_egl_ext(exts, "EGL_EXT_image_dma_buf_import_modifiers");
     c->has_fence_sync       = has_egl_ext(exts, "EGL_KHR_fence_sync");
@@ -2886,10 +2913,12 @@ static void *render_thread_fn(void *arg) {
                                          w98_dx0, w98_dy0, w98_dx1, w98_dy1);
             }
 
-            /* Wait on tiny copy_fence so GPU is 100% done reading QEMU's win98_tex, then
-             * immediately unblock any UpdateDMABUF that arrived during the snapshot! */
+            /* Wait on copy_fence ONLY for brand-new ScanoutDMABUF imports (mode switches);
+             * on steady-state updates, let Phase A shadow blit + Phase C composite +
+             * eglSwapBuffers(1) submit as ONE atomic GPU batch so heavy QEMU 3D draws
+             * cannot cut in line between Phase A and Phase C and halve monitor FPS! */
             if (will_snapshot) {
-                if (c->win98_is_dmabuf && c->win98_shadow_valid) {
+                if (pw98.valid && c->win98_is_dmabuf && c->win98_shadow_valid) {
                     if (c->has_fence_sync && c->eglCreateSyncKHR &&
                         c->eglClientWaitSyncKHR && c->eglDestroySyncKHR) {
                         EGLSyncKHR copy_fence = c->eglCreateSyncKHR(c->egl_dpy, EGL_SYNC_FENCE_KHR, NULL);
@@ -2905,16 +2934,21 @@ static void *render_thread_fn(void *arg) {
                     }
                 }
                 bool need_wake = false;
+                bool will_present_now = false;
                 pthread_mutex_lock(&c->lock);
                 c->in_w98_snapshot = false;
                 c->win98_shadow_ready = (c->win98_is_dmabuf && c->win98_shadow_valid);
                 c->win98_update_done_seq = c->win98_update_seq;
                 (void)w98_upd_seq;
-                if (c->pending_update_inv != NULL) {
+                will_present_now = (c->render_dirty || c->dump_native_req);
+                if (c->pending_update_inv != NULL && (pw98.valid || !will_present_now)) {
                     c->win98_update_reply_ready = true;
                     need_wake = true;
                 }
                 pthread_mutex_unlock(&c->lock);
+                if (!pw98.valid && !will_present_now && c->win98_is_dmabuf && c->win98_shadow_valid) {
+                    glFlush();
+                }
                 if (need_wake) {
                     uint64_t one = 1;
                     ssize_t wr = write(c->draw_done_efd, &one, sizeof(one));

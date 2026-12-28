@@ -416,6 +416,7 @@ typedef struct {
     uint16_t        rel_in_off_mask;
     int16_t         rel_in_off_imm[VS9_MAX_VREGS];
     uint8_t         uses_rel_in;
+    uint8_t         uses_rel_const;
     uint32_t        v_arr_base;
 
     /* Scratch decoded instruction (off Win98 recursive stack!) */
@@ -694,6 +695,7 @@ static int vs9_prescan_internal(const uint32_t *code, uint32_t ndw, int allow_sm
             if (ins.src[i].has_rel) {
                 if (tok_is_const_f(rt)) {
                     c->info.uses_addr = 1u;
+                    c->uses_rel_const = 1u;
                     if (tok_rtype(ins.src[i].rel_tok) == RT_ADDR) c->uses_a0 = 1u;
                     c->info.max_constf_used = VS9_MAX_CONSTF;
                     for (r = rn; r < rn + mat_rows && r < VS9_MAX_CONSTF; r++) {
@@ -749,8 +751,8 @@ static int vs9_prescan_internal(const uint32_t *code, uint32_t ndw, int allow_sm
     }
     if (!saw_end) return VS9_ERR_BYTECODE;
 
-    /* If relative addressing is used on constants (or DEF floats exist with addr), bind all 256 UBO slots */
-    if (c->info.uses_addr && (c->info.max_constf_used > 0u || c->info.has_def_f)) {
+    /* If relative addressing is used on constants (or DEF floats exist with rel const), bind all 256 UBO slots */
+    if (c->uses_rel_const && (c->info.max_constf_used > 0u || c->info.has_def_f)) {
         c->info.max_constf_used = VS9_MAX_CONSTF;
     }
 
@@ -793,6 +795,7 @@ int viogpu_vs9_prescan(const uint32_t *code, uint32_t code_dwords,
     uint8_t seen_vreg[VS9_MAX_VREGS];
     uint32_t def_f_mask[8];
     uint16_t def_i_mask = 0u, def_b_mask = 0u;
+    int uses_rel_const = 0;
     vs9_info_t loc;
 
     if (!code || code_dwords < 2u) return VS9_ERR_INVALID;
@@ -925,6 +928,7 @@ int viogpu_vs9_prescan(const uint32_t *code, uint32_t code_dwords,
             if (ins.src[i].has_rel) {
                 if (tok_is_const_f(rt)) {
                     loc.uses_addr = 1u;
+                    uses_rel_const = 1;
                     loc.max_constf_used = VS9_MAX_CONSTF;
                 } else if (loc.is_sm3 && rt == RT_INPUT) {
                     loc.uses_addr = 1u;
@@ -962,7 +966,7 @@ int viogpu_vs9_prescan(const uint32_t *code, uint32_t code_dwords,
         }
     }
     if (!saw_end) return VS9_ERR_BYTECODE;
-    if (loc.uses_addr && (loc.max_constf_used > 0u || loc.has_def_f)) loc.max_constf_used = VS9_MAX_CONSTF;
+    if (uses_rel_const && (loc.max_constf_used > 0u || loc.has_def_f)) loc.max_constf_used = VS9_MAX_CONSTF;
     {
         uint32_t n0 = 1u;
         if (loc.uses_int_consts) n0 += 16u;

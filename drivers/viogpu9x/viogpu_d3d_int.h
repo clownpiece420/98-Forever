@@ -221,20 +221,23 @@ typedef HRESULT (WINAPI *PFN_D3DPARSEUNKNOWNCOMMAND)(LPVOID lpCmd, LPVOID *lplpR
 #define MAX_VB_TRACKS      4096
 #define VB_HT_SIZE         8192u
 #define VB_HT_MASK         (VB_HT_SIZE - 1u)
-#define MAX_STATIC_VBS     1024
-#define STATIC_VB_HT_SIZE  2048u
+#define MAX_STATIC_VBS     2048
+#define STATIC_VB_HT_SIZE  4096u
 #define STATIC_VB_HT_MASK  (STATIC_VB_HT_SIZE - 1u)
-#define STATIC_VB_VRAM_CAP (64u * 1024u * 1024u)
-#define STATIC_IB_VRAM_CAP (16u * 1024u * 1024u)
-#define STATIC_VB_MIN_BYTES 64u
-#define STATIC_VB_MAX_BYTES (4u * 1024u * 1024u)
+#define STATIC_VB_VRAM_CAP (128u * 1024u * 1024u)
+#define STATIC_IB_VRAM_CAP (32u * 1024u * 1024u)
+#define STATIC_VB_MIN_BYTES 16u
+#define STATIC_IB_MIN_BYTES 6u
+#define STATIC_VB_MAX_BYTES (8u * 1024u * 1024u)
+#define VB_FP_CACHE_SIZE   64u
+#define VB_FP_CACHE_MASK   (VB_FP_CACHE_SIZE - 1u)
 #define MAX_PAL_GENS       512
 #define PAL_HT_SIZE        1024u
 #define PAL_HT_MASK        (PAL_HT_SIZE - 1u)
 #define MAX_DP2_PALS       256
 #define CB_MAX_DWORDS_STD  32768u
 #define CB_MAX_DWORDS_256K 65000u
-#define CB_PREFIX_DWORDS   48u
+#define CB_PREFIX_DWORDS   144u
 #define CB_HDR_BYTES       32u
 #define INLINE_WRITE_MAX   32768u
 #define DYN_RING_SLOTS     3u
@@ -520,6 +523,7 @@ typedef struct {
     uint8_t                   lock_nooverwrite_only;
     uint32_t                  promo_write_frame;
     uint32_t                  promo_write_cnt;
+    uint32_t                  last_write_frame;
 } d3d_vb_track_t;
 
 typedef struct {
@@ -721,6 +725,9 @@ struct d3d_ctx {
     uint32_t       cached_tex_mod_gen;
     uint8_t        any_bound_sysmem_tex;
     uint8_t        samp_dirty_mask;
+    uint16_t       tex_dirty_mask;
+    uint8_t        ffp_tex_dirty;
+    uint8_t        dyn_vb_cache_next;
     uint8_t        cur_zs_smask;
     uint8_t        bound_zs_smask;
     uint8_t        bound_blend_cmask;
@@ -733,10 +740,17 @@ struct d3d_ctx {
     uint8_t        dyn_vb_cache_any;
     uint32_t       pres_epoch;
     uint32_t       pres_last_epoch;
+    uint32_t       pres_prev2_epoch;
     uint32_t       pres_done_epoch;
     uint32_t       vb_slot_epoch[DYN_RING_SLOTS];
     uint32_t       ib_slot_epoch[DYN_RING_SLOTS];
     uint32_t       ubo_slot_epoch[DYN_RING_SLOTS];
+    uint32_t       vb_pend_start[DYN_RING_SLOTS];
+    uint32_t       vb_pend_end[DYN_RING_SLOTS];
+    uint32_t       ib_pend_start[DYN_RING_SLOTS];
+    uint32_t       ib_pend_end[DYN_RING_SLOTS];
+    uint32_t       ubo_pend_start[DYN_RING_SLOTS];
+    uint32_t       ubo_pend_end[DYN_RING_SLOTS];
 
     d3d_surf_t    *rt_surf;
     d3d_surf_t    *zs_surf;
@@ -805,6 +819,7 @@ struct d3d_ctx {
     dx8_vs_t      *last_draw_prog_vs;
     dx8_ps_t      *last_draw_prog_ps;
     uint8_t        last_tex_kind[MAX_TEX_STAGES];
+    uint8_t        last_ck_mask;
     uint8_t        last_any_ck;
     uint8_t        last_tex0_alpha;
     uint16_t       last_bump_modes;
@@ -851,7 +866,9 @@ struct d3d_ctx {
     DWORD          last_tfactor;
     DWORD          last_fog_color;
     int            vs8_consts_dirty;
+    uint16_t       vs8_dirty_min;
     int            ps8_consts_dirty;
+    uint8_t        last_ps8_need_n;
     int            clip_state_dirty;
     uint32_t       last_vs8_vw;
     uint32_t       last_vs8_vh;
@@ -879,6 +896,7 @@ struct d3d_ctx {
     ctx_dyn_vb_cache_t dyn_vb_cache[VS8_MAX_STREAMS];
     ctx_vb_cache_t     stream_vb_cache[VS8_MAX_STREAMS];
     ctx_vb_cache_t     ib_vb_cache;
+    ctx_vb_cache_t     vb_fp_cache[VB_FP_CACHE_SIZE];
     ctx_ib_range_t     ib_range_cache[IB_RANGE_CACHE_SIZE];
 
     DWORD              tex_surf_hdl[MAX_TEX_STAGES];
@@ -1072,6 +1090,64 @@ static inline int d3d_stride_div_exact(uint32_t off, uint32_t stride, uint32_t *
     return 1;
 }
 
+/* SSE2-accelerated vec4 (16-byte) diff finder: returns first differing vec4 index [0..nvec-1], or nvec if equal! */
+static inline uint32_t d3d_memdiff_vec4(const void *a, const void *b, uint32_t nvec) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    uint32_t i;
+#ifdef __SSE2__
+    __m128i z = _mm_setzero_si128();
+    for (i = 0u; i < nvec; i++) {
+        __m128i x = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(pa + (i << 4))),
+                                  _mm_loadu_si128((const __m128i *)(pb + (i << 4))));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(x, z)) != 0xFFFF) return i;
+    }
+#else
+    for (i = 0u; i < nvec; i++) {
+        const uint32_t *ua = (const uint32_t *)(pa + (i << 4));
+        const uint32_t *ub = (const uint32_t *)(pb + (i << 4));
+        if (ua[0] != ub[0] || ua[1] != ub[1] || ua[2] != ub[2] || ua[3] != ub[3]) return i;
+    }
+#endif
+    return nvec;
+}
+
+/* 16-entry associative dynamic VB ring cache (avoids re-uploads on multi-pass dynamic VBs!) */
+static inline int ctx_dyn_vb_cache_find(const d3d_ctx_t *ctx, uint32_t fp, uint32_t gen,
+                                        uint32_t stride, uint32_t blo, uint32_t bhi,
+                                        uint32_t *out_ring_off) {
+    uint32_t i;
+    uint8_t bidx;
+    if (!ctx->dyn_vb_cache_any) return 0;
+    bidx = ctx->vb_buf_idx;
+    for (i = 0u; i < VS8_MAX_STREAMS; i++) {
+        const ctx_dyn_vb_cache_t *dc = &ctx->dyn_vb_cache[i];
+        if (dc->valid && dc->buf_idx == bidx && dc->fp == fp && dc->gen == gen &&
+            dc->stride == stride && blo >= dc->lo && bhi <= dc->hi) {
+            *out_ring_off = dc->ring_off + (blo - dc->lo);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline void ctx_dyn_vb_cache_put(d3d_ctx_t *ctx, uint32_t fp, uint32_t gen,
+                                        uint32_t stride, uint32_t blo, uint32_t bhi,
+                                        uint32_t ring_off) {
+    uint32_t idx = ctx->dyn_vb_cache_next;
+    ctx_dyn_vb_cache_t *dc = &ctx->dyn_vb_cache[idx];
+    ctx->dyn_vb_cache_next = (uint8_t)((idx + 1u) & (VS8_MAX_STREAMS - 1u));
+    dc->fp       = fp;
+    dc->gen      = gen;
+    dc->lo       = blo;
+    dc->hi       = bhi;
+    dc->ring_off = ring_off;
+    dc->stride   = stride;
+    dc->buf_idx  = ctx->vb_buf_idx;
+    dc->valid    = 1u;
+    ctx->dyn_vb_cache_any = 1u;
+}
+
 /* ============================================================================
  * Internal Functions Exported by viogpud3d.c for viogpu_dx9.c
  * ============================================================================ */
@@ -1104,6 +1180,58 @@ static inline uint32_t *cb_alloc(d3d_ctx_t *ctx, uint32_t n) {
 
 static inline void cb_push(d3d_ctx_t *ctx, uint32_t v) {
     ctx->cb[ctx->cb_dwords++] = v;
+}
+
+/* Inline zero-scan single-stream static VBO & static IB binders (skip dynamic ring epoch loop!) */
+static inline void ctx_set_vertex_buffer1_static(d3d_ctx_t *ctx, uint32_t res_id,
+                                                 uint32_t stride, uint32_t offset) {
+    if (__builtin_expect(ctx->bound_vb_n == 1u &&
+                         ctx->bound_vb[0].res_id == res_id &&
+                         ctx->bound_vb[0].stride == stride &&
+                         ctx->bound_vb[0].offset == offset, 1)) {
+        return;
+    }
+    {
+        uint32_t *p = cb_alloc(ctx, 4u);
+        p[0] = VIRGL_CMD0(VIRGL_CCMD_SET_VERTEX_BUFFERS, 0u, 3u);
+        p[1] = stride;
+        p[2] = offset;
+        p[3] = res_id;
+        ctx->bound_vb[0].res_id = res_id;
+        ctx->bound_vb[0].stride = stride;
+        ctx->bound_vb[0].offset = offset;
+        ctx->bound_vb_n = 1u;
+    }
+}
+
+static inline void ctx_set_index_buffer_static(d3d_ctx_t *ctx, uint32_t res_id,
+                                               uint32_t stride, uint32_t offset) {
+    if (__builtin_expect(ctx->bound_ib_res == res_id &&
+                         ctx->bound_ib_stride == stride &&
+                         ctx->bound_ib_off == offset, 1)) {
+        return;
+    }
+    {
+        uint32_t *p = cb_alloc(ctx, 4u);
+        p[0] = VIRGL_CMD0(VIRGL_CCMD_SET_INDEX_BUFFER, 0u, 3u);
+        p[1] = res_id;
+        p[2] = stride;
+        p[3] = offset;
+        ctx->bound_ib_res    = res_id;
+        ctx->bound_ib_stride = stride;
+        ctx->bound_ib_off    = offset;
+    }
+}
+
+static inline void ctx_record_draw_prims(d3d_ctx_t *ctx, uint32_t pipe_prim, uint32_t prim_count) {
+    viogpu_ddhal_shm_t *shm = ctx->shm;
+    if (__builtin_expect(shm != NULL, 1)) {
+        shm->d3d_draw_count++;
+        if (pipe_prim == PIPE_PRIM_TRIANGLES || pipe_prim == PIPE_PRIM_TRIANGLE_STRIP ||
+            pipe_prim == PIPE_PRIM_TRIANGLE_FAN) {
+            shm->d3d_tri_count += prim_count;
+        }
+    }
 }
 
 int      gpu_create_res_3d(d3d_ctx_t *ctx, uint32_t target, uint32_t fmt, uint32_t bind,
@@ -1214,5 +1342,17 @@ uint32_t ctx_get_or_create_blend_cso(d3d_ctx_t *ctx, uint32_t b_s0, uint32_t s2)
 uint32_t viogpu_d3d_sync_tex_stage(d3d_ctx_t *ctx, int stage, uint32_t *out_sv, int *out_is_sysmem);
 uint32_t viogpu_d3d_get_sampler_handle(d3d_ctx_t *ctx, int stage, uint32_t tk_s,
                                        const uint32_t *protect_hs, uint32_t n_protect);
+
+#ifdef VIOGPU_PROF
+typedef struct {
+    uint32_t t1, t2, t3, t4, ni;
+    uint32_t m_svb, m_sib, m_bnd;
+    uint32_t ve_hit, ve_miss;
+    uint32_t vbo_1, vbo_m, vbo_miss;
+    uint32_t ubo_vs, ubo_ps;
+    uint32_t vb_drain, ib_drain, ubo_drain;
+} dx9_prof_t;
+extern dx9_prof_t g_dx9_prof;
+#endif
 
 #endif /* VIOGPU_D3D_INT_H */

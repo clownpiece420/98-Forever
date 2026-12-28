@@ -134,6 +134,8 @@ extern u32  __cdecl vmm_PageCommit(u32 LinPgNum, u32 nPages, u32 hpd, u32 pagerd
 extern u32  __cdecl vmm_PageDecommit(u32 LinPgNum, u32 nPages, u32 flags);
 extern u32  __cdecl vmm_PageCommitPhys(u32 LinPgNum, u32 nPages, u32 PhysPgNum, u32 flags);
 extern u32  __cdecl vmm_GetSystemTime(void);
+extern u32  __cdecl vmm_GetLastUpdatedSystemTime(void);
+extern void __cdecl vmm_UpdateSystemClock(u32 delta_ms);
 extern u32  __cdecl vmm_GetVmmReenterCount(void);
 extern u32  __cdecl vmm_GetDDB(u32 dev_id, const char *name8);
 extern u32  __cdecl vmm_HookDeviceService(u32 svc_id, u32 hook_proc);

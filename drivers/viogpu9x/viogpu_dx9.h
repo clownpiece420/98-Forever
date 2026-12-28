@@ -21,6 +21,8 @@
 #define DX9_VSFUNC_HT_SIZE      2048u
 #define DX9_VSFUNC_HT_MASK      (DX9_VSFUNC_HT_SIZE - 1u)
 #define DX9_VE_PAIR_CACHE_SIZE  256u
+#define DX9_VE_PAIR_HT_SIZE     512u
+#define DX9_VE_PAIR_HT_MASK     (DX9_VE_PAIR_HT_SIZE - 1u)
 #define DX9_MAX_QUERIES         256u
 #define DX9_MAX_SRGB_AUX        512u
 #define DX9_EXT_CSO_CACHE_SIZE  64u
@@ -158,6 +160,7 @@ typedef struct d3d_dx9_state {
     uint16_t        vsfunc_ht[DX9_VSFUNC_HT_SIZE];
     uint32_t        vsfunc_alloc_hint;
     dx9_ve_pair_t   ve_pairs[DX9_VE_PAIR_CACHE_SIZE];
+    uint16_t        ve_pair_ht[DX9_VE_PAIR_HT_SIZE];
     dx9_ve_pair_t  *last_ve_pair;     /* O(1) MRU cache for paired VE lookup */
     uint32_t        ve_pair_seq;
     uint32_t        dummy_vbo_res;    /* 16-byte {0,0,0,1} fallback VBO for missing shader inputs */
@@ -231,6 +234,8 @@ typedef struct d3d_dx9_state {
     DWORD           ps_constb[DX9_MAX_CONSTB];
     uint8_t         vs_constf_dirty;
     uint8_t         ps_constf_dirty;
+    uint16_t        vs_constf_dirty_min;
+    uint16_t        ps_constf_dirty_min;
     uint8_t         vs_constib_dirty;
     uint8_t         ps_constib_dirty;
     uint8_t         last_vs9_const0_n;

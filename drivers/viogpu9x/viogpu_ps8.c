@@ -337,6 +337,8 @@ typedef struct {
     uint8_t         tex_inited_mask;
     uint8_t         tex_arith_mask;
     uint8_t         proj_mask;
+    uint8_t         def_mask;
+    uint8_t         const_read_mask;
     uint16_t        bump_signed_modes;
 } ps8_ctx_t;
 
@@ -457,7 +459,9 @@ static int validate_src_reg(ps8_ctx_t *c, uint32_t tok, int mark_coord) {
         if (rn == 1u) { c->info.uses_v1 = 1u; return 0; }
         return -1;
     case PS8_D3DSPR_CONST:
-        return (rn < 8u) ? 0 : -1;
+        if (rn >= 8u) return -1;
+        if (!(c->def_mask & (1u << rn))) c->const_read_mask |= (uint8_t)(1u << rn);
+        return 0;
     case PS8_D3DSPR_TEXTURE:
         if (rn >= (c->is_ps14 ? 6u : 4u)) return -1;
         if (mark_coord) {
@@ -517,6 +521,7 @@ static int ps8_pass1_scan(ps8_ctx_t *c) {
             c->defs[c->num_defs].reg = (uint8_t)rn;
             c->defs[c->num_defs].imm_idx = (uint8_t)(PS8_DEF_IMM_BASE + c->num_defs);
             c->num_defs++;
+            c->def_mask |= (uint8_t)(1u << rn);
         } else if (op == PS8_D3DSIO_NOP) {
             /* No operands */
         } else if (op == PS8_D3DSIO_PHASE) {
@@ -661,9 +666,16 @@ static int ps8_pass1_scan(ps8_ctx_t *c) {
     if (c->info.uses_bump_mask != 0u) {
         c->info.fog_const_base = 20u;
         c->info.num_consts_needed = (c->fog_mode != PS8_FOG_NONE) ? 22u : 20u;
-    } else {
+    } else if (c->fog_mode != PS8_FOG_NONE) {
         c->info.fog_const_base = 8u;
-        c->info.num_consts_needed = (c->fog_mode != PS8_FOG_NONE) ? 10u : 8u;
+        c->info.num_consts_needed = 10u;
+    } else {
+        uint8_t max_c = 0u, ci;
+        for (ci = 0u; ci < 8u; ci++) {
+            if (c->const_read_mask & (1u << ci)) max_c = (uint8_t)(ci + 1u);
+        }
+        c->info.fog_const_base = 8u;
+        c->info.num_consts_needed = max_c;
     }
     return PS8_OK;
 }
@@ -730,7 +742,9 @@ static void ps8_emit_header(ps8_ctx_t *c) {
         }
     }
 
-    pb_reg(&c->tb, "DCL CONST[0..", (uint32_t)c->info.num_consts_needed - 1u, "]\n");
+    if (c->info.num_consts_needed > 0u) {
+        pb_reg(&c->tb, "DCL CONST[0..", (uint32_t)c->info.num_consts_needed - 1u, "]\n");
+    }
     pb_puts(&c->tb, "DCL TEMP[0..15]\n");
 
     pb_puts(&c->tb,

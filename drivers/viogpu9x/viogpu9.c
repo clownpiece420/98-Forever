@@ -36,6 +36,7 @@ VIO_STATIC_ASSERT(sizeof(viogpu_ddhal_shm_t) <= 4096u, ddhal_shm_page);
 
 /* Dedicated 4 KB aux DMA page offsets for multi-buffered async SUBMIT_3D & PRESENT_3D */
 #define S3D_MAX_SLOTS       4u
+#define S3D_MAX_GPU_FENCES  2u       /* MaxFrameLatency = 2: full CPU/QEMU overlap + <= 2 frames GPU depth */
 #define S3D_BUF_PAGES_BIG   64u      /* 256 KB per async SUBMIT_3D slot (preferred) */
 #define S3D_RESP_OFF(slot)  ((u32)(slot) * 0x40u) /* 64 B each: 0x00, 0x40, 0x80, 0xC0 */
 #define S3D_PRES_CMD_OFF    0x0100u  /* 64 B: PRESENT_3D RESOURCE_FLUSH command */
@@ -202,7 +203,7 @@ typedef struct vio_vq {
     volatile u16 *avail_ring;
     volatile u16 *used_flags;
     volatile u16 *used_idx_ptr;
-    vring_used_elem_t *used_ring;
+    volatile vring_used_elem_t *used_ring;
     volatile u16 *notify_addr;
 } vio_vq_t;
 
@@ -284,13 +285,14 @@ typedef struct viogpu_dev {
     u16  s3d_desc_base[S3D_MAX_SLOTS];
     u16  s3d_desc_cap[S3D_MAX_SLOTS];
     u16  s3d_pres_desc_base;
-    u16  s3d_sub_target[S3D_MAX_SLOTS];
-    u16  s3d_pres_target;
-    u16  s3d_frame_target;      /* Completion avail_idx of Frame N-1 (SUBMIT_3D or RESOURCE_FLUSH) */
+    u16  s3d_frame_desc_base;   /* Unfenced desc head ID of Frame N-1 (pres or sub) */
     volatile u8  s3d_enabled;
     u8           s3d_num_slots;
     u8           s3d_buf_pages;
     volatile u8  s3d_sub_busy[S3D_MAX_SLOTS];
+    volatile u8  s3d_sub_fenced[S3D_MAX_SLOTS]; /* 1 while slot holds an active GPU fence */
+    u8           s3d_fq[S3D_MAX_SLOTS];         /* FIFO of in-flight GPU-fenced slot indices */
+    volatile u8  s3d_fq_len;                    /* Active GPU-fenced slots in s3d_fq[] */
     volatile u8  s3d_pres_busy;
     volatile u8  s3d_frame_busy;
     volatile u8  s3d_pend_flush;
@@ -298,9 +300,11 @@ typedef struct viogpu_dev {
     u8           s3d_sub_next;
     u8           s3d_tsc_avail;       /* 1 if CPUID reports RDTSC */
     u8           s3d_tsc_cal_started; /* 1 if fallback online TSC calibration seeded */
-    u8           pad_s3d;
+    u8           pad_s3d[2];
     u32  s3d_last_flush_ms;
     u32  s3d_last_flush_tsc10;
+    u32  s3d_last_fence_ms;
+    u32  s3d_last_fence_tsc10;
     u32  s3d_flush_tsc10_min;         /* (TSC >> 10) ticks per S3D_FLUSH_MIN_MS (0 = ms fallback) */
     u32  s3d_tsc_cal_ms;
     u32  s3d_tsc_cal_tsc10;
@@ -309,6 +313,8 @@ typedef struct viogpu_dev {
     u32  s3d_async_submits;
     u32  s3d_async_presents;
     u32  s3d_zero_wait_hits;
+    u32  s3d_gpu_fences;
+    u32  s3d_fence_waits;
 
     /* Virtqueues */
     vio_vq_t ctrlq;
@@ -646,7 +652,7 @@ static int vq_setup(vio_vq_t *vq, u16 qidx, u16 max_want, u32 page_lin, u32 page
 
     vq->used_flags    = (volatile u16 *)(page_lin + used_off);
     vq->used_idx_ptr  = (volatile u16 *)(page_lin + used_off + 2u);
-    vq->used_ring     = (vring_used_elem_t *)(page_lin + used_off + 4u);
+    vq->used_ring     = (volatile vring_used_elem_t *)(page_lin + used_off + 4u);
 
     /* Polling mode: suppress device IRQs so we never fight Win98 PIC sharing */
     *vq->avail_flags = VRING_AVAIL_F_NO_INTERRUPT;
@@ -740,56 +746,78 @@ static u32 alloc_dma_prefer_contig(u32 npages, u32 *out_phys_arr, u32 *out_runs)
     return lin;
 }
 
+static void s3d_fq_compact_locked(void) {
+    u8 i, keep = 0u;
+    for (i = 0u; i < g_gpu.s3d_fq_len; i++) {
+        u8 s = g_gpu.s3d_fq[i];
+        if (s < g_gpu.s3d_num_slots && g_gpu.s3d_sub_busy[s] && g_gpu.s3d_sub_fenced[s]) {
+            g_gpu.s3d_fq[keep++] = s;
+        }
+    }
+    g_gpu.s3d_fq_len = keep;
+}
+
 /*
  * Reap any completed multi-buffered async SUBMIT_3D / PRESENT_3D slots.
+ * Walks used_ring[] by descriptor head ID so out-of-order VirtIO completions
+ * (GPU-fenced SUBMIT_3D retiring after subsequent unfenced SUBMIT_3D /
+ * RESOURCE_FLUSH commands) are tracked with 100% accuracy!
  * CALLER MUST HOLD CLI (interrupts disabled)!
  */
 static void viogpu_reap_async3d_locked(void) {
     vio_vq_t *vq = &g_gpu.ctrlq;
-    u16 cur_used;
+    u16 cur_used, mask;
     u8 slot, nslots = g_gpu.s3d_num_slots;
 
     if (!g_gpu.s3d_inflight) return;
     cur_used = *vq->used_idx_ptr;
+    if (cur_used == vq->last_used_idx) return;
+    cpu_mb();
+    mask = (u16)(vq->size - 1u);
 
-    for (slot = 0u; slot < nslots; slot++) {
-        if (g_gpu.s3d_sub_busy[slot] &&
-            ((signed short)(cur_used - g_gpu.s3d_sub_target[slot])) >= 0) {
+    while (vq->last_used_idx != cur_used) {
+        u16 id = (u16)vq->used_ring[vq->last_used_idx & mask].id;
+        vq->last_used_idx++;
+
+        if (g_gpu.s3d_pres_busy && id == g_gpu.s3d_pres_desc_base) {
             virtio_gpu_ctrl_hdr_t *resp =
-                (virtio_gpu_ctrl_hdr_t *)(g_gpu.s3d_aux_lin + S3D_RESP_OFF(slot));
-            cpu_mb();
-            g_gpu.s3d_sub_busy[slot] = 0u;
+                (virtio_gpu_ctrl_hdr_t *)(g_gpu.s3d_aux_lin + S3D_PRES_RESP_OFF);
+            g_gpu.s3d_pres_busy = 0u;
             if (g_gpu.s3d_inflight > 0u) g_gpu.s3d_inflight--;
             g_gpu.cmd_count++;
             if (resp->type >= 0x1200u) {
                 g_gpu.err_count++;
             }
+            if (g_gpu.s3d_frame_busy && g_gpu.s3d_frame_desc_base == id) {
+                g_gpu.s3d_frame_busy = 0u;
+            }
+            continue;
+        }
+
+        for (slot = 0u; slot < nslots; slot++) {
+            if (g_gpu.s3d_sub_busy[slot] && id == g_gpu.s3d_desc_base[slot]) {
+                virtio_gpu_ctrl_hdr_t *resp =
+                    (virtio_gpu_ctrl_hdr_t *)(g_gpu.s3d_aux_lin + S3D_RESP_OFF(slot));
+                g_gpu.s3d_sub_busy[slot]   = 0u;
+                g_gpu.s3d_sub_fenced[slot] = 0u;
+                if (g_gpu.s3d_inflight > 0u) g_gpu.s3d_inflight--;
+                g_gpu.cmd_count++;
+                if (resp->type >= 0x1200u) {
+                    g_gpu.err_count++;
+                }
+                if (g_gpu.s3d_frame_busy && g_gpu.s3d_frame_desc_base == id) {
+                    g_gpu.s3d_frame_busy = 0u;
+                }
+                break;
+            }
         }
     }
 
-    if (g_gpu.s3d_pres_busy &&
-        ((signed short)(cur_used - g_gpu.s3d_pres_target)) >= 0) {
-        virtio_gpu_ctrl_hdr_t *resp =
-            (virtio_gpu_ctrl_hdr_t *)(g_gpu.s3d_aux_lin + S3D_PRES_RESP_OFF);
-        cpu_mb();
-        g_gpu.s3d_pres_busy = 0u;
-        if (g_gpu.s3d_inflight > 0u) g_gpu.s3d_inflight--;
-        g_gpu.cmd_count++;
-        if (resp->type >= 0x1200u) {
-            g_gpu.err_count++;
-        }
-    }
-
-    if (g_gpu.s3d_frame_busy &&
-        ((signed short)(cur_used - g_gpu.s3d_frame_target)) >= 0) {
-        g_gpu.s3d_frame_busy = 0u;
-    }
-
-    if (((signed short)(cur_used - vq->last_used_idx)) > 0) {
-        vq->last_used_idx = cur_used;
-    }
+    s3d_fq_compact_locked();
 
     if (g_gpu.s3d_inflight == 0u) {
+        g_gpu.s3d_frame_busy = 0u;
+        g_gpu.s3d_fq_len     = 0u;
         if (vq->last_used_idx == vq->avail_idx) {
             g_gpu.ctrlq_stale = 0u;
         }
@@ -797,43 +825,84 @@ static void viogpu_reap_async3d_locked(void) {
     }
 }
 
+static int s3d_wait_cond_met(u8 wait_all, u8 s_idx, u8 wait_pres) {
+    if (wait_all)        return (g_gpu.s3d_inflight == 0u);
+    if (wait_pres == 2u) return (!g_gpu.s3d_frame_busy);
+    if (wait_pres)       return (!g_gpu.s3d_pres_busy);
+    return (!g_gpu.s3d_sub_busy[s_idx]);
+}
+
 /*
  * Wait for a specific async 3D slot (or all in-flight async 3D cmds when wait_all=1).
+ * Handles out-of-order completions cleanly and pokes QEMU ctrlq immediately on entry
+ * and every ~250 us while waiting on a GPU-fenced SUBMIT_3D so QEMU polls
+ * glClientWaitSync without waiting up to 10 ms on virtio_gpu_fence_poll!
  * Returns 0 on success, -1 on timeout.
  */
 static int viogpu_wait_async3d_locked(u8 wait_all, u8 wait_sub_slot, u8 wait_pres, u32 timeout_ms) {
     vio_vq_t *vq = &g_gpu.ctrlq;
     u32 ef, start_ms, spins, max_spins;
-    u16 target;
+    u32 poke_tsc10, last_poke_tsc10, last_poke_ms;
+    u16 seen_used;
     u8 s_idx = (wait_sub_slot < S3D_MAX_SLOTS) ? wait_sub_slot : 0u;
-    int if_en, done;
+    int if_en, waiting_fence;
 
     if (!g_gpu.initialized || !g_gpu.s3d_inflight) return 0;
 
     ef = irq_save_disable();
     viogpu_reap_async3d_locked();
-    if (wait_all)             done = (g_gpu.s3d_inflight == 0u);
-    else if (wait_pres == 2u) done = (!g_gpu.s3d_frame_busy);
-    else if (wait_pres)       done = (!g_gpu.s3d_pres_busy);
-    else                      done = (!g_gpu.s3d_sub_busy[s_idx]);
-    if (done) {
+    if (s3d_wait_cond_met(wait_all, s_idx, wait_pres)) {
         g_gpu.s3d_zero_wait_hits++;
         irq_restore(ef);
         return 0;
     }
-    if (wait_all)             target = vq->avail_idx;
-    else if (wait_pres == 2u) target = g_gpu.s3d_frame_target;
-    else if (wait_pres)       target = g_gpu.s3d_pres_target;
-    else                      target = g_gpu.s3d_sub_target[s_idx];
+    seen_used = vq->last_used_idx;
+    waiting_fence = ((wait_all && g_gpu.s3d_fq_len > 0u) ||
+                     (!wait_all && !wait_pres && g_gpu.s3d_sub_fenced[s_idx])) ? 1 : 0;
+    if (waiting_fence) {
+        /* Prompt QEMU virgl_renderer_poll() immediately (cmdq is empty -> ~40 us check!) */
+        *vq->notify_addr = vq->index;
+    }
     irq_restore(ef);
 
     if_en = (int)((cpu_get_eflags() & 0x0200u) != 0u);
     max_spins = if_en ? 200000000u : 4000000u;
     start_ms = vmm_GetSystemTime();
+    last_poke_ms = start_ms;
+    poke_tsc10 = (g_gpu.s3d_flush_tsc10_min >= 32u) ? (g_gpu.s3d_flush_tsc10_min >> 5)
+               : ((g_gpu.s3d_flush_tsc10_min >= 8u) ? (g_gpu.s3d_flush_tsc10_min >> 3) : 0u);
+    last_poke_tsc10 = (waiting_fence && poke_tsc10) ? cpu_rdtsc_shr10() : 0u;
     spins = 0u;
-    while (((signed short)(*vq->used_idx_ptr - target)) < 0) {
+    for (;;) {
+        if (*vq->used_idx_ptr != seen_used || s3d_wait_cond_met(wait_all, s_idx, wait_pres)) {
+            ef = irq_save_disable();
+            viogpu_reap_async3d_locked();
+            if (s3d_wait_cond_met(wait_all, s_idx, wait_pres)) {
+                irq_restore(ef);
+                return 0;
+            }
+            seen_used = vq->last_used_idx;
+            waiting_fence = ((wait_all && g_gpu.s3d_fq_len > 0u) ||
+                             (!wait_all && !wait_pres && g_gpu.s3d_sub_fenced[s_idx])) ? 1 : 0;
+            irq_restore(ef);
+        }
         cpu_pause();
         spins++;
+        if (waiting_fence && (spins & 0x3Fu) == 0u) {
+            if (poke_tsc10 != 0u) {
+                u32 cur_t = cpu_rdtsc_shr10();
+                if ((u32)(cur_t - last_poke_tsc10) >= poke_tsc10) {
+                    *vq->notify_addr = vq->index;
+                    last_poke_tsc10 = cur_t;
+                }
+            } else if (if_en) {
+                u32 cur_m = vmm_GetSystemTime();
+                if (cur_m != last_poke_ms) {
+                    *vq->notify_addr = vq->index;
+                    last_poke_ms = cur_m;
+                }
+            }
+        }
         if ((spins & 0x3FFu) == 0u) {
             if (spins >= max_spins ||
                 (if_en && (vmm_GetSystemTime() - start_ms) >= timeout_ms)) {
@@ -846,10 +915,14 @@ static int viogpu_wait_async3d_locked(u8 wait_all, u8 wait_sub_slot, u8 wait_pre
                     g_gpu.ctrlq_stale = 1u;
                 }
                 if (g_gpu.s3d_inflight > 0u) {
-                    for (s = 0u; s < S3D_MAX_SLOTS; s++) g_gpu.s3d_sub_busy[s] = 0u;
-                    g_gpu.s3d_pres_busy   = 0u;
-                    g_gpu.s3d_frame_busy  = 0u;
-                    g_gpu.s3d_inflight    = 0u;
+                    for (s = 0u; s < S3D_MAX_SLOTS; s++) {
+                        g_gpu.s3d_sub_busy[s]   = 0u;
+                        g_gpu.s3d_sub_fenced[s] = 0u;
+                    }
+                    g_gpu.s3d_pres_busy  = 0u;
+                    g_gpu.s3d_frame_busy = 0u;
+                    g_gpu.s3d_fq_len     = 0u;
+                    g_gpu.s3d_inflight   = 0u;
                     if (g_gpu.ctrl_busy > 0u) g_gpu.ctrl_busy--;
                 }
                 irq_restore(ef);
@@ -857,11 +930,52 @@ static int viogpu_wait_async3d_locked(u8 wait_all, u8 wait_sub_slot, u8 wait_pre
             }
         }
     }
+}
+
+static u32 s3d_alloc_fence_id(void) {
+    u32 fid = g_gpu.next_fence_id++;
+    if (fid == 0u) {
+        fid = g_gpu.next_fence_id++;
+    }
+    return fid;
+}
+
+/* Pick a free SUBMIT_3D ring slot without stalling on in-flight GPU-fenced slots */
+static u8 s3d_pick_slot(void) {
+    u32 ef;
+    u8 i, nslots = g_gpu.s3d_num_slots;
+    u8 start = g_gpu.s3d_sub_next;
 
     ef = irq_save_disable();
-    viogpu_reap_async3d_locked();
+    if (g_gpu.s3d_inflight) {
+        viogpu_reap_async3d_locked();
+    }
+    for (i = 0u; i < nslots; i++) {
+        u8 s = (u8)(start + i);
+        if (s >= nslots) s = (u8)(s - nslots);
+        if (!g_gpu.s3d_sub_busy[s]) {
+            g_gpu.s3d_sub_next = (u8)((s + 1u < nslots) ? (s + 1u) : 0u);
+            irq_restore(ef);
+            return s;
+        }
+    }
+    /* All busy: prefer an unfenced slot (completes in us) over a GPU-fenced slot */
+    for (i = 0u; i < nslots; i++) {
+        u8 s = (u8)(start + i);
+        if (s >= nslots) s = (u8)(s - nslots);
+        if (!g_gpu.s3d_sub_fenced[s]) {
+            g_gpu.s3d_sub_next = (u8)((s + 1u < nslots) ? (s + 1u) : 0u);
+            irq_restore(ef);
+            return s;
+        }
+    }
+    /* All fenced: pick the oldest fence slot so we wait the shortest time */
+    if (g_gpu.s3d_fq_len > 0u) {
+        start = g_gpu.s3d_fq[0];
+    }
+    g_gpu.s3d_sub_next = (u8)((start + 1u < nslots) ? (start + 1u) : 0u);
     irq_restore(ef);
-    return 0;
+    return start;
 }
 
 static void viogpu_wait_inflight_3d(void) {
@@ -922,19 +1036,25 @@ static int s3d_fill_submit_descs(vio_vq_t *vq, u8 slot, u32 req_len, u32 resp_ph
     return 0;
 }
 
+static void s3d_maybe_calibrate_tsc(u32 now_ms);
+
 /*
  * Multi-buffered Async SUBMIT_3D: copies VirGL command stream into ring DMA
  * slot 0..N-1, rings VirtIO doorbell, and returns immediately so Win98 CPU
  * overlaps recording the next draw batch with QEMU/VirGL/OpenGL execution!
+ * If >= 2*S3D_FLUSH_MIN_MS (16 ms) elapsed without a GPU fence (e.g. pure
+ * headless/offscreen SUBMIT_3D bursts), attaches a hardware GPU fence so the
+ * host GPU command queue can never grow unbounded.
  */
 static u32 gpu_submit_3d_async(u32 cid, const u8 *payload, u32 sz) {
     vio_vq_t *vq = &g_gpu.ctrlq;
     virtio_gpu_cmd_submit_t *req;
     virtio_gpu_ctrl_hdr_t *resp;
     u32 req_len = sizeof(*req) + sz;
-    u32 ef, resp_phys;
+    u32 ef, resp_phys, now_ms, now_tsc10;
     u16 base_d, slot_ring;
-    u8 slot;
+    u8 slot, max_fences, wait_slot = 0u;
+    int do_fence, need_wait_fence = 0;
 
     if (!ctrl_sync_acquire()) return WIN32_ERROR_GEN_FAILURE;
 
@@ -953,8 +1073,39 @@ static u32 gpu_submit_3d_async(u32 cid, const u8 *payload, u32 sz) {
         }
     }
 
-    slot = g_gpu.s3d_sub_next;
-    g_gpu.s3d_sub_next = (u8)((slot + 1u < g_gpu.s3d_num_slots) ? (slot + 1u) : 0u);
+    now_ms = vmm_GetSystemTime();
+    if (g_gpu.s3d_flush_tsc10_min == 0u && g_gpu.s3d_tsc_avail) {
+        s3d_maybe_calibrate_tsc(now_ms);
+    }
+    now_tsc10 = g_gpu.s3d_flush_tsc10_min ? cpu_rdtsc_shr10() : 0u;
+    do_fence = ((u32)(now_ms - g_gpu.s3d_last_fence_ms) >= (S3D_FLUSH_MIN_MS * 2u)) ||
+               (g_gpu.s3d_flush_tsc10_min != 0u &&
+                (u32)(now_tsc10 - g_gpu.s3d_last_fence_tsc10) >= (g_gpu.s3d_flush_tsc10_min << 1));
+
+    max_fences = (g_gpu.s3d_num_slots >= 3u) ? S3D_MAX_GPU_FENCES : 1u;
+    if (do_fence) {
+        ef = irq_save_disable();
+        if (g_gpu.s3d_inflight) {
+            viogpu_reap_async3d_locked();
+        }
+        if (g_gpu.s3d_fq_len >= max_fences) {
+            need_wait_fence = 1;
+            wait_slot = g_gpu.s3d_fq[0];
+        }
+        irq_restore(ef);
+        if (need_wait_fence) {
+            g_gpu.s3d_fence_waits++;
+            if (viogpu_wait_async3d_locked(0u, wait_slot, 0u, 5000u) != 0) {
+                ef = irq_save_disable();
+                if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+                irq_restore(ef);
+                ctrl_sync_release();
+                return WIN32_ERROR_GEN_FAILURE;
+            }
+        }
+    }
+
+    slot = s3d_pick_slot();
 
     /* Only wait if OUR target ring slot is still executing on host */
     if (g_gpu.s3d_sub_busy[slot]) {
@@ -970,8 +1121,13 @@ static u32 gpu_submit_3d_async(u32 cid, const u8 *payload, u32 sz) {
     req = (virtio_gpu_cmd_submit_t *)g_gpu.s3d_buf[slot];
     k_memset(req, 0, sizeof(*req));
     req->hdr.type     = VIRTIO_GPU_CMD_SUBMIT_3D;
-    req->hdr.flags    = 0u;
-    req->hdr.fence_id = 0u;
+    if (do_fence) {
+        req->hdr.flags    = VIRTIO_GPU_FLAG_FENCE;
+        req->hdr.fence_id = (u64)s3d_alloc_fence_id();
+    } else {
+        req->hdr.flags    = 0u;
+        req->hdr.fence_id = 0u;
+    }
     req->hdr.ctx_id   = cid;
     req->size         = sz;
     k_memcpy(g_gpu.s3d_buf[slot] + sizeof(*req), payload, sz);
@@ -1003,10 +1159,18 @@ static u32 gpu_submit_3d_async(u32 cid, const u8 *payload, u32 sz) {
     cpu_mb();
     vq->avail_idx++;
     *vq->avail_idx_ptr = vq->avail_idx;
-    g_gpu.s3d_sub_target[slot] = vq->avail_idx;
     g_gpu.s3d_sub_busy[slot]   = 1u;
+    g_gpu.s3d_sub_fenced[slot] = (u8)(do_fence ? 1u : 0u);
     g_gpu.s3d_inflight++;
     g_gpu.s3d_async_submits++;
+    if (do_fence) {
+        if (g_gpu.s3d_fq_len < S3D_MAX_SLOTS) {
+            g_gpu.s3d_fq[g_gpu.s3d_fq_len++] = slot;
+        }
+        g_gpu.s3d_last_fence_ms    = now_ms;
+        g_gpu.s3d_last_fence_tsc10 = now_tsc10;
+        g_gpu.s3d_gpu_fences++;
+    }
     cpu_mb();
     *vq->notify_addr = vq->index;
     if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
@@ -1091,9 +1255,8 @@ static u32 gpu_present_3d_async(u32 res_id, u32 x, u32 y, u32 w, u32 h) {
     cpu_mb();
     vq->avail_idx++;
     *vq->avail_idx_ptr = vq->avail_idx;
-    g_gpu.s3d_pres_target    = vq->avail_idx;
     g_gpu.s3d_pres_busy      = 1u;
-    g_gpu.s3d_frame_target   = vq->avail_idx;
+    g_gpu.s3d_frame_desc_base = base_d;
     g_gpu.s3d_frame_busy     = 1u;
     g_gpu.s3d_pend_flush     = 0u;
     g_gpu.s3d_last_flush_ms  = vmm_GetSystemTime();
@@ -1134,11 +1297,14 @@ static void s3d_maybe_calibrate_tsc(u32 now_ms) {
 
 /*
  * Fused Async SUBMIT_3D + PRESENT_3D (1 IOCTL + 1 KVM doorbell kick per frame!):
- * Waits for Frame N-1 completion (MaxFrameLatency = 1 -> preserves Ring-3 VB/IB epoch safety),
- * renders 100% of every frame's VirGL draw + bb->pres copy, and throttles host RESOURCE_FLUSH
- * (which triggers QEMU gl_block + D-Bus UpdateDMABUF) to max 125 Hz (S3D_FLUSH_MIN_MS = 8 ms)
- * paced via 0-VMEXIT RDTSC (immune to Win98's 55 ms default PIT tick!) with a trailing timer
- * so the final frame of any burst always hits the monitor!
+ * - True per-frame MaxFrameLatency = 2 pre-submit hardware GPU fencing:
+ *   BEFORE submitting Frame N, waits ONLY if 2 prior fenced frames (N-2, N-1)
+ *   are still in flight (draining N-2 via empty-cmdq virgl_renderer_poll).
+ *   Then submits Frame N with VIRTIO_GPU_FLAG_FENCE, kicks QEMU, and returns
+ *   IMMEDIATELY (ZERO post-kick wait!) so Win98 vCPU (Core 0) overlaps 100%
+ *   in parallel with QEMU/VirGL (Core 1) while capping GPU backlog to <= 2 frames!
+ * - Host RESOURCE_FLUSH (UpdateDMABUF) remains throttled to max 125 Hz (8 ms)
+ *   via 0-VMEXIT RDTSC with a trailing timer so the final frame always displays.
  */
 static u32 gpu_submit_and_present_3d_async(u32 cid, const u8 *payload, u32 sz,
                                            u32 res_id, u32 x, u32 y, u32 w, u32 h) {
@@ -1147,8 +1313,8 @@ static u32 gpu_submit_and_present_3d_async(u32 cid, const u8 *payload, u32 sz,
     virtio_gpu_ctrl_hdr_t *pres_resp;
     u32 ef, now_ms, now_tsc10;
     u16 sub_base_d = 0u, pres_base_d = 0u, mask;
-    u8 slot = 0u;
-    int do_flush, arm_timer = 0;
+    u8 slot = 0u, max_fences, wait_slot = 0u;
+    int do_flush, do_fence, need_wait_fence = 0, arm_timer = 0;
 
     if (!ctrl_sync_acquire()) return WIN32_ERROR_GEN_FAILURE;
 
@@ -1167,9 +1333,34 @@ static u32 gpu_submit_and_present_3d_async(u32 cid, const u8 *payload, u32 sz,
         }
     }
 
-    /* Cap frame-ahead to 1: drain Frame N-1's completion (reaps completed slots too!) */
     if (g_gpu.s3d_frame_busy) {
         if (viogpu_wait_async3d_locked(0u, 0u, 2u, 5000u) != 0) {
+            ef = irq_save_disable();
+            if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+            irq_restore(ef);
+            ctrl_sync_release();
+            return WIN32_ERROR_GEN_FAILURE;
+        }
+    }
+
+    /* Pre-submit MaxFrameLatency = 2 fence drain: on CPU-bound workloads Frame N-2
+     * was ALREADY retired by Frame N-1's kick on Core 1 -> 0.000 ms wait & 100%
+     * Core 0/1 parallel overlap! On GPU-bound scenes Frame N-1 stays queued on
+     * the GPU while waiting for Frame N-2 -> 0 GPU bubbles & <= 2 frames depth! */
+    max_fences = (g_gpu.s3d_num_slots >= 3u) ? S3D_MAX_GPU_FENCES : 1u;
+    ef = irq_save_disable();
+    if (g_gpu.s3d_inflight) {
+        viogpu_reap_async3d_locked();
+    }
+    if (g_gpu.s3d_fq_len >= max_fences) {
+        need_wait_fence = 1;
+        wait_slot = g_gpu.s3d_fq[0];
+    }
+    irq_restore(ef);
+
+    if (need_wait_fence) {
+        g_gpu.s3d_fence_waits++;
+        if (viogpu_wait_async3d_locked(0u, wait_slot, 0u, 5000u) != 0) {
             ef = irq_save_disable();
             if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
             irq_restore(ef);
@@ -1188,6 +1379,7 @@ static u32 gpu_submit_and_present_3d_async(u32 cid, const u8 *payload, u32 sz,
                ((u32)(now_ms - g_gpu.s3d_last_flush_ms) >= S3D_FLUSH_MIN_MS) ||
                (g_gpu.s3d_flush_tsc10_min != 0u &&
                 (u32)(now_tsc10 - g_gpu.s3d_last_flush_tsc10) >= g_gpu.s3d_flush_tsc10_min);
+    do_fence = (sz > 0u) ? 1 : 0;
 
     if (do_flush && g_gpu.s3d_pres_busy) {
         if (viogpu_wait_async3d_locked(0u, 0u, 1u, 5000u) != 0) {
@@ -1205,8 +1397,7 @@ static u32 gpu_submit_and_present_3d_async(u32 cid, const u8 *payload, u32 sz,
         u32 req_len = sizeof(*req) + sz;
         u32 resp_phys;
 
-        slot = g_gpu.s3d_sub_next;
-        g_gpu.s3d_sub_next = (u8)((slot + 1u < g_gpu.s3d_num_slots) ? (slot + 1u) : 0u);
+        slot = s3d_pick_slot();
 
         if (g_gpu.s3d_sub_busy[slot]) {
             if (viogpu_wait_async3d_locked(0u, slot, 0u, 5000u) != 0) {
@@ -1221,8 +1412,13 @@ static u32 gpu_submit_and_present_3d_async(u32 cid, const u8 *payload, u32 sz,
         req = (virtio_gpu_cmd_submit_t *)g_gpu.s3d_buf[slot];
         k_memset(req, 0, sizeof(*req));
         req->hdr.type     = VIRTIO_GPU_CMD_SUBMIT_3D;
-        req->hdr.flags    = 0u;
-        req->hdr.fence_id = 0u;
+        if (do_fence) {
+            req->hdr.flags    = VIRTIO_GPU_FLAG_FENCE;
+            req->hdr.fence_id = (u64)s3d_alloc_fence_id();
+        } else {
+            req->hdr.flags    = 0u;
+            req->hdr.fence_id = 0u;
+        }
         req->hdr.ctx_id   = cid;
         req->size         = sz;
         k_memcpy(g_gpu.s3d_buf[slot] + sizeof(*req), payload, sz);
@@ -1278,16 +1474,23 @@ static u32 gpu_submit_and_present_3d_async(u32 cid, const u8 *payload, u32 sz,
     if (sz > 0u) {
         vq->avail_ring[vq->avail_idx & mask] = sub_base_d;
         vq->avail_idx++;
-        g_gpu.s3d_sub_target[slot] = vq->avail_idx;
         g_gpu.s3d_sub_busy[slot]   = 1u;
+        g_gpu.s3d_sub_fenced[slot] = (u8)(do_fence ? 1u : 0u);
         g_gpu.s3d_inflight++;
         g_gpu.s3d_async_submits++;
+        if (do_fence) {
+            if (g_gpu.s3d_fq_len < S3D_MAX_SLOTS) {
+                g_gpu.s3d_fq[g_gpu.s3d_fq_len++] = slot;
+            }
+            g_gpu.s3d_last_fence_ms    = now_ms;
+            g_gpu.s3d_last_fence_tsc10 = now_tsc10;
+            g_gpu.s3d_gpu_fences++;
+        }
     }
     if (do_flush) {
         vq->avail_ring[vq->avail_idx & mask] = pres_base_d;
         vq->avail_idx++;
-        g_gpu.s3d_pres_target    = vq->avail_idx;
-        g_gpu.s3d_pres_busy      = 1u;
+        g_gpu.s3d_pres_busy        = 1u;
         g_gpu.s3d_inflight++;
         g_gpu.s3d_async_presents++;
         g_gpu.s3d_last_flush_ms    = now_ms;
@@ -1303,8 +1506,7 @@ static u32 gpu_submit_and_present_3d_async(u32 cid, const u8 *payload, u32 sz,
         g_gpu.s3d_pend_h     = h;
         arm_timer = (g_gpu.flush_timer_handle == 0u);
     }
-    g_gpu.s3d_frame_target = vq->avail_idx;
-    g_gpu.s3d_frame_busy   = 1u;
+    g_gpu.s3d_frame_busy = 0u;
     cpu_mb();
     *vq->avail_idx_ptr = vq->avail_idx;
     cpu_mb();
@@ -2919,7 +3121,6 @@ void __cdecl viogpu_on_flush_timeout(void) {
             cpu_mb();
             vq->avail_idx++;
             *vq->avail_idx_ptr       = vq->avail_idx;
-            g_gpu.s3d_pres_target    = vq->avail_idx;
             g_gpu.s3d_pres_busy      = 1u;
             g_gpu.s3d_last_flush_ms  = vmm_GetSystemTime();
             g_gpu.s3d_last_flush_tsc10 = g_gpu.s3d_flush_tsc10_min ? cpu_rdtsc_shr10() : 0u;
@@ -3556,21 +3757,77 @@ typedef struct {
 } viotime_shm_t;
 #pragma pack(pop)
 
-/* Referenced directly by vxdentry.asm (_viotime_vtd_hook & _viotime_seed_baseline) */
-u32 g_prev_vtd_rt     = 0u;
-u32 g_viotime_active  = 0u;
-u32 g_vt_base_tsc_lo  = 0u;
-u32 g_vt_base_tsc_hi  = 0u;
-u32 g_vt_base_tick_lo = 0u;
-u32 g_vt_base_tick_hi = 0u;
-u32 g_vt_last_tick_lo = 0u;
-u32 g_vt_last_tick_hi = 0u;
-u32 g_vt_mult         = 0u;
-u32 g_vt_shift_m32    = 0u;
-u32 g_prev_vtd_usc    = 0u;
-u32 g_vt_usc_last_lo  = 0u;
-u32 g_vt_usc_last_hi  = 0u;
-u32 g_vt_usc_min_cyc  = 0u;
+/* Referenced directly by vxdentry.asm (_viotime_vtd_hook, _viotime_usc_hook & _viotime_seed_baseline) */
+u32 g_prev_vtd_rt        = 0u;
+u32 g_viotime_active     = 0u;
+u32 g_vt_base_tsc_lo     = 0u;
+u32 g_vt_base_tsc_hi     = 0u;
+u32 g_vt_base_tick_lo    = 0u;
+u32 g_vt_base_tick_hi    = 0u;
+u32 g_vt_last_tick_lo    = 0u;
+u32 g_vt_last_tick_hi    = 0u;
+u32 g_vt_mult            = 0u;
+u32 g_vt_shift_m32       = 0u;
+u32 g_prev_vtd_usc       = 0u;
+u32 g_vt_usc_last_lo     = 0u;
+u32 g_vt_usc_last_hi     = 0u;
+u32 g_vt_usc_min_cyc     = 0u;
+u32 g_vt_sys_base_tsc_lo = 0u;
+u32 g_vt_sys_base_tsc_hi = 0u;
+u32 g_vt_base_sys_ms     = 0u;
+u32 g_vt_ms_mult         = 0u;
+u32 g_vt_ms_shift_m32    = 0u;
+u32 g_vt_in_usc          = 0u;
+u32 g_vt_usc_catchup_ms  = 0u;
+
+/*
+ * Pure 32-bit fixed-point reciprocal: compute (mult, shift) such that
+ *   mult in [0x40000000, 0x7FFFFFFF], shift in [32, 63],
+ *   (tsc_delta * mult) >> shift == tsc_delta * 1000 / tsc_hz  (<0.001 ppm error).
+ * Uses zero 64-bit CRT helpers (safe for Watcom wcc386 -zl -zld Ring-0 VxD).
+ */
+static int viotime_calc_ms_scale(u32 hz_lo, u32 hz_hi, u32 *out_mult, u32 *out_shift_m32) {
+    u32 rem_hi = 0u, rem_lo = 1000u;
+    u32 q = 0u, sh = 0u;
+    int got_msb = 0;
+    u32 bits_emitted = 0u;
+
+    if (hz_hi == 0u && hz_lo < 10000000u) return 0; /* < 10 MHz invalid */
+    while (bits_emitted < 31u && sh < 63u) {
+        u32 carry = (rem_lo >> 31);
+        rem_hi = (rem_hi << 1) | carry;
+        rem_lo = (rem_lo << 1);
+        sh++;
+        if (rem_hi > hz_hi || (rem_hi == hz_hi && rem_lo >= hz_lo)) {
+            u32 borrow = (rem_lo < hz_lo) ? 1u : 0u;
+            rem_lo -= hz_lo;
+            rem_hi -= (hz_hi + borrow);
+            q = (q << 1) | 1u;
+            got_msb = 1;
+            bits_emitted++;
+        } else if (got_msb) {
+            q <<= 1;
+            bits_emitted++;
+        }
+    }
+    if (bits_emitted != 31u || sh < 32u || sh > 63u) return 0;
+    /* Round to nearest: if (2 * rem >= tsc_hz), increment q */
+    {
+        u32 d_hi = (rem_hi << 1) | (rem_lo >> 31);
+        u32 d_lo = (rem_lo << 1);
+        if (d_hi > hz_hi || (d_hi == hz_hi && d_lo >= hz_lo)) {
+            q++;
+            if (q == 0x80000000UL) {
+                q >>= 1;
+                sh--;
+            }
+        }
+    }
+    if (q < 0x40000000UL || q > 0x7FFFFFFFUL || sh < 32u || sh > 63u) return 0;
+    *out_mult      = q;
+    *out_shift_m32 = sh - 32u;
+    return 1;
+}
 
 static u8  g_viotime_hooked = 0u;
 static u8  g_viotime_logged = 0u;
@@ -3579,6 +3836,7 @@ static u32 g_vt_shm_lin     = 0u;
 static void viogpu_init_tsc_timer(void) {
     volatile viotime_shm_t *vt;
     u32 magic, ver, flags, qpc_freq, mult, shift, hz_lo, hz_hi, mhz, prev, ef;
+    u32 ms_mult = 0u, ms_shift_m32 = 0u;
 
     if (g_viotime_hooked) return;
     if (!g_gpu.ivshm_found || !g_gpu.ivshm_phys ||
@@ -3651,21 +3909,39 @@ static void viogpu_init_tsc_timer(void) {
         g_prev_vtd_rt = prev;
     }
 
-    /* Also coalesce VTD_Update_System_Clock (timeGetTime / VMM_Get_System_Time) to >= 0.50 ms */
+    /* Also hook VTD_Update_System_Clock (coalesce + Invariant-TSC drift reconciliation) */
     mhz = (hz_hi * 4295u) + (hz_lo / 1000000u);
     if (mhz >= 100u) {
         u32 prev_usc = vmm_HookDeviceService(VTD_UPDATE_SYS_CLK_SVC, (u32)viotime_usc_hook);
         if (prev_usc && !g_prev_vtd_usc) {
             g_prev_vtd_usc = prev_usc;
         }
+        if (g_prev_vtd_usc != 0u) {
+            if (!viotime_calc_ms_scale(hz_lo, hz_hi, &ms_mult, &ms_shift_m32)) {
+                ms_mult = 0u;
+                ms_shift_m32 = 0u;
+            }
+        }
     }
 
+    /* Refresh VMM_System_Time once before seeding atomic baseline */
+    (void)vmm_GetSystemTime();
+
     ef = irq_save_disable();
-    g_vt_mult        = mult;
-    g_vt_shift_m32   = shift - 32u;
-    g_vt_usc_last_lo = 0u;
-    g_vt_usc_last_hi = 0u;
-    g_vt_usc_min_cyc = (mhz >= 100u) ? (mhz * 500u) : 0u;
+    /* Pre-snap VMM int 20h dynamic links (0x000100CF & 0x000100C0) BEFORE hook activates! */
+    (void)vmm_GetLastUpdatedSystemTime();
+    if (ms_mult != 0u) {
+        vmm_UpdateSystemClock(0u);
+    }
+    g_vt_mult           = mult;
+    g_vt_shift_m32      = shift - 32u;
+    g_vt_ms_mult        = ms_mult;
+    g_vt_ms_shift_m32   = ms_shift_m32;
+    g_vt_in_usc         = 0u;
+    g_vt_usc_catchup_ms = 0u;
+    g_vt_usc_last_lo    = 0u;
+    g_vt_usc_last_hi    = 0u;
+    g_vt_usc_min_cyc    = (mhz >= 100u) ? (mhz * 500u) : 0u;
     viotime_seed_baseline();
     g_viotime_active = 1u;
     irq_restore(ef);
@@ -3687,6 +3963,7 @@ static void viogpu_init_tsc_timer(void) {
     dbg_hex(g_prev_vtd_rt); dbg_str(" usc_prev="); dbg_hex(g_prev_vtd_usc);
     dbg_str(" tsc="); dbg_dec(mhz);
     dbg_str("MHz mult="); dbg_hex(mult); dbg_str(" shift="); dbg_dec(shift);
+    dbg_str(" ms_mult="); dbg_hex(ms_mult); dbg_str(" ms_sh="); dbg_dec(ms_shift_m32 + 32u);
     dbg_str(" flush_tsc10="); dbg_dec(g_gpu.s3d_flush_tsc10_min);
     dbg_str(")\r\n");
 }
@@ -4099,6 +4376,8 @@ static void viogpu_shutdown(void) {
     dbg_str(" s3d_sub="); dbg_dec(g_gpu.s3d_async_submits);
     dbg_str(" s3d_pres="); dbg_dec(g_gpu.s3d_async_presents);
     dbg_str(" s3d_0wait="); dbg_dec(g_gpu.s3d_zero_wait_hits);
+    dbg_str(" s3d_fences="); dbg_dec(g_gpu.s3d_gpu_fences);
+    dbg_str(" s3d_fwaits="); dbg_dec(g_gpu.s3d_fence_waits);
     dbg_str(" cleaning resources (deferring PCI reset)\r\n");
 
     /* Quiesce timer & block any new async 2D kicks before waiting/teardown */
