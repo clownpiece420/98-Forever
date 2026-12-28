@@ -18,6 +18,8 @@ VioGpu.Copy=11
 viogpu9.drv=1
 viogpu9.vxd=1
 viogpudd.dll=1
+glide2x.dll=1
+glide3x.dll=1
 
 [Manufacturer]
 %Mfg%=Mfg.VirtIO
@@ -38,6 +40,8 @@ system.ini,386Enh,,"device=viogpu9.vxd"
 viogpu9.drv,,,0x00000004
 viogpu9.vxd,,,0x00000004
 viogpudd.dll,,,0x00000004
+glide2x.dll,,,0x00000004
+glide3x.dll,,,0x00000004
 
 [VioGpu.DelReg]
 HKR,,Ver

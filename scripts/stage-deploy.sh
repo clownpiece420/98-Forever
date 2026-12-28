@@ -22,6 +22,8 @@ cp "${LAB_ROOT}/drivers/vionet9x/vionet9.sys" \
 cp "${LAB_ROOT}/drivers/viogpu9x/viogpu9.vxd" \
    "${LAB_ROOT}/drivers/viogpu9x/viogpu9.drv" \
    "${LAB_ROOT}/drivers/viogpu9x/viogpudd.dll" \
+   "${LAB_ROOT}/drivers/viogpu9x/glide2x.dll" \
+   "${LAB_ROOT}/drivers/viogpu9x/glide3x.dll" \
    "${LAB_ROOT}/drivers/viogpu9x/viogpu9.inf" \
    "${LAB_ROOT}/drivers/viogpu9x/hostgpu.exe" \
    "${LAB_ROOT}/drivers/viogpu9x/shaked3d.exe" \
@@ -63,6 +65,8 @@ cp "${LAB_ROOT}/drivers/vioscsi9x/vioscsi9.inf" \
    "${LAB_ROOT}/drivers/viogpu9x/viogpu9.vxd" \
    "${LAB_ROOT}/drivers/viogpu9x/viogpu9.drv" \
    "${LAB_ROOT}/drivers/viogpu9x/viogpudd.dll" \
+   "${LAB_ROOT}/drivers/viogpu9x/glide2x.dll" \
+   "${LAB_ROOT}/drivers/viogpu9x/glide3x.dll" \
    "${LAB_ROOT}/drivers/viosnd9x/viosnd9.inf" \
    "${LAB_ROOT}/drivers/viosnd9x/viosnd9.vxd" \
    "${LAB_ROOT}/drivers/viosnd9x/viosnd9.drv" \
@@ -81,7 +85,7 @@ Windows 98 SE Pure-VirtIO Open-Source Driver Pack
   VIRTIO98.EXE - Native Win98 Appliance Setup, Driver/Channel Verifier, Safe RAM Raiser & Portal Tester!
   vioscsi9\    - VirtIO-SCSI storage miniport (vioscsi9.mpd)
   vionet9\   - VirtIO-Net NDIS 4.0 NIC driver (vionet9.sys)
-  viogpu9\   - VirtIO-GPU 2D + Native DX1-DX8.1 VirGL 3D HAL (viogpu9.vxd/.drv + viogpudd.dll)
+  viogpu9\   - VirtIO-GPU 2D + Native DX1-DX9.0c & Glide 2.x/3.x VirGL 3D (viogpu9.vxd/.drv + viogpudd/glide2x/glide3x.dll)
   viosnd9\   - VirtIO-Sound + PipeWire bidirectional mixer (viosnd9.vxd/.drv)
   viofs9\    - VirtIO-9P IFSMgr network drive L:\ (viofs9.vxd)
   vmmous9\   - Seamless absolute & raw 360-degree FPS relative mouse VxD/agent (vmmous9.vxd + vmmous9d.exe)

@@ -16,7 +16,7 @@ WCC16_FLAGS  := -3 -bd -ms -zu -s -zl -zld -os -wx -zq -bt=windows -zp1
 
 .PHONY: all clean inspect
 
-all: viogpu9.vxd viogpu9.drv viogpudd.dll hostgpu.exe ddtest.exe shakedwn.exe shaked3d.exe shakedb.exe shakec.exe shaked8.exe viogputest.exe virgltest.exe
+all: viogpu9.vxd viogpu9.drv viogpudd.dll glide2x.dll glide3x.dll hostgpu.exe ddtest.exe shakedwn.exe shaked3d.exe shakedb.exe shakec.exe shaked8.exe viogputest.exe virgltest.exe
 
 vxdentry.obj: vxdentry.asm
 	$(WASM) -3r -mf -zq -fo=$@ $<
@@ -70,6 +70,28 @@ viogpu_dx9.o: viogpu_dx9.c $(VIOGPUDD_HDRS)
 viogpudd.dll: $(VIOGPUDD_OBJS) viogpudd.def
 	$(MINGW) -shared -nostdlib -e _DllMain@12 -Wl,--kill-at,--disable-dynamicbase,--disable-nxcompat,--subsystem,windows,--image-base,0xB0100000 -o $@ $(VIOGPUDD_OBJS) viogpudd.def -lkernel32 -lgcc
 	python3 -c 'import struct; d=bytearray(open("$@","rb").read()); pe=struct.unpack_from("<I",d,0x3C)[0]; nsec=struct.unpack_from("<H",d,pe+6)[0]; optsz=struct.unpack_from("<H",d,pe+20)[0]; ib=struct.unpack_from("<I",d,pe+52)[0]; assert ib>=0x80000000; sec=pe+24+optsz; [struct.pack_into("<I",d,sec+i*40+36, struct.unpack_from("<I",d,sec+i*40+36)[0]|0x10000000) for i in range(nsec)]; open("$@","wb").write(d); print(f"viogpudd.dll: ImageBase=0x{ib:08X} patched {nsec} sections IMAGE_SCN_MEM_SHARED")'
+
+GLIDE_CFLAGS := -O2 -msse2 -mfpmath=sse -mpreferred-stack-boundary=2 -fno-builtin -fno-stack-protector -mno-stack-arg-probe -Wall -Wextra -Wstack-usage=2000
+GLIDE_HDRS   := viogpu_glide_core.h viogpu_ioctl.h virtio_gpu.h virtio_modern.h virgl_gl.h
+GLIDE_CORE_OBJS := viogpu_glide_virgl.o viogpu_glide_core.o
+
+viogpu_glide_virgl.o: viogpu_glide_virgl.c $(GLIDE_HDRS)
+	$(MINGW) $(GLIDE_CFLAGS) -c -o $@ $<
+
+viogpu_glide_core.o: viogpu_glide_core.c $(GLIDE_HDRS)
+	$(MINGW) $(GLIDE_CFLAGS) -c -o $@ $<
+
+glide2x.o: glide2x.c $(GLIDE_HDRS)
+	$(MINGW) $(GLIDE_CFLAGS) -c -o $@ $<
+
+glide3x.o: glide3x.c $(GLIDE_HDRS)
+	$(MINGW) $(GLIDE_CFLAGS) -c -o $@ $<
+
+glide2x.dll: $(GLIDE_CORE_OBJS) glide2x.o glide2x.def
+	$(MINGW) -shared -nostdlib -e _DllMain@12 -Wl,--disable-dynamicbase,--disable-nxcompat,--major-os-version,4,--minor-os-version,0,--major-subsystem-version,4,--minor-subsystem-version,0,--subsystem,windows,--image-base,0x68900000 -o $@ $(GLIDE_CORE_OBJS) glide2x.o glide2x.def -lkernel32 -luser32 -lgdi32 -lgcc
+
+glide3x.dll: $(GLIDE_CORE_OBJS) glide3x.o glide3x.def
+	$(MINGW) -shared -nostdlib -e _DllMain@12 -Wl,--disable-dynamicbase,--disable-nxcompat,--major-os-version,4,--minor-os-version,0,--major-subsystem-version,4,--minor-subsystem-version,0,--subsystem,windows,--image-base,0x68980000 -o $@ $(GLIDE_CORE_OBJS) glide3x.o glide3x.def -lkernel32 -luser32 -lgdi32 -lgcc
 
 hostgpu.exe: hostgpu.c
 	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ hostgpu.c -lkernel32 -ladvapi32
