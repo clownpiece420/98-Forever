@@ -281,7 +281,8 @@ typedef HRESULT (WINAPI *PFN_D3DPARSEUNKNOWNCOMMAND)(LPVOID lpCmd, LPVOID *lplpR
 #define CTX_DIRTY_PS_PROG       (1u << 9)
 #define CTX_DIRTY_FFP_VS_CONST  (1u << 10)
 #define CTX_DIRTY_VS_PROG_CONST (1u << 11)
-#define CTX_DIRTY_ALL           0x0FFFu
+#define CTX_DIRTY_PS_PROG_CONST (1u << 12)
+#define CTX_DIRTY_ALL           0x1FFFu
 
 #define VS_DIRTY_WVP       (1u << 0)
 #define VS_DIRTY_WORLD0    (1u << 1)

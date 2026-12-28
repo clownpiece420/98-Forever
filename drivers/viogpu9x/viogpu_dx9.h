@@ -76,6 +76,8 @@ typedef struct {
     uint32_t ve_handle;
     uint8_t  num_ve_elems;
     uint8_t  one_to_one_vbo;             /* 1 if VirGL 1.1.0 instancing 1:1 VBO binding active */
+    uint8_t  has_missing;                /* 1 if any shader input reads dummy {0,0,0,1} VBO */
+    uint8_t  dummy_slot;                 /* Compact VBO slot for dummy VBO (when has_missing && !one_to_one_vbo) */
     uint8_t  elem_stream[VS8_MAX_ELEMS]; /* per-VE-slot source stream (or 0xFF = dummy zero VBO) */
     uint32_t last_use;
 } dx9_ve_pair_t;
@@ -156,8 +158,19 @@ typedef struct d3d_dx9_state {
     uint16_t        vsfunc_ht[DX9_VSFUNC_HT_SIZE];
     uint32_t        vsfunc_alloc_hint;
     dx9_ve_pair_t   ve_pairs[DX9_VE_PAIR_CACHE_SIZE];
+    dx9_ve_pair_t  *last_ve_pair;     /* O(1) MRU cache for paired VE lookup */
     uint32_t        ve_pair_seq;
     uint32_t        dummy_vbo_res;    /* 16-byte {0,0,0,1} fallback VBO for missing shader inputs */
+    /* Cached FVF -> D3DVERTEXELEMENT9 conversion (avoids triple-parsing FVF on FVF+VS draws) */
+    DWORD           cached_fvf;
+    uint8_t         cached_fvf_idx_en;
+    uint8_t         cached_fvf_valid;
+    uint16_t        cached_fvf_stride;
+    uint32_t        cached_fvf_n_elems;
+    MY_D3DVERTEXELEMENT9 cached_fvf_elems[VS8_MAX_ELEMS];
+    uint32_t        cached_fvf_pfmt[VS8_MAX_ELEMS];
+    fvf_layout_t    cached_fvf_L;
+    uint8_t         last_draw_vs_sm3; /* 1 if last drawn VS was vs_3_0 (gates RS unclamp_vtx dirtying) */
 
     /* Stream byte offsets (SETSTREAMSOURCE2) & Instancing dividers (SETSTREAMSOURCEFREQ) */
     uint32_t        stream_offset[VS8_MAX_STREAMS];
@@ -256,12 +269,16 @@ typedef struct d3d_dx9_state {
     /* Auxiliary sRGB surface & sampler-view cache */
     dx9_srgb_aux_t  srgb_aux[DX9_MAX_SRGB_AUX];
     uint32_t        srgb_aux_seq;
+    uint16_t        srgb_aux_count;   /* Active count -> O(1) fast bailout when 0! */
 
-    /* Bounded O(1)-LRU extended CSO caches (prevent VirGL handle leaks on MRT/2-sided stencil/DepthBias/FloatRT!) */
+    /* Bounded LRU extended CSO caches + 1-entry MRU indices (prevent VirGL handle leaks & O(64) scans) */
     struct { uint32_t used, s0, s2[4], handle, last_use; } ext_blend[DX9_EXT_CSO_CACHE_SIZE];
     struct { uint32_t used, s0, s1, s2, af_u, handle, last_use; } ext_dsa[DX9_EXT_CSO_CACHE_SIZE];
     struct { uint32_t used, s0, pts_u, sp_m, s3, ou_u, os_u, handle, last_use; } ext_rs[DX9_EXT_CSO_CACHE_SIZE];
     uint32_t        ext_cso_seq;
+    uint8_t         ext_blend_mru;
+    uint8_t         ext_dsa_mru;
+    uint8_t         ext_rs_mru;
 
     /* Heap-resident bridge struct for FFP D3DVERTEXELEMENT9 draws (zero Win98 stack pressure!) */
     dx8_vs_t        ff_decl_bridge;
@@ -330,6 +347,7 @@ void  viogpu_dx9_set_vs_constf(d3d_ctx_t *ctx, uint32_t reg, uint32_t count, con
 void  viogpu_dx9_set_ps_constf(d3d_ctx_t *ctx, uint32_t reg, uint32_t count, const float *vals);
 void  viogpu_dx9_sync_vs9_consts(d3d_ctx_t *ctx, dx9_vsfunc_t *vf, int force_const0,
                                  uint32_t pmin_u, uint32_t pmax_u);
+void  viogpu_dx9_sync_ps9_consts(d3d_ctx_t *ctx);
 uint32_t viogpu_dx9_sync_vtf(d3d_ctx_t *ctx, dx9_vsfunc_t *vf);
 int   viogpu_dx9_bind_ps9(d3d_ctx_t *ctx, dx8_ps_t *ps, const uint32_t tex_kind[16],
                           uint32_t fs_fog_mode, uint32_t fs_fog_use_z, int is_pts,
