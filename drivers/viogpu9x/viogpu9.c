@@ -302,6 +302,7 @@ typedef struct viogpu_dev {
     u8           s3d_tsc_cal_started; /* 1 if fallback online TSC calibration seeded */
     u8           pad_s3d[2];
     u32  s3d_last_flush_ms;
+    u32  s3d_last_present_ms;
     u32  s3d_last_flush_tsc10;
     u32  s3d_last_fence_ms;
     u32  s3d_last_fence_tsc10;
@@ -2913,8 +2914,15 @@ static int viogpu_flush_2d_exec(u8 force_now, u32 x0, u32 y0, u32 x1, u32 y1, u8
         return 0;
     }
 
-    /* If scanout 0 was bound directly to a 3D VirGL RT, seamlessly restore 2D desktop scanout! */
+    /* If scanout 0 was bound directly to a 3D VirGL RT, do not let incidental
+     * background Win98 GDI repaints (taskbar clock, system tray, unfocused
+     * windows) clobber an actively presenting fullscreen Glide/D3D scanout.
+     * Once 3D presentation stops (>250 ms idle, e.g. Alt-Tab) or explicit
+     * scanout restore runs, seamlessly restore the 2D desktop scanout. */
     if (g_gpu.active_scanout_res != g_gpu.fb_res_id) {
+        if ((u32)(vmm_GetSystemTime() - g_gpu.s3d_last_present_ms) < 250u) {
+            return 0;
+        }
         viogpu_wait_inflight_2d();
         viogpu_restore_fb_scanout();
         x0 = 0; y0 = 0; x1 = g_gpu.cur_w; y1 = g_gpu.cur_h; has_rect = 1u;
@@ -4954,6 +4962,7 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
         } else {
             rtype = gpu_set_scanout(in->scanout_id, target_res, in->x, in->y, in->width, in->height);
             if (rtype == VIRTIO_GPU_RESP_OK_NODATA && in->scanout_id == 0u) {
+                u32 now_ms = vmm_GetSystemTime();
                 ef = irq_save_disable();
                 g_gpu.active_scanout_res = target_res;
                 g_gpu.active_scanout_x   = in->x;
@@ -4962,6 +4971,7 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
                 g_gpu.active_scanout_h   = in->height;
                 if (target_res != g_gpu.fb_res_id) {
                     g_gpu.pend_valid = 0u;
+                    g_gpu.s3d_last_present_ms = now_ms;
                 }
                 irq_restore(ef);
             }
@@ -4992,6 +5002,9 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
         in = (viogpu_scanout_req_t *)dp->lpvInBuffer;
         if (in->res_id == 0u || in->scanout_id >= VIRTIO_GPU_MAX_SCANOUTS)
             return WIN32_ERROR_INVALID_PARAM;
+        if (in->scanout_id == 0u && in->res_id != g_gpu.fb_res_id) {
+            g_gpu.s3d_last_present_ms = vmm_GetSystemTime();
+        }
 
         need_bind = (in->scanout_id != 0u) ||
                     (g_gpu.active_scanout_res != in->res_id) ||
@@ -5040,6 +5053,9 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
         in = (viogpu_submit_present_3d_t *)dp->lpvInBuffer;
         if (in->res_id == 0u || in->scanout_id >= VIRTIO_GPU_MAX_SCANOUTS)
             return WIN32_ERROR_INVALID_PARAM;
+        if (in->scanout_id == 0u && in->res_id != g_gpu.fb_res_id) {
+            g_gpu.s3d_last_present_ms = vmm_GetSystemTime();
+        }
 
         sz = in->size;
         sync_flag = (in->ctx_id & VIOGPU_SUBMIT_F_SYNC) != 0u;

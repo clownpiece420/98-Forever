@@ -330,6 +330,17 @@ static inline float clamp01(float v) {
     return v;
 }
 
+static inline float unsnap_xy(float v) {
+    /* Classic 3dfx Glide 2.x/3.x IEEE-754 12.4 fixed-point vertex snap bias:
+     * apps (Unreal Engine 1, 3dfx gsplash, MiniGL, etc.) add SNAP_BIAS =
+     * (float)(3 << 18) = 786432.0f so the low 16 mantissa bits hold signed
+     * 12.4 fixed-point screen coordinates directly for Voodoo hardware. */
+    if (v >= (786432.0f - 16384.0f) && v <= (786432.0f + 16384.0f)) {
+        v -= 786432.0f;
+    }
+    return v;
+}
+
 static void convert_vertex(const glide_ctx_t *c, const g_vtx_in_t *in, g_gpu_vtx_t *out) {
     const g_render_state_t *s = &c->st;
     float s0_max, t0_max, s1_max, t1_max;
@@ -369,10 +380,12 @@ static void convert_vertex(const glide_ctx_t *c, const g_vtx_in_t *in, g_gpu_vtx
         /* Standard Glide Window Coordinates */
         float inv_w = (c->width  > 0u) ? (2.0f / (float)c->width)  : (2.0f / 640.0f);
         float inv_h = (c->height > 0u) ? (2.0f / (float)c->height) : (2.0f / 480.0f);
-        float ndc_x = in->x * inv_w - 1.0f;
+        float vx = unsnap_xy(in->x);
+        float vy = unsnap_xy(in->y);
+        float ndc_x = vx * inv_w - 1.0f;
         float ndc_y = (s->origin == G_ORIGIN_LOWER_LEFT)
-                          ? (in->y * inv_h - 1.0f)
-                          : (1.0f - in->y * inv_h);
+                          ? (vy * inv_h - 1.0f)
+                          : (1.0f - vy * inv_h);
         float depth_n = 0.0f;
 
         ooz_n = g_isfinite(in->ooz) ? clamp01(in->ooz / 65535.0f) : 0.0f;
@@ -446,7 +459,10 @@ void gc_draw_triangle(const g_vtx_in_t *a, const g_vtx_in_t *b, const g_vtx_in_t
     /* Software backface culling in window coords guarantees 100% Glide sign fidelity
      * regardless of GPU viewport Y-inversion quirks (tested by test10.c!) */
     if (!a->clip_coords && c->st.cull_mode != G_CULL_DISABLE) {
-        float area = (b->x - a->x) * (cv->y - a->y) - (cv->x - a->x) * (b->y - a->y);
+        float ax = unsnap_xy(a->x), ay = unsnap_xy(a->y);
+        float bx = unsnap_xy(b->x), by = unsnap_xy(b->y);
+        float cx = unsnap_xy(cv->x), cy = unsnap_xy(cv->y);
+        float area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
         if (c->st.cull_mode == G_CULL_POSITIVE && area >= 0.0f) return;
         if (c->st.cull_mode == G_CULL_NEGATIVE && area <= 0.0f) return;
     }

@@ -1560,8 +1560,12 @@ static uint32_t gv_get_rs(glide_ctx_t *c) {
     uint32_t front_ccw = (s->origin == G_ORIGIN_LOWER_LEFT) ? 1u : 0u;
     uint32_t s0;
 
-    if (s->cull_mode == G_CULL_POSITIVE)      cull = PIPE_FACE_FRONT;
-    else if (s->cull_mode == G_CULL_NEGATIVE) cull = PIPE_FACE_BACK;
+    /* Window-space triangles are already culled in software (gc_draw_triangle)
+     * with exact Glide sign semantics; only enable HW culling for clip coords. */
+    if (s->coord_space != 0u) {
+        if (s->cull_mode == G_CULL_POSITIVE)      cull = PIPE_FACE_FRONT;
+        else if (s->cull_mode == G_CULL_NEGATIVE) cull = PIPE_FACE_BACK;
+    }
 
     s0 = VGL_RS_S0_EX(0u, cull, PIPE_POLYGON_MODE_FILL, front_ccw, 0u, 0u);
     if (s->coord_space == 0u) s0 &= ~VIRGL_RS_S0_DEPTH_CLIP;
