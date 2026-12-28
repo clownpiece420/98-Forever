@@ -18,14 +18,35 @@
 /* ---- Freestanding CRT & Math Helpers ---- */
 
 void g_memset(void *dst, uint8_t val, uint32_t n) {
-    uint8_t *p = (uint8_t *)dst;
-    while (n--) *p++ = val;
+    uint32_t dwords = n >> 2;
+    uint32_t tail = n & 3u;
+    uint32_t v32 = (uint32_t)val * 0x01010101u;
+    void *d = dst;
+    __asm__ __volatile__ (
+        "cld\n\t"
+        "rep stosl\n\t"
+        "movl %3, %%ecx\n\t"
+        "rep stosb\n\t"
+        : "+D"(d), "+c"(dwords)
+        : "a"(v32), "r"(tail)
+        : "memory"
+    );
 }
 
 void g_memcpy(void *dst, const void *src, uint32_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    while (n--) *d++ = *s++;
+    uint32_t dwords = n >> 2;
+    uint32_t tail = n & 3u;
+    void *d = dst;
+    const void *s = src;
+    __asm__ __volatile__ (
+        "cld\n\t"
+        "rep movsl\n\t"
+        "movl %3, %%ecx\n\t"
+        "rep movsb\n\t"
+        : "+D"(d), "+S"(s), "+c"(dwords)
+        : "r"(tail)
+        : "memory"
+    );
 }
 
 void g_memmove(void *dst, const void *src, uint32_t n) {
@@ -186,11 +207,13 @@ static void vxd_defer_destroy_res(glide_ctx_t *c, uint32_t res_id) {
 }
 
 static void vxd_reap_zombies(glide_ctx_t *c, int force_all) {
-    uint32_t i, keep = 0u;
+    uint32_t i, keep = 0u, reaped = 0u;
     if (c->zombie_n == 0u) return;
     for (i = 0u; i < c->zombie_n; i++) {
-        if (force_all || (c->pres_epoch - c->zombies[i].epoch) >= 3u) {
+        if ((force_all || (reaped < 2u && (c->pres_epoch - c->zombies[i].epoch) >= 3u))) {
             vxd_destroy_res_now(c, c->zombies[i].res_id);
+            reaped++;
+            c->dbg_zombies_reaped++;
         } else {
             c->zombies[keep++] = c->zombies[i];
         }
@@ -370,6 +393,7 @@ static uint32_t vb_alloc(glide_ctx_t *c, uint32_t bytes, uint32_t *out_res_id) {
         /* If next slot still has unsubmitted data or recent GPU epoch, drain BEFORE advancing slot */
         if (c->vb_pend_end[next_slot] > c->vb_pend_start[next_slot] ||
             (c->pres_epoch - c->vb_slot_epoch[next_slot]) < 2u) {
+            c->dbg_vb_drains++;
             gv_cb_flush(c, 1);
         } else if (c->vb_cursor > c->vb_batch_start) {
             c->vb_pend_start[c->vb_slot] = c->vb_batch_start;
@@ -431,7 +455,7 @@ void gv_emit_batch_verts(glide_ctx_t *c, uint32_t pipe_prim,
                          const g_gpu_vtx_t *verts, uint32_t count) {
     if (!c->win_open || count == 0u) return;
     if (c->batch_count > 0u &&
-        (c->batch_prim != pipe_prim || c->state_dirty ||
+        (c->batch_prim != pipe_prim ||
          c->batch_count + count > GLIDE_BATCH_MAX_VERTS)) {
         gv_flush_batch(c);
     }
@@ -621,21 +645,31 @@ static void decode_tex_level(const glide_ctx_t *c, uint32_t tmu, uint32_t fmt,
     }
 }
 
-static uint32_t hash_tmu_bytes(const uint8_t *p, uint32_t len) {
-    uint32_t h = 2166136261u;
-    uint32_t step = (len > 4096u) ? (len >> 9) : 1u;
-    uint32_t i;
-    if (step == 0u) step = 1u;
-    for (i = 0u; i < len; i += step) {
-        h ^= p[i];
-        h *= 16777619u;
-    }
-    return h ^ len;
+static inline uint32_t tex_hash_bucket(uint32_t tmu, uint32_t start_addr,
+                                       uint32_t fmt, uint32_t th0, uint32_t th1) {
+    uint32_t h = (start_addr >> 3) * 2654435761u;
+    h ^= (tmu * 0x9E3779B9u) ^ (fmt * 0x85EBCA6Bu) ^ th0 ^ (th1 * 0xC2B2AE35u);
+    h ^= h >> 16;
+    return h & (GLIDE_TEX_HASH_BUCKETS - 1u);
 }
 
-static int tex_uses_table(uint32_t fmt) {
-    return (fmt == G_TEXFMT_P_8 || fmt == G_TEXFMT_AP_88 ||
-            fmt == G_TEXFMT_YIQ_422 || fmt == G_TEXFMT_AYIQ_8422);
+static void tex_hash_link(glide_ctx_t *c, int idx, uint32_t bucket) {
+    c->tex_cache[idx].hash_bucket = (uint16_t)bucket;
+    c->tex_cache[idx].hash_next   = c->tex_hash_head[bucket];
+    c->tex_hash_head[bucket]      = (int16_t)idx;
+}
+
+static void tex_hash_unlink(glide_ctx_t *c, int idx) {
+    uint32_t bucket = c->tex_cache[idx].hash_bucket;
+    int16_t *pp = &c->tex_hash_head[bucket];
+    while (*pp >= 0) {
+        if (*pp == (int16_t)idx) {
+            *pp = c->tex_cache[idx].hash_next;
+            c->tex_cache[idx].hash_next = -1;
+            return;
+        }
+        pp = &c->tex_cache[*pp].hash_next;
+    }
 }
 
 static uint32_t tex_resolve_level_addr(const g_tmu_state_t *ts, int32_t lod_log2,
@@ -684,20 +718,138 @@ void gv_invalidate_tmu_range(glide_ctx_t *c, uint32_t tmu, uint32_t addr, uint32
     uint32_t end = addr + size;
     if (tmu >= GLIDE_NUM_TMUS) return;
     c->tmu_mem_gen[tmu]++;
-    for (i = 0u; i < GLIDE_TEX_CACHE_SIZE; i++) {
+    /* Mark overlapping GPU cache entries dirty for zero-IOCTL in-place re-upload
+     * instead of destroying and recreating VirGL resources on every lightmap/dynamic update! */
+    for (i = 0u; i < c->tex_cache_used; i++) {
         g_tex_cache_ent_t *e = &c->tex_cache[i];
         if (!e->used || e->tmu != (uint8_t)tmu) continue;
-        uint32_t esz = gc_tex_calc_mem(e->desc.small_lod_log2, e->desc.large_lod_log2,
-                                       e->desc.aspect_log2, e->desc.format, e->even_odd);
-        if (c->st.tmu[tmu].multibase_en ||
-            (e->start_addr < end && (e->start_addr + esz) > addr)) {
-            if (c->bound_sview[tmu] == e->sview_h) c->bound_sview[tmu] = 0u;
-            cb_destroy_obj(c, VIRGL_OBJECT_SAMPLER_VIEW, e->sview_h);
-            vxd_defer_destroy_res(c, e->res_id);
-            e->used = 0u;
+        if (e->is_multibase || c->st.tmu[tmu].multibase_en) {
+            e->dirty = 1u;
+            e->dirty_y0 = 0u;
+            e->dirty_y1 = 0u;
+            if (c->tmu_last_hit[tmu] == (int32_t)i) c->tmu_last_hit[tmu] = -1;
+        } else if (e->start_addr < end && e->end_addr > addr) {
+            if (e->levels == 1u && e->even_odd == G_MIPMAPMASK_BOTH && e->width > 0u && e->height > 0u) {
+                uint32_t row_bytes = e->width * gc_tex_format_bpp(e->desc.format);
+                uint32_t ov_lo = (addr > e->start_addr) ? addr : e->start_addr;
+                uint32_t ov_hi = (end < e->end_addr) ? end : e->end_addr;
+                uint32_t ry0 = row_bytes ? ((ov_lo - e->start_addr) / row_bytes) : 0u;
+                uint32_t ry1 = row_bytes ? ((ov_hi - e->start_addr + row_bytes - 1u) / row_bytes) : e->height;
+                if (ry1 > e->height) ry1 = e->height;
+                if (ry0 >= e->height) { ry0 = 0u; ry1 = e->height; }
+                if (!e->dirty) {
+                    e->dirty_y0 = (uint16_t)ry0;
+                    e->dirty_y1 = (uint16_t)ry1;
+                } else if (e->dirty_y1 > e->dirty_y0) {
+                    if (ry0 < e->dirty_y0) e->dirty_y0 = (uint16_t)ry0;
+                    if (ry1 > e->dirty_y1) e->dirty_y1 = (uint16_t)ry1;
+                }
+            } else {
+                e->dirty_y0 = 0u;
+                e->dirty_y1 = 0u;
+            }
+            e->dirty = 1u;
+            if (c->tmu_last_hit[tmu] == (int32_t)i) c->tmu_last_hit[tmu] = -1;
         }
     }
     c->state_dirty = 1u;
+}
+
+static void gv_upload_tex_ent(glide_ctx_t *c, uint32_t tmu, const g_tmu_state_t *ts,
+                              g_tex_cache_ent_t *ent, int partial_ok) {
+    static uint32_t s_decode_buf[256 * 256]; /* up to 256x256 static decode scratch */
+    static uint32_t s_alt_buf[256 * 256];
+    uint32_t *dyn_decode = NULL;
+    uint32_t i;
+
+    /* Fast sub-rect row upload for single-LOD partial updates (e.g. UT99 dynamic lightmaps) */
+    if (partial_ok && ent->levels == 1u && !ent->is_multibase &&
+        ent->even_odd == G_MIPMAPMASK_BOTH &&
+        ent->dirty_y0 < ent->dirty_y1 && ent->dirty_y1 <= ent->height) {
+        uint32_t y0 = ent->dirty_y0;
+        uint32_t rh = ent->dirty_y1 - y0;
+        uint32_t bpp = gc_tex_format_bpp(ent->desc.format);
+        uint32_t row_bytes = ent->width * bpp;
+        uint32_t laddr = ent->start_addr + y0 * row_bytes;
+        uint32_t npix = ent->width * rh;
+        uint32_t *dst_buf = s_decode_buf;
+        if (npix > 256u * 256u) {
+            dyn_decode = (uint32_t *)HeapAlloc(GetProcessHeap(), 0, npix * 4u);
+            if (!dyn_decode) goto full_upload;
+            dst_buf = dyn_decode;
+        }
+        if (laddr + rh * row_bytes <= GLIDE_TMU_MEM_BYTES) {
+            decode_tex_level(c, tmu, ent->desc.format, c->tmu_mem[tmu] + laddr, dst_buf, npix);
+        } else {
+            g_memset(dst_buf, 0xFF, npix * 4u);
+        }
+        cb_inline_write_2d(c, ent->res_id, 0u, 0u, y0, ent->width, rh, ent->width * 4u, dst_buf);
+        if (dyn_decode) HeapFree(GetProcessHeap(), 0, dyn_decode);
+        ent->dirty = 0u;
+        ent->dirty_y0 = 0xFFFFu;
+        ent->dirty_y1 = 0u;
+        return;
+    }
+
+full_upload:
+    if (ent->width * ent->height > 256u * 256u) {
+        dyn_decode = (uint32_t *)HeapAlloc(GetProcessHeap(), 0, ent->width * ent->height * 4u);
+        if (!dyn_decode) return;
+    }
+
+    /* Decode & upload every mip level from large_lod_log2 down to small_lod_log2 */
+    for (i = 0u; i < ent->levels; i++) {
+        int32_t lod = ent->desc.large_lod_log2 - (int32_t)i;
+        uint32_t lw = 1u, lh = 1u;
+        uint32_t lfmt = ent->desc.format, leo = ent->even_odd;
+        uint32_t laddr;
+        uint32_t *dst_buf = dyn_decode ? dyn_decode : s_decode_buf;
+        uint32_t bpp;
+
+        gc_tex_level_dims(lod, ent->desc.aspect_log2, &lw, &lh);
+        laddr = tex_resolve_level_addr(ts, lod, ent->desc.large_lod_log2, ent->desc.aspect_log2,
+                                       ent->desc.format, ent->even_odd, &lfmt, &leo);
+        bpp = gc_tex_format_bpp(lfmt);
+
+        /* If an odd/even mask skips this level, downsample previous level or clamp to neighbor */
+        if ((leo == G_MIPMAPMASK_EVEN && (lod & 1)) ||
+            (leo == G_MIPMAPMASK_ODD && !(lod & 1))) {
+            int32_t alt_lod = (lod > ent->desc.small_lod_log2) ? (lod - 1) : (lod + 1);
+            if (alt_lod >= ent->desc.small_lod_log2 && alt_lod <= ent->desc.large_lod_log2) {
+                uint32_t aw = 1u, ah = 1u, abpp;
+                uint32_t aaddr = tex_resolve_level_addr(ts, alt_lod, ent->desc.large_lod_log2,
+                                                        ent->desc.aspect_log2, ent->desc.format,
+                                                        ent->even_odd, &lfmt, &leo);
+                abpp = gc_tex_format_bpp(lfmt);
+                gc_tex_level_dims(alt_lod, ent->desc.aspect_log2, &aw, &ah);
+                if (aaddr + aw * ah * abpp <= GLIDE_TMU_MEM_BYTES && aw * ah <= 256u * 256u) {
+                    uint32_t y, x;
+                    decode_tex_level(c, tmu, lfmt, c->tmu_mem[tmu] + aaddr, s_alt_buf, aw * ah);
+                    for (y = 0u; y < lh; y++) {
+                        uint32_t sy = (y * ah) / lh;
+                        for (x = 0u; x < lw; x++) {
+                            uint32_t sx = (x * aw) / lw;
+                            dst_buf[y * lw + x] = s_alt_buf[sy * aw + sx];
+                        }
+                    }
+                    cb_inline_write_2d(c, ent->res_id, i, 0u, 0u, lw, lh, lw * 4u, dst_buf);
+                    continue;
+                }
+            }
+        }
+
+        if (laddr + lw * lh * bpp <= GLIDE_TMU_MEM_BYTES) {
+            decode_tex_level(c, tmu, lfmt, c->tmu_mem[tmu] + laddr, dst_buf, lw * lh);
+        } else {
+            g_memset(dst_buf, 0xFF, lw * lh * 4u);
+        }
+        cb_inline_write_2d(c, ent->res_id, i, 0u, 0u, lw, lh, lw * 4u, dst_buf);
+    }
+
+    if (dyn_decode) HeapFree(GetProcessHeap(), 0, dyn_decode);
+    ent->dirty = 0u;
+    ent->dirty_y0 = 0xFFFFu;
+    ent->dirty_y1 = 0u;
 }
 
 static uint32_t gv_get_tmu_sview(glide_ctx_t *c, uint32_t tmu) {
@@ -705,22 +857,30 @@ static uint32_t gv_get_tmu_sview(glide_ctx_t *c, uint32_t tmu) {
     g_tex_desc_t desc = ts->info;
     uint32_t start_addr = ts->start_addr;
     uint32_t even_odd = ts->even_odd;
-    uint32_t total_mem, hash, tgen, i;
+    uint8_t is_mb = ts->multibase_en ? 1u : 0u;
+    uint32_t th0 = 0u, th1 = 0u, mb_hash = 0u;
+    uint32_t bucket, total_mem, w0 = 1u, h0 = 1u, levels;
+    int32_t last_idx = c->tmu_last_hit[tmu];
+    int16_t cur;
     int free_idx = -1, lru_idx = 0;
     uint32_t lru_tick = 0xFFFFFFFFu;
-    uint32_t w0 = 1u, h0 = 1u, levels;
     viogpu_res_info_t rinfo;
     g_tex_cache_ent_t *ent;
-    static uint32_t s_decode_buf[256 * 256]; /* up to 256x256 static decode scratch */
-    uint32_t *dyn_decode = NULL;
 
     if (!ts->valid || !c->tmu_mem[tmu]) return c->white_sview_h;
 
-    if (ts->multibase_en) {
+    if (is_mb) {
         int32_t min_lod = 12, max_lod = -1;
         uint32_t r;
+        mb_hash = 2166136261u;
         for (r = 0u; r < 4u; r++) {
+            mb_hash = (mb_hash ^ (uint32_t)ts->mb_valid[r]) * 16777619u;
             if (!ts->mb_valid[r]) continue;
+            mb_hash = (mb_hash ^ ts->mb_addr[r]) * 16777619u;
+            mb_hash = (mb_hash ^ ts->mb_even_odd[r]) * 16777619u;
+            mb_hash = (mb_hash ^ (uint32_t)ts->mb_info[r].format) * 16777619u;
+            mb_hash = (mb_hash ^ (uint32_t)ts->mb_info[r].large_lod_log2) * 16777619u;
+            mb_hash = (mb_hash ^ (uint32_t)ts->mb_info[r].small_lod_log2) * 16777619u;
             if (ts->mb_info[r].large_lod_log2 > max_lod) {
                 max_lod = ts->mb_info[r].large_lod_log2;
                 start_addr = ts->mb_addr[r];
@@ -746,35 +906,37 @@ static uint32_t gv_get_tmu_sview(glide_ctx_t *c, uint32_t tmu) {
     if (desc.large_lod_log2 > 11) desc.large_lod_log2 = 11;
     if (desc.small_lod_log2 < 0)  desc.small_lod_log2 = 0;
 
-    total_mem = gc_tex_calc_mem(desc.small_lod_log2, desc.large_lod_log2,
-                                desc.aspect_log2, desc.format, even_odd);
     if (start_addr >= GLIDE_TMU_MEM_BYTES) return c->white_sview_h;
-    if (start_addr + total_mem > GLIDE_TMU_MEM_BYTES) {
-        total_mem = GLIDE_TMU_MEM_BYTES - start_addr;
+
+    if (desc.format == G_TEXFMT_P_8 || desc.format == G_TEXFMT_AP_88) {
+        th0 = c->tmu_pal_hash0[tmu];
+        th1 = c->tmu_pal_hash1[tmu];
+    } else if (desc.format == G_TEXFMT_YIQ_422 || desc.format == G_TEXFMT_AYIQ_8422) {
+        uint32_t nsel = ts->ncc_select & 1u;
+        th0 = c->tmu_ncc_hash0[tmu][nsel];
+        th1 = c->tmu_ncc_hash1[tmu][nsel];
     }
 
-    hash = hash_tmu_bytes(c->tmu_mem[tmu] + start_addr, total_mem);
-    if (ts->multibase_en) {
-        uint32_t r;
-        for (r = 0u; r < 4u; r++) {
-            if (ts->mb_valid[r] && ts->mb_addr[r] < GLIDE_TMU_MEM_BYTES) {
-                uint32_t rsz = gc_tex_calc_mem(ts->mb_info[r].small_lod_log2, ts->mb_info[r].large_lod_log2,
-                                               ts->mb_info[r].aspect_log2, ts->mb_info[r].format, ts->mb_even_odd[r]);
-                if (ts->mb_addr[r] + rsz > GLIDE_TMU_MEM_BYTES) rsz = GLIDE_TMU_MEM_BYTES - ts->mb_addr[r];
-                hash ^= hash_tmu_bytes(c->tmu_mem[tmu] + ts->mb_addr[r], rsz) * (r * 2u + 3u);
-                hash ^= ts->mb_addr[r] * (r * 4u + 5u);
-            }
+    /* Fast O(1) last-hit check (covers consecutive draws with same texture) */
+    if (last_idx >= 0 && last_idx < (int32_t)GLIDE_TEX_CACHE_SIZE) {
+        g_tex_cache_ent_t *e = &c->tex_cache[last_idx];
+        if (e->used && !e->dirty && e->tmu == (uint8_t)tmu &&
+            e->start_addr == start_addr && e->even_odd == even_odd &&
+            e->desc.small_lod_log2 == desc.small_lod_log2 &&
+            e->desc.large_lod_log2 == desc.large_lod_log2 &&
+            e->desc.aspect_log2 == desc.aspect_log2 &&
+            e->desc.format == desc.format &&
+            e->table_hash0 == th0 && e->table_hash1 == th1 &&
+            e->is_multibase == is_mb && e->mb_hash == mb_hash) {
+            e->last_use = ++c->tick;
+            return e->sview_h;
         }
-        hash ^= 0xA5A55A5Au;
     }
-    tgen = tex_uses_table(desc.format) ? c->tmu_table_gen[tmu] : 0u;
 
-    for (i = 0u; i < GLIDE_TEX_CACHE_SIZE; i++) {
-        g_tex_cache_ent_t *e = &c->tex_cache[i];
-        if (!e->used) {
-            if (free_idx < 0) free_idx = (int)i;
-            continue;
-        }
+    /* O(1) hash-bucket lookup (zero per-draw TMU byte hashing!) */
+    bucket = tex_hash_bucket(tmu, start_addr, desc.format, th0, th1);
+    for (cur = c->tex_hash_head[bucket]; cur >= 0; cur = c->tex_cache[cur].hash_next) {
+        g_tex_cache_ent_t *e = &c->tex_cache[cur];
         if (e->tmu == (uint8_t)tmu &&
             e->start_addr == start_addr &&
             e->even_odd == even_odd &&
@@ -782,27 +944,28 @@ static uint32_t gv_get_tmu_sview(glide_ctx_t *c, uint32_t tmu) {
             e->desc.large_lod_log2 == desc.large_lod_log2 &&
             e->desc.aspect_log2 == desc.aspect_log2 &&
             e->desc.format == desc.format &&
-            e->data_hash == hash &&
-            e->table_gen == tgen) {
+            e->table_hash0 == th0 &&
+            e->table_hash1 == th1 &&
+            e->is_multibase == is_mb &&
+            e->mb_hash == mb_hash) {
+            if (e->dirty) {
+                /* Reuse existing VirGL resource & sview in-place — 0 sync IOCTLs! */
+                c->dbg_tex_dirty_ups++;
+                gv_upload_tex_ent(c, tmu, ts, e, 1);
+            }
             e->last_use = ++c->tick;
+            c->tmu_last_hit[tmu] = (int32_t)cur;
             return e->sview_h;
         }
-        if (e->last_use < lru_tick) {
-            lru_tick = e->last_use;
-            lru_idx = (int)i;
-        }
     }
 
-    if (free_idx < 0) {
-        ent = &c->tex_cache[lru_idx];
-        if (c->bound_sview[ent->tmu] == ent->sview_h) c->bound_sview[ent->tmu] = 0u;
-        cb_destroy_obj(c, VIRGL_OBJECT_SAMPLER_VIEW, ent->sview_h);
-        vxd_defer_destroy_res(c, ent->res_id);
-        ent->used = 0u;
-        free_idx = lru_idx;
+    /* Cache miss: allocate new slot or evict LRU */
+    total_mem = gc_tex_calc_mem(desc.small_lod_log2, desc.large_lod_log2,
+                                desc.aspect_log2, desc.format, even_odd);
+    if (start_addr + total_mem > GLIDE_TMU_MEM_BYTES) {
+        total_mem = GLIDE_TMU_MEM_BYTES - start_addr;
     }
 
-    ent = &c->tex_cache[free_idx];
     gc_tex_level_dims(desc.large_lod_log2, desc.aspect_log2, &w0, &h0);
     levels = (uint32_t)(desc.large_lod_log2 - desc.small_lod_log2) + 1u;
     if (levels == 0u) levels = 1u;
@@ -811,81 +974,54 @@ static uint32_t gv_get_tmu_sview(glide_ctx_t *c, uint32_t tmu) {
                            VIRGL_BIND_SAMPLER_VIEW, w0, h0, levels - 1u, 0u, &rinfo)) {
         return c->white_sview_h;
     }
+    c->dbg_tex_creates++;
 
-    if (w0 * h0 > 256u * 256u) {
-        dyn_decode = (uint32_t *)HeapAlloc(GetProcessHeap(), 0, w0 * h0 * 4u);
-        if (!dyn_decode) {
-            vxd_destroy_res_now(c, rinfo.res_id);
-            return c->white_sview_h;
-        }
-    }
-
-    /* Decode & upload every mip level from large_lod_log2 down to small_lod_log2 */
-    for (i = 0u; i < levels; i++) {
-        int32_t lod = desc.large_lod_log2 - (int32_t)i;
-        uint32_t lw = 1u, lh = 1u;
-        uint32_t lfmt = desc.format, leo = even_odd;
-        uint32_t laddr;
-        uint32_t *dst_buf = dyn_decode ? dyn_decode : s_decode_buf;
-        uint32_t bpp;
-
-        gc_tex_level_dims(lod, desc.aspect_log2, &lw, &lh);
-        laddr = tex_resolve_level_addr(ts, lod, desc.large_lod_log2, desc.aspect_log2,
-                                       desc.format, even_odd, &lfmt, &leo);
-        bpp = gc_tex_format_bpp(lfmt);
-
-        /* If an odd/even mask skips this level, downsample previous level or clamp to neighbor */
-        if ((leo == G_MIPMAPMASK_EVEN && (lod & 1)) ||
-            (leo == G_MIPMAPMASK_ODD && !(lod & 1))) {
-            int32_t alt_lod = (lod > desc.small_lod_log2) ? (lod - 1) : (lod + 1);
-            if (alt_lod >= desc.small_lod_log2 && alt_lod <= desc.large_lod_log2) {
-                uint32_t aw = 1u, ah = 1u, abpp;
-                uint32_t aaddr = tex_resolve_level_addr(ts, alt_lod, desc.large_lod_log2,
-                                                        desc.aspect_log2, desc.format,
-                                                        even_odd, &lfmt, &leo);
-                abpp = gc_tex_format_bpp(lfmt);
-                gc_tex_level_dims(alt_lod, desc.aspect_log2, &aw, &ah);
-                if (aaddr + aw * ah * abpp <= GLIDE_TMU_MEM_BYTES && aw * ah <= 256u * 256u) {
-                    /* Nearest-resample alt level into lw x lh */
-                    static uint32_t s_alt_buf[256 * 256];
-                    uint32_t y, x;
-                    decode_tex_level(c, tmu, lfmt, c->tmu_mem[tmu] + aaddr, s_alt_buf, aw * ah);
-                    for (y = 0u; y < lh; y++) {
-                        uint32_t sy = (y * ah) / lh;
-                        for (x = 0u; x < lw; x++) {
-                            uint32_t sx = (x * aw) / lw;
-                            dst_buf[y * lw + x] = s_alt_buf[sy * aw + sx];
-                        }
-                    }
-                    cb_inline_write_2d(c, rinfo.res_id, i, 0u, 0u, lw, lh, lw * 4u, dst_buf);
-                    continue;
-                }
+    if (c->tex_cache_used < GLIDE_TEX_CACHE_SIZE) {
+        free_idx = (int)(c->tex_cache_used++);
+    } else {
+        uint32_t i;
+        for (i = 0u; i < GLIDE_TEX_CACHE_SIZE; i++) {
+            g_tex_cache_ent_t *e = &c->tex_cache[i];
+            if (!e->used) { free_idx = (int)i; break; }
+            if (e->last_use < lru_tick) {
+                lru_tick = e->last_use;
+                lru_idx = (int)i;
             }
         }
-
-        if (laddr + lw * lh * bpp <= GLIDE_TMU_MEM_BYTES) {
-            decode_tex_level(c, tmu, lfmt, c->tmu_mem[tmu] + laddr, dst_buf, lw * lh);
-        } else {
-            g_memset(dst_buf, 0xFF, lw * lh * 4u);
+        if (free_idx < 0) {
+            ent = &c->tex_cache[lru_idx];
+            tex_hash_unlink(c, lru_idx);
+            if (c->tmu_last_hit[ent->tmu] == lru_idx) c->tmu_last_hit[ent->tmu] = -1;
+            if (c->bound_sview[ent->tmu] == ent->sview_h) c->bound_sview[ent->tmu] = 0u;
+            cb_destroy_obj(c, VIRGL_OBJECT_SAMPLER_VIEW, ent->sview_h);
+            vxd_defer_destroy_res(c, ent->res_id);
+            ent->used = 0u;
+            free_idx = lru_idx;
         }
-        cb_inline_write_2d(c, rinfo.res_id, i, 0u, 0u, lw, lh, lw * 4u, dst_buf);
     }
 
-    if (dyn_decode) HeapFree(GetProcessHeap(), 0, dyn_decode);
+    ent = &c->tex_cache[free_idx];
+    ent->used         = 1u;
+    ent->tmu          = (uint8_t)tmu;
+    ent->dirty        = 0u;
+    ent->is_multibase = is_mb;
+    ent->start_addr   = start_addr;
+    ent->end_addr     = start_addr + total_mem;
+    ent->even_odd     = even_odd;
+    ent->desc         = desc;
+    ent->table_hash0  = th0;
+    ent->table_hash1  = th1;
+    ent->mb_hash      = mb_hash;
+    ent->last_use     = ++c->tick;
+    ent->res_id       = rinfo.res_id;
+    ent->width        = w0;
+    ent->height       = h0;
+    ent->levels       = levels;
+    ent->dirty_y0     = 0xFFFFu;
+    ent->dirty_y1     = 0u;
+    ent->sview_h      = c->next_handle++;
 
-    ent->used       = 1u;
-    ent->tmu        = (uint8_t)tmu;
-    ent->start_addr = start_addr;
-    ent->even_odd   = even_odd;
-    ent->desc       = desc;
-    ent->data_hash  = hash;
-    ent->table_gen  = tgen;
-    ent->last_use   = ++c->tick;
-    ent->res_id     = rinfo.res_id;
-    ent->width      = w0;
-    ent->height     = h0;
-    ent->levels     = levels;
-    ent->sview_h    = c->next_handle++;
+    gv_upload_tex_ent(c, tmu, ts, ent, 0);
 
     cb_ensure(c, 7u);
     cb_push(c, VIRGL_CMD0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_SAMPLER_VIEW, 6u));
@@ -897,6 +1033,8 @@ static uint32_t gv_get_tmu_sview(glide_ctx_t *c, uint32_t tmu) {
     cb_push(c, PIPE_SWIZZLE_X | (PIPE_SWIZZLE_Y << 3) |
                (PIPE_SWIZZLE_Z << 6) | (PIPE_SWIZZLE_W << 9));
 
+    tex_hash_link(c, free_idx, bucket);
+    c->tmu_last_hit[tmu] = free_idx;
     return ent->sview_h;
 }
 
@@ -1135,6 +1273,15 @@ static uint32_t gv_get_fs(glide_ctx_t *c, int *need_tmu0, int *need_tmu1) {
 
     build_fs_key(c, &key, need_tmu0, need_tmu1);
 
+    if (c->fs_last_hit >= 0 && c->fs_last_hit < (int32_t)GLIDE_FS_CACHE_SIZE) {
+        g_fs_cache_ent_t *e = &c->fs_cache[c->fs_last_hit];
+        if (e->used && e->key.w0 == key.w0 && e->key.w1 == key.w1 &&
+            e->key.w2 == key.w2 && e->key.w3 == key.w3) {
+            e->last_use = ++c->tick;
+            return e->handle;
+        }
+    }
+
     for (i = 0u; i < GLIDE_FS_CACHE_SIZE; i++) {
         g_fs_cache_ent_t *e = &c->fs_cache[i];
         if (!e->used) {
@@ -1144,6 +1291,7 @@ static uint32_t gv_get_fs(glide_ctx_t *c, int *need_tmu0, int *need_tmu1) {
         if (e->key.w0 == key.w0 && e->key.w1 == key.w1 &&
             e->key.w2 == key.w2 && e->key.w3 == key.w3) {
             e->last_use = ++c->tick;
+            c->fs_last_hit = (int32_t)i;
             return e->handle;
         }
         if (e->last_use < lru_tick) {
@@ -1371,6 +1519,8 @@ static uint32_t gv_get_fs(glide_ctx_t *c, int *need_tmu0, int *need_tmu1) {
         e->key      = key;
         e->last_use = ++c->tick;
         e->handle   = c->next_handle++;
+        c->fs_last_hit = free_idx;
+        c->dbg_fs_compiles++;
         cb_create_shader(c, e->handle, PIPE_SHADER_FRAGMENT, s_tgsi);
         return e->handle;
     }
@@ -1401,10 +1551,15 @@ static uint32_t gv_get_blend_raw(glide_ctx_t *c, uint32_t s0, uint32_t s2) {
     uint32_t i, lru_tick = 0xFFFFFFFFu;
     int free_idx = -1, lru_idx = 0;
 
+    if (c->blend_last_hit >= 0 && c->blend_last_hit < (int32_t)GLIDE_BLEND_CACHE_SIZE) {
+        g_blend_ent_t *e = &c->blend_cache[c->blend_last_hit];
+        if (e->used && e->s0 == s0 && e->s2 == s2) { e->last_use = ++c->tick; return e->handle; }
+    }
+
     for (i = 0u; i < GLIDE_BLEND_CACHE_SIZE; i++) {
         g_blend_ent_t *e = &c->blend_cache[i];
         if (!e->used) { if (free_idx < 0) free_idx = (int)i; continue; }
-        if (e->s0 == s0 && e->s2 == s2) { e->last_use = ++c->tick; return e->handle; }
+        if (e->s0 == s0 && e->s2 == s2) { e->last_use = ++c->tick; c->blend_last_hit = (int32_t)i; return e->handle; }
         if (e->last_use < lru_tick) { lru_tick = e->last_use; lru_idx = (int)i; }
     }
     if (free_idx < 0) {
@@ -1418,6 +1573,7 @@ static uint32_t gv_get_blend_raw(glide_ctx_t *c, uint32_t s0, uint32_t s2) {
         g_blend_ent_t *e = &c->blend_cache[free_idx];
         e->used = 1u; e->s0 = s0; e->s2 = s2; e->last_use = ++c->tick;
         e->handle = c->next_handle++;
+        c->blend_last_hit = free_idx;
         cb_ensure(c, 12u);
         cb_push(c, VIRGL_CMD0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_BLEND, 11u));
         cb_push(c, e->handle);
@@ -1464,11 +1620,20 @@ static uint32_t gv_get_dsa_raw(glide_ctx_t *c, uint32_t s0, uint32_t s1, uint32_
     uint32_t i, lru_tick = 0xFFFFFFFFu;
     int free_idx = -1, lru_idx = 0;
 
+    if (c->dsa_last_hit >= 0 && c->dsa_last_hit < (int32_t)GLIDE_DSA_CACHE_SIZE) {
+        g_dsa_ent_t *e = &c->dsa_cache[c->dsa_last_hit];
+        if (e->used && e->s0 == s0 && e->s1 == s1 && e->s2 == s2 && e->aref_u == aref_u) {
+            e->last_use = ++c->tick;
+            return e->handle;
+        }
+    }
+
     for (i = 0u; i < GLIDE_DSA_CACHE_SIZE; i++) {
         g_dsa_ent_t *e = &c->dsa_cache[i];
         if (!e->used) { if (free_idx < 0) free_idx = (int)i; continue; }
         if (e->s0 == s0 && e->s1 == s1 && e->s2 == s2 && e->aref_u == aref_u) {
             e->last_use = ++c->tick;
+            c->dsa_last_hit = (int32_t)i;
             return e->handle;
         }
         if (e->last_use < lru_tick) { lru_tick = e->last_use; lru_idx = (int)i; }
@@ -1484,6 +1649,7 @@ static uint32_t gv_get_dsa_raw(glide_ctx_t *c, uint32_t s0, uint32_t s1, uint32_
         g_dsa_ent_t *e = &c->dsa_cache[free_idx];
         e->used = 1u; e->s0 = s0; e->s1 = s1; e->s2 = s2; e->aref_u = aref_u;
         e->last_use = ++c->tick; e->handle = c->next_handle++;
+        c->dsa_last_hit = free_idx;
         cb_ensure(c, 6u);
         cb_push(c, VIRGL_CMD0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_DSA, 5u));
         cb_push(c, e->handle);
@@ -1522,10 +1688,15 @@ static uint32_t gv_get_rs_raw(glide_ctx_t *c, uint32_t s0) {
     uint32_t i, lru_tick = 0xFFFFFFFFu;
     int free_idx = -1, lru_idx = 0;
 
+    if (c->rs_last_hit >= 0 && c->rs_last_hit < (int32_t)GLIDE_RS_CACHE_SIZE) {
+        g_rs_ent_t *e = &c->rs_cache[c->rs_last_hit];
+        if (e->used && e->s0 == s0) { e->last_use = ++c->tick; return e->handle; }
+    }
+
     for (i = 0u; i < GLIDE_RS_CACHE_SIZE; i++) {
         g_rs_ent_t *e = &c->rs_cache[i];
         if (!e->used) { if (free_idx < 0) free_idx = (int)i; continue; }
-        if (e->s0 == s0) { e->last_use = ++c->tick; return e->handle; }
+        if (e->s0 == s0) { e->last_use = ++c->tick; c->rs_last_hit = (int32_t)i; return e->handle; }
         if (e->last_use < lru_tick) { lru_tick = e->last_use; lru_idx = (int)i; }
     }
     if (free_idx < 0) {
@@ -1539,6 +1710,7 @@ static uint32_t gv_get_rs_raw(glide_ctx_t *c, uint32_t s0) {
         g_rs_ent_t *e = &c->rs_cache[free_idx];
         e->used = 1u; e->s0 = s0; e->bias_u = 0u; e->last_use = ++c->tick;
         e->handle = c->next_handle++;
+        c->rs_last_hit = free_idx;
         cb_ensure(c, 10u);
         cb_push(c, VIRGL_CMD0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_RASTERIZER, 9u));
         cb_push(c, e->handle);
@@ -1599,10 +1771,15 @@ static uint32_t gv_get_sampler(glide_ctx_t *c, uint32_t tmu) {
     s0 = VGL_SAMP_S0(ws, wt, minf, mipf, magf);
     bias_u = g_f2u(ts->lod_bias);
 
+    if (c->samp_last_hit[tmu] >= 0 && c->samp_last_hit[tmu] < (int32_t)GLIDE_SAMP_CACHE_SIZE) {
+        g_samp_ent_t *e = &c->samp_cache[c->samp_last_hit[tmu]];
+        if (e->used && e->s0 == s0 && e->bias_u == bias_u) { e->last_use = ++c->tick; return e->handle; }
+    }
+
     for (i = 0u; i < GLIDE_SAMP_CACHE_SIZE; i++) {
         g_samp_ent_t *e = &c->samp_cache[i];
         if (!e->used) { if (free_idx < 0) free_idx = (int)i; continue; }
-        if (e->s0 == s0 && e->bias_u == bias_u) { e->last_use = ++c->tick; return e->handle; }
+        if (e->s0 == s0 && e->bias_u == bias_u) { e->last_use = ++c->tick; c->samp_last_hit[tmu] = (int32_t)i; return e->handle; }
         if (e->last_use < lru_tick) { lru_tick = e->last_use; lru_idx = (int)i; }
     }
     if (free_idx < 0) {
@@ -1617,6 +1794,7 @@ static uint32_t gv_get_sampler(glide_ctx_t *c, uint32_t tmu) {
         g_samp_ent_t *e = &c->samp_cache[free_idx];
         e->used = 1u; e->s0 = s0; e->bias_u = bias_u; e->last_use = ++c->tick;
         e->handle = c->next_handle++;
+        c->samp_last_hit[tmu] = free_idx;
         cb_ensure(c, 10u);
         cb_push(c, VIRGL_CMD0(VIRGL_CCMD_CREATE_OBJECT, VIRGL_OBJECT_SAMPLER_STATE, 9u));
         cb_push(c, e->handle);
@@ -1746,6 +1924,11 @@ void gv_prepare_draw(glide_ctx_t *c) {
     int need_tmu0 = 0, need_tmu1 = 0;
     uint32_t fs_h, bl_h, dsa_h, rs_h;
     uint32_t sv0, sv1, sv2, sm0, sm1, sm2;
+
+    if (!c->state_dirty && !c->fb_dirty && !c->vp_dirty && !c->scissor_dirty &&
+        !c->fs_const_dirty && !c->fog_table_dirty) {
+        return;
+    }
 
     gv_bind_fb_vp_scissor(c);
 
@@ -2148,12 +2331,199 @@ void gv_present_front_now(glide_ctx_t *c) {
     vxd_reap_zombies(c, 0);
 }
 
+static void dbg_append_str(char *buf, uint32_t cap, uint32_t *pos, const char *s) {
+    while (*s && (*pos + 1u) < cap) buf[(*pos)++] = *s++;
+    buf[*pos] = '\0';
+}
+
+static void dbg_append_u32(char *buf, uint32_t cap, uint32_t *pos, uint32_t v) {
+    char tmp[12];
+    uint32_t n = 0u;
+    if (v == 0u) {
+        if (*pos + 1u < cap) buf[(*pos)++] = '0';
+        buf[*pos] = '\0';
+        return;
+    }
+    while (v > 0u && n < 11u) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n > 0u && (*pos + 1u) < cap) buf[(*pos)++] = tmp[--n];
+    buf[*pos] = '\0';
+}
+
+static void gv_ensure_qpc_freq(glide_ctx_t *c) {
+    if (c->qpc_freq == 0u) {
+        LARGE_INTEGER freq_li;
+        if (QueryPerformanceFrequency(&freq_li) && freq_li.QuadPart > 0) {
+            c->qpc_freq = (uint64_t)freq_li.QuadPart;
+        }
+    }
+}
+
+static uint64_t gv_qpc_now(void) {
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return (uint64_t)li.QuadPart;
+}
+
+static void gv_adapt_sleep1(glide_ctx_t *c, uint64_t dt_us) {
+    if (dt_us > 6000u) {
+        c->sleep1_slow_streak++;
+        if (c->sleep1_slow_streak >= 2u && dt_us <= 60000u) {
+            c->sleep1_max_us = (uint32_t)dt_us;
+        }
+    } else {
+        c->sleep1_slow_streak = 0u;
+        if (dt_us > c->sleep1_max_us) {
+            c->sleep1_max_us = (uint32_t)dt_us;
+        } else if (c->sleep1_max_us > 2000u) {
+            c->sleep1_max_us -= 50u;
+        }
+    }
+}
+
+/* Hardware-VBlank locked pacer via host win98-compositor IVSHMEM (zero beat drift!) */
+static int gv_pace_swap_hw_vbl(glide_ctx_t *c, uint32_t eff_interval, uint32_t pre_vbl_seq) {
+    g_vblank_shm_t *vbl = c->vblank_shm;
+    uint32_t host_per_us, target_seq;
+    uint64_t now, period_qpc, est_qpc, deadline_qpc;
+    int got_vbl = 0;
+
+    if (!vbl || c->qpc_freq == 0u) return 0;
+    host_per_us = vbl->vblank_period_us;
+    if (host_per_us < 4000u || host_per_us > 33333u) return 0;
+
+    period_qpc = (c->qpc_freq * (uint64_t)host_per_us) / 1000000u;
+    if (period_qpc == 0u) return 0;
+
+    now = gv_qpc_now();
+    target_seq = pre_vbl_seq + 1u;
+    deadline_qpc = now + period_qpc + (period_qpc >> 1) + (c->qpc_freq / 200u);
+
+    /* Estimate next VBlank QPC so we can Sleep(1) safely up to ~3.5 ms before the edge */
+    if (c->last_vblank_qpc != 0u && now < c->last_vblank_qpc + period_qpc) {
+        est_qpc = c->last_vblank_qpc + period_qpc;
+        while ((int32_t)(vbl->vblank_seq - target_seq) < 0) {
+            uint64_t margin = (c->qpc_freq * (uint64_t)(c->sleep1_max_us + 2000u)) / 1000000u;
+            if (now + margin >= est_qpc || now >= deadline_qpc) break;
+            {
+                uint64_t t0 = now;
+                Sleep(1);
+                now = gv_qpc_now();
+                if (now > t0) {
+                    gv_adapt_sleep1(c, ((now - t0) * 1000000u) / c->qpc_freq);
+                }
+            }
+        }
+    }
+
+    /* Fine zero-VMEXIT RAM-poll on IVSHMEM vblank_seq until real hardware VBlank flips */
+    while ((int32_t)(vbl->vblank_seq - target_seq) < 0) {
+        uint32_t k;
+        for (k = 0u; k < 256u; k++) {
+            if ((int32_t)(vbl->vblank_seq - target_seq) >= 0) break;
+            __asm__ __volatile__("pause");
+        }
+        now = gv_qpc_now();
+        if ((int32_t)(vbl->vblank_seq - target_seq) >= 0) break;
+        if (now >= deadline_qpc) break;
+    }
+
+    if ((int32_t)(vbl->vblank_seq - target_seq) >= 0) {
+        c->last_vblank_qpc = now;
+        got_vbl = 1;
+    }
+
+    /* If swap_interval > 1 (e.g. 30 Hz on 60 Hz), wait remaining (eff_interval - 1) periods via QPC */
+    if (eff_interval > 1u) {
+        uint64_t extra_target = now + period_qpc * (uint64_t)(eff_interval - 1u);
+        while (now < extra_target) {
+            uint64_t margin = (c->qpc_freq * (uint64_t)(c->sleep1_max_us + 1500u)) / 1000000u;
+            if (now + margin < extra_target) {
+                uint64_t t0 = now;
+                Sleep(1);
+                now = gv_qpc_now();
+                if (now > t0) gv_adapt_sleep1(c, ((now - t0) * 1000000u) / c->qpc_freq);
+            } else {
+                uint32_t k;
+                for (k = 0u; k < 256u; k++) __asm__ __volatile__("pause");
+                now = gv_qpc_now();
+            }
+        }
+        c->last_vblank_qpc = now;
+    }
+
+    c->next_swap_qpc = now + period_qpc;
+    return got_vbl;
+}
+
+static void gv_pace_swap_qpc(glide_ctx_t *c, uint32_t eff_interval) {
+    uint64_t now, period;
+
+    if (eff_interval == 0u || c->qpc_freq == 0u) {
+        c->next_swap_qpc = 0u;
+        return;
+    }
+
+    {
+        uint32_t hz = c->refresh_hz ? c->refresh_hz : 60u;
+        period = (c->qpc_freq * (uint64_t)eff_interval) / (uint64_t)hz;
+    }
+    if (period == 0u) return;
+
+    now = gv_qpc_now();
+
+    /* First frame or recovery after loading hitch: anchor cleanly without catch-up burst */
+    if (c->next_swap_qpc == 0u || now >= c->next_swap_qpc + period) {
+        c->next_swap_qpc = now + period;
+        return;
+    }
+
+    if (now < c->next_swap_qpc) {
+        while (now < c->next_swap_qpc) {
+            uint64_t margin = (c->qpc_freq * (uint64_t)(c->sleep1_max_us + 1500u)) / 1000000u;
+            if (now + margin >= c->next_swap_qpc) break;
+            {
+                uint64_t t0 = now;
+                Sleep(1);
+                now = gv_qpc_now();
+                if (now > t0) {
+                    gv_adapt_sleep1(c, ((now - t0) * 1000000u) / c->qpc_freq);
+                }
+            }
+        }
+        while (now < c->next_swap_qpc) {
+            uint64_t rem = c->next_swap_qpc - now;
+            uint32_t k;
+            if (rem * 500u > c->qpc_freq) {
+                Sleep(0);
+            }
+            if (rem * 10000u > c->qpc_freq) {
+                for (k = 0u; k < 2000u; k++) __asm__ __volatile__("pause");
+            } else {
+                for (k = 0u; k < 200u; k++) __asm__ __volatile__("pause");
+            }
+            now = gv_qpc_now();
+        }
+    }
+
+    c->next_swap_qpc += period;
+    if (c->next_swap_qpc <= now) {
+        c->next_swap_qpc = now + period;
+    }
+}
+
 void gv_swap_buffers(glide_ctx_t *c, uint32_t swap_interval) {
-    uint32_t tmp_u;
+    uint32_t tmp_u, eff_iv, pre_vbl_seq = 0u;
     uint32_t *tmp_p;
     uint8_t tmp_b;
-    (void)swap_interval;
+    int use_hw_vbl = 0, got_vbl = 0;
+    uint64_t t_swap_in = 0u, t_pres_done = 0u, t_pace_done = 0u;
+
     if (!c->win_open) return;
+    gv_ensure_qpc_freq(c);
+    if (c->dbg_hitch_thresh_us != 0u && c->qpc_freq != 0u) {
+        t_swap_in = gv_qpc_now();
+    }
+
     gv_flush_batch(c);
 
     /* True double-buffer ping-pong swap (preserves FRONTBUFFER across swaps per test12.c!) */
@@ -2167,7 +2537,85 @@ void gv_swap_buffers(glide_ctx_t *c, uint32_t swap_interval) {
     c->fb_dirty = 1u;
     c->frame_num++;
 
+    eff_iv = (c->swap_interval_override >= 0) ? (uint32_t)c->swap_interval_override : swap_interval;
+    if (eff_iv > 4u) eff_iv = 4u;
+
+    if (!c->windowed && eff_iv > 0u && c->vblank_shm &&
+        c->vblank_shm->vblank_magic == GLIDE_VBLANK_MAGIC &&
+        (c->vblank_shm->vblank_flags & 1u)) {
+        uint32_t host_per_us = c->vblank_shm->vblank_period_us;
+        if (host_per_us >= 4000u && host_per_us <= 33333u) {
+            uint32_t host_hz = (1000000u + host_per_us / 2u) / host_per_us;
+            uint32_t want_hz = c->refresh_hz ? c->refresh_hz : 60u;
+            if (want_hz + 5u >= host_hz && host_hz + 5u >= want_hz) {
+                use_hw_vbl = 1;
+                pre_vbl_seq = c->vblank_shm->vblank_seq;
+            }
+        }
+    }
+
     gv_present_front_now(c);
+
+    if (c->dbg_hitch_thresh_us != 0u && c->qpc_freq != 0u) {
+        t_pres_done = gv_qpc_now();
+    }
+
+    if (use_hw_vbl) {
+        got_vbl = gv_pace_swap_hw_vbl(c, eff_iv, pre_vbl_seq);
+    } else if (eff_iv > 0u) {
+        gv_pace_swap_qpc(c, eff_iv);
+    } else {
+        c->next_swap_qpc = 0u;
+        c->last_vblank_qpc = 0u;
+    }
+
+    if (c->dbg_hitch_thresh_us != 0u && c->qpc_freq != 0u) {
+        t_pace_done = gv_qpc_now();
+        if (c->dbg_frame_start_qpc != 0u && t_pace_done > c->dbg_frame_start_qpc) {
+            uint32_t tot_us = (uint32_t)(((t_pace_done - c->dbg_frame_start_qpc) * 1000000u) / c->qpc_freq);
+            if (tot_us >= c->dbg_hitch_thresh_us) {
+                uint32_t rnd_us = (t_swap_in > c->dbg_frame_start_qpc)
+                                      ? (uint32_t)(((t_swap_in - c->dbg_frame_start_qpc) * 1000000u) / c->qpc_freq) : 0u;
+                uint32_t prs_us = (t_pres_done > t_swap_in)
+                                      ? (uint32_t)(((t_pres_done - t_swap_in) * 1000000u) / c->qpc_freq) : 0u;
+                uint32_t pac_us = (t_pace_done > t_pres_done)
+                                      ? (uint32_t)(((t_pace_done - t_pres_done) * 1000000u) / c->qpc_freq) : 0u;
+                char msg[160];
+                uint32_t pos = 0u;
+                msg[0] = '\0';
+                dbg_append_str(msg, sizeof(msg), &pos, "[glide-hitch] f=");
+                dbg_append_u32(msg, sizeof(msg), &pos, c->frame_num);
+                dbg_append_str(msg, sizeof(msg), &pos, " tot=");
+                dbg_append_u32(msg, sizeof(msg), &pos, tot_us);
+                dbg_append_str(msg, sizeof(msg), &pos, " rnd=");
+                dbg_append_u32(msg, sizeof(msg), &pos, rnd_us);
+                dbg_append_str(msg, sizeof(msg), &pos, " prs=");
+                dbg_append_u32(msg, sizeof(msg), &pos, prs_us);
+                dbg_append_str(msg, sizeof(msg), &pos, " pac=");
+                dbg_append_u32(msg, sizeof(msg), &pos, pac_us);
+                dbg_append_str(msg, sizeof(msg), &pos, " tex=");
+                dbg_append_u32(msg, sizeof(msg), &pos, c->dbg_tex_creates);
+                dbg_append_str(msg, sizeof(msg), &pos, " dir=");
+                dbg_append_u32(msg, sizeof(msg), &pos, c->dbg_tex_dirty_ups);
+                dbg_append_str(msg, sizeof(msg), &pos, " fs=");
+                dbg_append_u32(msg, sizeof(msg), &pos, c->dbg_fs_compiles);
+                dbg_append_str(msg, sizeof(msg), &pos, " zmb=");
+                dbg_append_u32(msg, sizeof(msg), &pos, c->dbg_zombies_reaped);
+                dbg_append_str(msg, sizeof(msg), &pos, " vbd=");
+                dbg_append_u32(msg, sizeof(msg), &pos, c->dbg_vb_drains);
+                dbg_append_str(msg, sizeof(msg), &pos, " vbl=");
+                dbg_append_u32(msg, sizeof(msg), &pos, (uint32_t)(use_hw_vbl ? (got_vbl ? 2u : 1u) : 0u));
+                dbg_append_str(msg, sizeof(msg), &pos, "\r\n");
+                g_dbg_log(msg);
+            }
+        }
+        c->dbg_frame_start_qpc = t_pace_done;
+        c->dbg_tex_creates     = 0u;
+        c->dbg_tex_dirty_ups   = 0u;
+        c->dbg_zombies_reaped  = 0u;
+        c->dbg_fs_compiles     = 0u;
+        c->dbg_vb_drains       = 0u;
+    }
 }
 
 /* ---- LFB Readback & Upload ---- */
@@ -2422,6 +2870,17 @@ int gv_init_device(glide_ctx_t *c, const char *ctx_name) {
     c->cb = &c->cb_storage[GLIDE_CB_PREFIX_DW];
     c->cb_dw = 0u;
     c->next_handle = 1u;
+    c->vblank_shm = NULL;
+    {
+        viogpu_portal_shm_t pshm;
+        g_memset(&pshm, 0, sizeof(pshm));
+        if (DeviceIoControl(c->hDev, IOCTL_VIOGPU_MAP_PORTAL_SHM,
+                            NULL, 0, &pshm, sizeof(pshm), &br, NULL) &&
+            pshm.linear_addr != 0u &&
+            pshm.size_bytes >= (GLIDE_VIOTIME_SHM_OFFSET + 64u)) {
+            c->vblank_shm = (g_vblank_shm_t *)(uintptr_t)(pshm.linear_addr + GLIDE_VIOTIME_SHM_OFFSET + 32u);
+        }
+    }
 
     /* Allocate virtual TMU memory (2 x 4 MB) */
     for (i = 0u; i < GLIDE_NUM_TMUS; i++) {
@@ -2441,8 +2900,16 @@ static void gv_destroy_cached_objects(glide_ctx_t *c) {
             cb_destroy_obj(c, VIRGL_OBJECT_SAMPLER_VIEW, c->tex_cache[i].sview_h);
             vxd_defer_destroy_res(c, c->tex_cache[i].res_id);
             c->tex_cache[i].used = 0u;
+            c->tex_cache[i].dirty = 0u;
+            c->tex_cache[i].hash_next = -1;
         }
     }
+    for (i = 0u; i < GLIDE_TEX_HASH_BUCKETS; i++) c->tex_hash_head[i] = -1;
+    c->tex_cache_used = 0u;
+    c->tmu_last_hit[0] = -1;
+    c->tmu_last_hit[1] = -1;
+    c->fs_last_hit = c->blend_last_hit = c->dsa_last_hit = c->rs_last_hit = -1;
+    c->samp_last_hit[0] = c->samp_last_hit[1] = -1;
     for (i = 0u; i < GLIDE_FS_CACHE_SIZE; i++) {
         if (c->fs_cache[i].used) {
             cb_destroy_obj(c, VIRGL_OBJECT_SHADER, c->fs_cache[i].handle);
@@ -2678,8 +3145,39 @@ int gv_open_surfaces(glide_ctx_t *c, uint32_t w, uint32_t h, HWND hwnd, int wind
 
     c->width    = w;
     c->height   = h;
+    c->inv_w2   = w ? (2.0f / (float)w) : (2.0f / 640.0f);
+    c->inv_h2   = h ? (2.0f / (float)h) : (2.0f / 480.0f);
     c->hwnd     = hwnd;
     c->windowed = (uint8_t)(windowed ? 1u : 0u);
+    c->qpc_freq = 0u;
+    c->next_swap_qpc = 0u;
+    c->last_vblank_qpc = 0u;
+    c->sleep1_max_us = 2000u;
+    c->sleep1_slow_streak = 0u;
+    c->swap_interval_override = -1;
+    c->dbg_frame_start_qpc = 0u;
+    c->dbg_tex_creates = 0u;
+    c->dbg_tex_dirty_ups = 0u;
+    c->dbg_zombies_reaped = 0u;
+    c->dbg_fs_compiles = 0u;
+    c->dbg_vb_drains = 0u;
+    c->dbg_hitch_thresh_us = 0u; /* Opt-in via FX_GLIDE_TRACE_HITCH=<ms> */
+    {
+        char env_buf[16];
+        if (GetEnvironmentVariableA("FX_GLIDE_SWAPINTERVAL", env_buf, sizeof(env_buf)) > 0u) {
+            if (env_buf[0] >= '0' && env_buf[0] <= '4') {
+                c->swap_interval_override = (int8_t)(env_buf[0] - '0');
+            }
+        }
+        if (GetEnvironmentVariableA("FX_GLIDE_TRACE_HITCH", env_buf, sizeof(env_buf)) > 0u) {
+            uint32_t ms = 0u, j = 0u;
+            while (env_buf[j] >= '0' && env_buf[j] <= '9') {
+                ms = ms * 10u + (uint32_t)(env_buf[j] - '0');
+                j++;
+            }
+            c->dbg_hitch_thresh_us = ms * 1000u;
+        }
+    }
     c->vb_slot  = 0u;
     c->vb_cursor = 0u;
     c->vb_batch_start = 0u;

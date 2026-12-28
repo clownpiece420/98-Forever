@@ -671,6 +671,7 @@ typedef struct compositor {
     stage3_shm_page_t *s3_shm;            /* Zero-latency IVSHMEM v2 live rect page (#43 / Wave 5) */
     bool               s3_shm_writable;   /* True only if mmap succeeded with PROT_WRITE */
     vmmous_rel_shm_t  *vmmous_shm;        /* Zero-latency IVSHMEM raw relative FPS mouse page (#44) */
+    volatile viotime_shm_t *viotime_shm;  /* Zero-latency IVSHMEM TSC & hardware VBlank telemetry page */
     uint32_t           next_slot_epoch;   /* Monotonic host-assigned slot epoch counter (Main Thread only, starts at 1) */
     bool       fullscreen;
     int        win_w, win_h;              /* Guarded by c->lock when resized */
@@ -3828,6 +3829,14 @@ static void *render_thread_fn(void *arg) {
             }
         }
         eglSwapBuffers(c->egl_dpy, c->egl_surf);
+        if (c->viotime_shm) {
+            uint64_t per_u64 = (c->vblank_period_us >= 2500ULL) ? c->vblank_period_us
+                             : ((c->monitor_period_us >= 2500ULL) ? c->monitor_period_us : 16667ULL);
+            __atomic_store_n(&c->viotime_shm->vblank_period_us, (uint32_t)per_u64, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->viotime_shm->vblank_flags, (cur_swap_iv == 1) ? 1u : 0u, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&c->viotime_shm->vblank_seq, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&c->viotime_shm->vblank_magic, VIOTIME_VBLANK_MAGIC, __ATOMIC_RELEASE);
+        }
         {
             pthread_mutex_lock(&c->lock);
             c->in_swap             = false;
@@ -13318,6 +13327,7 @@ static void init_stage3_shm(compositor_t *c) {
     c->s3_shm          = (stage3_shm_page_t *)p;
     c->s3_shm_writable = ((prot & PROT_WRITE) != 0);
     c->vmmous_shm      = c->s3_shm_writable ? (vmmous_rel_shm_t *)((uint8_t *)p + 4096u) : NULL;
+    c->viotime_shm     = c->s3_shm_writable ? (volatile viotime_shm_t *)((uint8_t *)p + 8192u) : NULL;
     if (c->s3_shm_writable) {
         bool locked = false;
         for (;;) {
@@ -13336,7 +13346,13 @@ static void init_stage3_shm(compositor_t *c) {
         __atomic_store_n(&c->vmmous_shm->version,    VMMOUS_SHM_VERSION, __ATOMIC_RELAXED);
         __atomic_store_n(&c->vmmous_shm->rel_active, 0u,                 __ATOMIC_RELAXED);
         __atomic_store_n(&c->vmmous_shm->magic,      VMMOUS_SHM_MAGIC,   __ATOMIC_RELEASE);
-        viotime_publish_shm((volatile viotime_shm_t *)((uint8_t *)p + 8192u), "win98-compositor");
+        viotime_publish_shm(c->viotime_shm, "win98-compositor");
+        if (c->viotime_shm) {
+            uint32_t per_us = (c->monitor_period_us >= 2500ULL) ? (uint32_t)c->monitor_period_us : 16667u;
+            __atomic_store_n(&c->viotime_shm->vblank_period_us, per_us, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->viotime_shm->vblank_flags, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->viotime_shm->vblank_magic, VIOTIME_VBLANK_MAGIC, __ATOMIC_RELEASE);
+        }
         if (locked) {
             flock(fd, LOCK_UN);
         }

@@ -46,18 +46,19 @@ typedef void (__cdecl *GrErrorCallbackFnc_t)(const char *string, FxBool fatal);
 /* VirGL command buffer & dynamic VB ring sizing */
 #define GLIDE_CB_PREFIX_DW      128u
 #define GLIDE_CB_MAX_DW         32768u
-#define GLIDE_VB_RING_SLOTS     3u
-#define GLIDE_VB_SLOT_BYTES     (256u * 1024u)
+#define GLIDE_VB_RING_SLOTS     4u
+#define GLIDE_VB_SLOT_BYTES     (512u * 1024u)
 #define GLIDE_BATCH_MAX_VERTS   2048u
 
 /* Caches */
-#define GLIDE_TEX_CACHE_SIZE    128u
+#define GLIDE_TEX_CACHE_SIZE    1024u
+#define GLIDE_TEX_HASH_BUCKETS  2048u
 #define GLIDE_FS_CACHE_SIZE     128u
 #define GLIDE_BLEND_CACHE_SIZE  64u
 #define GLIDE_DSA_CACHE_SIZE    64u
 #define GLIDE_RS_CACHE_SIZE     64u
 #define GLIDE_SAMP_CACHE_SIZE   64u
-#define GLIDE_ZOMBIE_MAX        256u
+#define GLIDE_ZOMBIE_MAX        512u
 
 /* ---- Canonical Glide Constants (shared across Glide 2.x & 3.x) ---- */
 #define G_COMBINE_FUNC_ZERO                             0x00u
@@ -356,16 +357,24 @@ typedef struct g_render_state {
 typedef struct g_tex_cache_ent {
     uint8_t  used;
     uint8_t  tmu;
+    uint8_t  dirty;
+    uint8_t  is_multibase;
     uint32_t start_addr;
+    uint32_t end_addr;
     uint32_t even_odd;
     g_tex_desc_t desc;
-    uint32_t data_hash;
-    uint32_t table_gen;
+    uint32_t table_hash0;
+    uint32_t table_hash1;
+    uint32_t mb_hash;
     uint32_t last_use;
     uint32_t res_id;
     uint32_t sview_h;
     uint32_t width, height;
     uint32_t levels;
+    uint16_t dirty_y0;
+    uint16_t dirty_y1;
+    int16_t  hash_next;
+    uint16_t hash_bucket;
 } g_tex_cache_ent_t;
 
 /* ---- FS Shader Cache Entry ---- */
@@ -426,6 +435,17 @@ typedef struct g_mm_slot {
     g_ncc_table_t ncc;
 } g_mm_slot_t;
 
+/* ---- Host IVSHMEM Hardware VBlank Telemetry (VIOTIME_SHM_OFFSET + 32) ---- */
+#define GLIDE_VIOTIME_SHM_OFFSET 0x00F04000UL
+#define GLIDE_VBLANK_MAGIC       0x394C4256UL /* "VBL9" */
+
+typedef struct g_vblank_shm {
+    volatile uint32_t vblank_magic;
+    volatile uint32_t vblank_seq;
+    volatile uint32_t vblank_period_us;
+    volatile uint32_t vblank_flags;
+} g_vblank_shm_t;
+
 /* ---- Master Glide Context ---- */
 typedef struct glide_ctx {
     uint8_t  inited;
@@ -445,6 +465,24 @@ typedef struct glide_ctx {
     uint32_t virgl_ctx_id;
     uint32_t next_handle;
     uint32_t width, height;
+    uint32_t refresh_hz;
+    uint64_t qpc_freq;
+    uint64_t next_swap_qpc;
+    uint64_t last_vblank_qpc;
+    uint32_t sleep1_max_us;
+    uint8_t  sleep1_slow_streak;
+    int8_t   swap_interval_override; /* -1 = honor app, 0..4 = FX_GLIDE_SWAPINTERVAL */
+    g_vblank_shm_t *vblank_shm;
+    uint64_t dbg_frame_start_qpc;
+    uint32_t dbg_tex_creates;
+    uint32_t dbg_tex_dirty_ups;
+    uint32_t dbg_zombies_reaped;
+    uint32_t dbg_fs_compiles;
+    uint32_t dbg_vb_drains;
+    uint32_t dbg_hitch_thresh_us;
+    float    inv_w2, inv_h2; /* Precomputed 2.0f/width, 2.0f/height */
+    float    tmu_inv_s[GLIDE_NUM_TMUS];
+    float    tmu_inv_t[GLIDE_NUM_TMUS];
     uint32_t num_col_bufs, num_aux_bufs;
     uint32_t frame_num;
     uint32_t tick;
@@ -523,16 +561,27 @@ typedef struct glide_ctx {
     uint8_t  *tmu_mem[GLIDE_NUM_TMUS];
     uint32_t  tmu_pal[GLIDE_NUM_TMUS][256]; /* 0xAARRGGBB */
     g_ncc_table_t tmu_ncc[GLIDE_NUM_TMUS][2];
-    uint32_t  tmu_table_gen[GLIDE_NUM_TMUS];
+    uint32_t  tmu_pal_hash0[GLIDE_NUM_TMUS];
+    uint32_t  tmu_pal_hash1[GLIDE_NUM_TMUS];
+    uint32_t  tmu_ncc_hash0[GLIDE_NUM_TMUS][2];
+    uint32_t  tmu_ncc_hash1[GLIDE_NUM_TMUS][2];
     uint32_t  tmu_mem_gen[GLIDE_NUM_TMUS];
 
-    /* Caches */
+    /* Caches & O(1) Lookup Indices */
     g_tex_cache_ent_t tex_cache[GLIDE_TEX_CACHE_SIZE];
+    int16_t           tex_hash_head[GLIDE_TEX_HASH_BUCKETS];
+    uint32_t          tex_cache_used;
+    int32_t           tmu_last_hit[GLIDE_NUM_TMUS];
     g_fs_cache_ent_t  fs_cache[GLIDE_FS_CACHE_SIZE];
+    int32_t           fs_last_hit;
     g_blend_ent_t     blend_cache[GLIDE_BLEND_CACHE_SIZE];
+    int32_t           blend_last_hit;
     g_dsa_ent_t       dsa_cache[GLIDE_DSA_CACHE_SIZE];
+    int32_t           dsa_last_hit;
     g_rs_ent_t        rs_cache[GLIDE_RS_CACHE_SIZE];
+    int32_t           rs_last_hit;
     g_samp_ent_t      samp_cache[GLIDE_SAMP_CACHE_SIZE];
+    int32_t           samp_last_hit[GLIDE_NUM_TMUS];
     g_zombie_res_t    zombies[GLIDE_ZOMBIE_MAX];
     uint32_t          zombie_n;
 
@@ -593,6 +642,22 @@ static inline float g_u2f(uint32_t u) {
 static inline int g_isfinite(float f) {
     uint32_t u = g_f2u(f);
     return ((u & 0x7F800000u) != 0x7F800000u);
+}
+
+static inline void gc_update_tmu_scales(glide_ctx_t *c, uint32_t t) {
+    int32_t a = c->st.tmu[t].valid ? c->st.tmu[t].info.aspect_log2 : 0;
+    if (a > 0) {
+        int sh = (a > 3) ? 3 : a;
+        c->tmu_inv_s[t] = 1.0f / 256.0f;
+        c->tmu_inv_t[t] = (float)(1u << (uint32_t)sh) * (1.0f / 256.0f);
+    } else if (a < 0) {
+        int sh = (-a > 3) ? 3 : -a;
+        c->tmu_inv_s[t] = (float)(1u << (uint32_t)sh) * (1.0f / 256.0f);
+        c->tmu_inv_t[t] = 1.0f / 256.0f;
+    } else {
+        c->tmu_inv_s[t] = 1.0f / 256.0f;
+        c->tmu_inv_t[t] = 1.0f / 256.0f;
+    }
 }
 
 /* ---- VirGL Backend API (viogpu_glide_virgl.c) ---- */

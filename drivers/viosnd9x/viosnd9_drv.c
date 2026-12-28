@@ -89,6 +89,8 @@ extern DWORD __cdecl viosnd_pm_call_cx_dx(DWORD api, WORD fn, WORD bx_v);
 
 #define WHDR_DONE               0x0001UL
 #define WHDR_PREPARED           0x0002UL
+#define WHDR_BEGINLOOP          0x0004UL
+#define WHDR_ENDLOOP            0x0008UL
 #define WHDR_INQUEUE            0x0010UL
 
 #define TIME_MS                 0x0001u
@@ -278,9 +280,12 @@ typedef struct {
 typedef struct {
     WAVEHDR16 FAR *lpHdr;
     DWORD lin_base;
-    DWORD pushed;       /* bytes already pushed to viosnd9.vxd */
+    DWORD pushed;       /* bytes pushed (or current byte offset inside buffer when is_loop=1) */
     DWORD total;        /* lpHdr->dwBufferLength */
     DWORD end_byte;     /* stream byte offset when this hdr finishes playing */
+    DWORD loops_rem;    /* remaining loop iterations (0xFFFFFFFF = infinite circular buffer) */
+    BYTE  is_loop;      /* 1 while WHDR_BEGINLOOP|WHDR_ENDLOOP active */
+    BYTE  end_valid;    /* 1 once all bytes pushed and end_byte is armed */
 } pending_hdr_t;
 
 typedef struct {
@@ -292,7 +297,7 @@ typedef struct {
     DWORD dwOpenFlags;
     WORD  sample_rate;
     WORD  frame_bytes;
-    DWORD bytes_queued_end; /* cumulative end_byte of all queued headers */
+    DWORD bytes_pushed; /* cumulative bytes pushed into viosnd9.vxd */
     WORD  q_head;
     WORD  q_tail;
     WORD  q_count;
@@ -344,26 +349,108 @@ static void init_vxd_link(void) {
     }
 }
 
-/* Push as much pending WAVEHDR PCM data as fits into viosnd9.vxd's 64 KB ring */
-static void feed_client_vxd(drv_client_t *cl) {
+static DWORD u32_div(DWORD num, DWORD den) {
+    DWORD q = 0, r = 0;
+    int i;
+    if (den == 0) return 0;
+    for (i = 31; i >= 0; i--) {
+        r = (r << 1) | ((num >> i) & 1UL);
+        if (r >= den) { r -= den; q |= (1UL << i); }
+    }
+    return q;
+}
+
+static DWORD u32_mul(DWORD a, DWORD b) {
+    DWORD res = 0;
+    while (b) {
+        if (b & 1UL) res += a;
+        a <<= 1;
+        b >>= 1;
+    }
+    return res;
+}
+
+/* Push pending WAVEHDR PCM data into viosnd9.vxd's 64 KB ring.
+ * Supports both normal one-shot headers AND WHDR_BEGINLOOP|WHDR_ENDLOOP
+ * circular streaming buffers (used by Unreal/UT99 Galaxy WinMM, etc.),
+ * throttling read-ahead on looping buffers to ~100 ms ahead of played so
+ * the app's live mixer always writes fresh PCM before we read it! */
+static void feed_client_vxd(drv_client_t *cl, DWORD played) {
     WORD idx = cl->q_head;
     WORD rem = cl->q_count;
     while (rem > 0) {
         pending_hdr_t *ph = &cl->q[idx];
-        while (ph->pushed < ph->total) {
-            DWORD left = ph->total - ph->pushed;
-            WORD chunk = (left > 16384UL) ? 16384u : (WORD)left;
-            DWORD src_lin = ph->lin_base + ph->pushed;
-            DWORD res = viosnd_pm_call(g_vxd_api, VIOSND_API_WRITE,
-                                       (WORD)cl->vxd_slot,
-                                       (WORD)(src_lin >> 16),
-                                       (WORD)(src_lin & 0xFFFFu),
-                                       chunk);
-            WORD accepted = (WORD)(res & 0xFFFFu);
-            ph->pushed += (DWORD)accepted;
-            if (accepted < chunk) {
-                return; /* VxD ring full for now; next 10ms tick will continue */
+        if (ph->is_loop) {
+            DWORD bps = u32_mul((DWORD)cl->sample_rate, (DWORD)cl->frame_bytes);
+            DWORD max_ahead = u32_div(bps, 10UL); /* ~100 ms lead */
+            DWORD min_ahead = u32_mul((DWORD)cl->frame_bytes, 256UL);
+            DWORD in_vxd;
+            if (max_ahead < min_ahead) max_ahead = min_ahead;
+            if (max_ahead > 32768UL)   max_ahead = 32768UL;
+            if (cl->frame_bytes > 1u)  max_ahead &= ~(DWORD)(cl->frame_bytes - 1u);
+
+            in_vxd = ((LONG)(cl->bytes_pushed - played) > 0L)
+                         ? (cl->bytes_pushed - played) : 0UL;
+
+            while (in_vxd < max_ahead && ph->is_loop) {
+                DWORD want = max_ahead - in_vxd;
+                DWORD left = ph->total - ph->pushed;
+                WORD chunk, accepted;
+                DWORD src_lin, res;
+                if (want > left) want = left;
+                if (want > 16384UL) want = 16384UL;
+                chunk = (WORD)want;
+                if (chunk == 0u) break;
+                src_lin = ph->lin_base + ph->pushed;
+                res = viosnd_pm_call(g_vxd_api, VIOSND_API_WRITE,
+                                     (WORD)cl->vxd_slot,
+                                     (WORD)(src_lin >> 16),
+                                     (WORD)(src_lin & 0xFFFFu),
+                                     chunk);
+                accepted = (WORD)(res & 0xFFFFu);
+                ph->pushed       += (DWORD)accepted;
+                cl->bytes_pushed += (DWORD)accepted;
+                in_vxd           += (DWORD)accepted;
+                if (ph->pushed >= ph->total) {
+                    ph->pushed = 0UL;
+                    if (ph->loops_rem != 0xFFFFFFFFUL) {
+                        if (ph->loops_rem > 1UL) {
+                            ph->loops_rem--;
+                        } else {
+                            ph->is_loop   = 0;
+                            ph->pushed    = ph->total;
+                            ph->end_byte  = cl->bytes_pushed;
+                            ph->end_valid = 1;
+                            break;
+                        }
+                    }
+                }
+                if (accepted < chunk) {
+                    return; /* VxD ring full for now */
+                }
             }
+            if (ph->is_loop) {
+                return; /* Active loop blocks subsequent queued headers until done */
+            }
+        } else if (!ph->end_valid) {
+            while (ph->pushed < ph->total) {
+                DWORD left = ph->total - ph->pushed;
+                WORD chunk = (left > 16384UL) ? 16384u : (WORD)left;
+                DWORD src_lin = ph->lin_base + ph->pushed;
+                DWORD res = viosnd_pm_call(g_vxd_api, VIOSND_API_WRITE,
+                                           (WORD)cl->vxd_slot,
+                                           (WORD)(src_lin >> 16),
+                                           (WORD)(src_lin & 0xFFFFu),
+                                           chunk);
+                WORD accepted = (WORD)(res & 0xFFFFu);
+                ph->pushed       += (DWORD)accepted;
+                cl->bytes_pushed += (DWORD)accepted;
+                if (accepted < chunk) {
+                    return; /* VxD ring full for now; next 10ms tick will continue */
+                }
+            }
+            ph->end_byte  = cl->bytes_pushed;
+            ph->end_valid = 1;
         }
         idx = (WORD)((idx + 1u) % MAX_PENDING_HDRS);
         rem--;
@@ -374,11 +461,12 @@ static void feed_client_vxd(drv_client_t *cl) {
 static void pump_client(drv_client_t *cl) {
     DWORD played;
     if (!cl->in_use) return;
-    feed_client_vxd(cl);
+    played = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
+    feed_client_vxd(cl, played);
     played = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
     while (cl->q_count > 0) {
         pending_hdr_t *ph = &cl->q[cl->q_head];
-        if (ph->pushed >= ph->total && (LONG)(played - ph->end_byte) >= 0) {
+        if (!ph->is_loop && ph->end_valid && (LONG)(played - ph->end_byte) >= 0) {
             WAVEHDR16 FAR *hdr = ph->lpHdr;
             cl->q_head = (WORD)((cl->q_head + 1u) % MAX_PENDING_HDRS);
             cl->q_count--;
@@ -423,27 +511,6 @@ static drv_client_t *get_client(DWORD dwUser) {
     if (dwUser < 1UL || dwUser > VIOSND9_MAX_CLIENTS) return 0;
     if (!g_clients[dwUser - 1u].in_use) return 0;
     return &g_clients[dwUser - 1u];
-}
-
-static DWORD u32_div(DWORD num, DWORD den) {
-    DWORD q = 0, r = 0;
-    int i;
-    if (den == 0) return 0;
-    for (i = 31; i >= 0; i--) {
-        r = (r << 1) | ((num >> i) & 1UL);
-        if (r >= den) { r -= den; q |= (1UL << i); }
-    }
-    return q;
-}
-
-static DWORD u32_mul(DWORD a, DWORD b) {
-    DWORD res = 0;
-    while (b) {
-        if (b & 1UL) res += a;
-        a <<= 1;
-        b >>= 1;
-    }
-    return res;
 }
 
 static void str_copy_far(char FAR *dst, const char *src, WORD maxlen) {
@@ -654,7 +721,7 @@ DWORD LOADDS FAR PASCAL wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWOR
         cl->dwOpenFlags      = dwParam2;
         cl->sample_rate      = (WORD)wf->nSamplesPerSec;
         cl->frame_bytes      = (WORD)(wf->nChannels * (wf->wBitsPerSample >> 3));
-        cl->bytes_queued_end = 0;
+        cl->bytes_pushed     = 0;
         cl->q_head           = 0;
         cl->q_tail           = 0;
         cl->q_count          = 0;
@@ -700,18 +767,31 @@ DWORD LOADDS FAR PASCAL wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWOR
         sel_base = GETSELECTORBASE(sel);
 
         ph = &cl->q[cl->q_tail];
-        ph->lpHdr    = hdr;
-        ph->lin_base = sel_base + (DWORD)off;
-        ph->pushed   = 0;
-        ph->total    = hdr->dwBufferLength;
-        cl->bytes_queued_end += hdr->dwBufferLength;
-        ph->end_byte = cl->bytes_queued_end;
+        ph->lpHdr     = hdr;
+        ph->lin_base  = sel_base + (DWORD)off;
+        ph->pushed    = 0;
+        ph->total     = hdr->dwBufferLength;
+        ph->end_byte  = 0;
+        ph->end_valid = 0;
+        if ((hdr->dwFlags & (WHDR_BEGINLOOP | WHDR_ENDLOOP)) == (WHDR_BEGINLOOP | WHDR_ENDLOOP) &&
+            hdr->dwLoops > 1UL && hdr->dwBufferLength > 0UL) {
+            ph->is_loop   = 1;
+            ph->loops_rem = hdr->dwLoops;
+            dbg_str("[viosnd9.drv] Looping circular WAVEHDR active\r\n");
+        } else {
+            ph->is_loop   = 0;
+            ph->loops_rem = 0;
+        }
 
         cl->q_tail = (WORD)((cl->q_tail + 1u) % MAX_PENDING_HDRS);
         cl->q_count++;
 
         /* Push immediately so audio begins without waiting for next 10ms tick */
-        pump_client(cl);
+        if (!g_in_timer) {
+            g_in_timer = 1;
+            pump_client(cl);
+            g_in_timer = 0;
+        }
         return MMSYSERR_NOERROR;
     }
 
@@ -739,7 +819,7 @@ DWORD LOADDS FAR PASCAL wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWOR
             hdr->dwFlags |= WHDR_DONE;
             notify_client(cl, WOM_DONE, (DWORD)hdr);
         }
-        cl->bytes_queued_end = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
+        cl->bytes_pushed = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
         return MMSYSERR_NOERROR;
 
     case WODM_GETPOS: {
@@ -749,6 +829,11 @@ DWORD LOADDS FAR PASCAL wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWOR
         if (!cl) return MMSYSERR_INVALHANDLE;
         if (!mmt) return MMSYSERR_INVALPARAM;
         played = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
+        if (!g_in_timer && cl->q_count > 0 && cl->q[cl->q_head].is_loop) {
+            g_in_timer = 1;
+            feed_client_vxd(cl, played);
+            g_in_timer = 0;
+        }
         if (mmt->wType == TIME_SAMPLES && cl->frame_bytes) {
             mmt->u.sample = u32_div(played, (DWORD)cl->frame_bytes);
         } else if (mmt->wType == TIME_MS && cl->frame_bytes && cl->sample_rate) {

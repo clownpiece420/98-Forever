@@ -227,7 +227,12 @@ void gc_reset_default_state(glide_ctx_t *c) {
         s->tmu[t].mag_filter   = G_FILTER_POINT;
         s->tmu[t].mipmap_mode  = G_MIPMAP_DISABLE;
         s->tmu[t].detail_max   = 1.0f;
+        gc_update_tmu_scales(c, t);
+        c->tmu_last_hit[t]     = -1;
     }
+
+    c->inv_w2 = c->width  ? (2.0f / (float)c->width)  : (2.0f / 640.0f);
+    c->inv_h2 = c->height ? (2.0f / (float)c->height) : (2.0f / 480.0f);
 
     for (i = 0u; i < GLIDE_GAMMA_ENTRIES; i++) {
         c->gamma_r[i] = i;
@@ -246,11 +251,43 @@ void gc_reset_default_state(glide_ctx_t *c) {
 
 /* ---- Core Init / Open / Close / Shutdown ---- */
 
+static void hash_u32_64(const void *data, uint32_t bytes, uint32_t *out0, uint32_t *out1) {
+    const uint32_t *p32 = (const uint32_t *)data;
+    uint32_t n32 = bytes >> 2;
+    uint32_t h0 = 2166136261u;
+    uint32_t h1 = 0x9E3779B9u;
+    uint32_t i;
+    for (i = 0u; i < n32; i++) {
+        uint32_t v = p32[i];
+        h0 = (h0 ^ v) * 16777619u;
+        h1 ^= v + 0x9E3779B9u + (h1 << 6) + (h1 >> 2);
+    }
+    for (i = n32 << 2; i < bytes; i++) {
+        uint32_t v = ((const uint8_t *)data)[i];
+        h0 = (h0 ^ v) * 16777619u;
+        h1 ^= v + 0x9E3779B9u + (h1 << 6) + (h1 >> 2);
+    }
+    *out0 = h0;
+    *out1 = h1;
+}
+
 int gc_init(int is_glide3) {
     glide_ctx_t *c = &g_glide;
+    uint32_t t, i;
     if (c->inited) return 1;
     g_memset(c, 0, sizeof(*c));
     c->is_glide3 = (uint8_t)(is_glide3 ? 1u : 0u);
+    for (i = 0u; i < GLIDE_TEX_HASH_BUCKETS; i++) c->tex_hash_head[i] = -1;
+    c->fs_last_hit = c->blend_last_hit = c->dsa_last_hit = c->rs_last_hit = -1;
+    for (t = 0u; t < GLIDE_NUM_TMUS; t++) {
+        c->tmu_last_hit[t] = -1;
+        c->samp_last_hit[t] = -1;
+        hash_u32_64(c->tmu_pal[t], 256u * 4u, &c->tmu_pal_hash0[t], &c->tmu_pal_hash1[t]);
+        hash_u32_64(&c->tmu_ncc[t][0], (uint32_t)sizeof(g_ncc_table_t),
+                    &c->tmu_ncc_hash0[t][0], &c->tmu_ncc_hash1[t][0]);
+        hash_u32_64(&c->tmu_ncc[t][1], (uint32_t)sizeof(g_ncc_table_t),
+                    &c->tmu_ncc_hash0[t][1], &c->tmu_ncc_hash1[t][1]);
+    }
     if (!gv_init_device(c, is_glide3 ? "viogpu-glide3x" : "viogpu-glide2x")) {
         return 0;
     }
@@ -268,13 +305,27 @@ void gc_shutdown(void) {
     c->inited = 0u;
 }
 
+static uint32_t gc_refresh_to_hz(uint32_t refresh) {
+    switch (refresh) {
+    case 0x00u: return 60u;
+    case 0x01u: return 70u;
+    case 0x02u: return 72u;
+    case 0x03u: return 75u;
+    case 0x04u: return 80u;
+    case 0x05u: return 90u;
+    case 0x06u: return 100u;
+    case 0x07u: return 85u;
+    case 0x08u: return 120u;
+    default:    return 60u;
+    }
+}
+
 int gc_win_open(uint32_t hwnd_u, uint32_t res, uint32_t refresh,
                 uint32_t color_fmt, uint32_t origin, int ncol, int naux) {
     glide_ctx_t *c = &g_glide;
     uint32_t w = 640u, h = 480u;
     int windowed = 0;
     HWND hwnd = (HWND)(uintptr_t)hwnd_u;
-    (void)refresh;
 
     if (!c->inited) {
         if (!gc_init((int)c->is_glide3)) return 0;
@@ -291,6 +342,7 @@ int gc_win_open(uint32_t hwnd_u, uint32_t res, uint32_t refresh,
         gc_res_to_dims(res, &w, &h);
     }
 
+    c->refresh_hz   = gc_refresh_to_hz(refresh);
     c->num_col_bufs = (ncol >= 2 && ncol <= 3) ? (uint32_t)ncol : 2u;
     c->num_aux_bufs = (naux >= 0 && naux <= 1) ? (uint32_t)naux : 1u;
 
@@ -343,11 +395,7 @@ static inline float unsnap_xy(float v) {
 
 static void convert_vertex(const glide_ctx_t *c, const g_vtx_in_t *in, g_gpu_vtx_t *out) {
     const g_render_state_t *s = &c->st;
-    float s0_max, t0_max, s1_max, t1_max;
     float oow, q0, q1, fog_q, ooz_n;
-
-    gc_tex_aspect_scales(s->tmu[0].valid ? s->tmu[0].info.aspect_log2 : 0, &s0_max, &t0_max);
-    gc_tex_aspect_scales(s->tmu[1].valid ? s->tmu[1].info.aspect_log2 : 0, &s1_max, &t1_max);
 
     if (in->clip_coords) {
         /* Glide 3.x GR_CLIP_COORDS: x,y,z,w in clip space; rgba in [0..1]; st in [0..1] */
@@ -373,27 +421,27 @@ static void convert_vertex(const glide_ctx_t *c, const g_vtx_in_t *in, g_gpu_vtx
         out->s1 = in->sow[1] * oow;
         out->t1 = in->tow[1] * oow;
         out->q1 = q1;
-        out->ooz = clamp01((in->z / w) * 0.5f + 0.5f);
+        out->ooz = clamp01((in->z * oow) * 0.5f + 0.5f);
         out->oow = oow;
         out->p1 = out->p2 = out->p3 = 0.0f;
     } else {
-        /* Standard Glide Window Coordinates */
-        float inv_w = (c->width  > 0u) ? (2.0f / (float)c->width)  : (2.0f / 640.0f);
-        float inv_h = (c->height > 0u) ? (2.0f / (float)c->height) : (2.0f / 480.0f);
+        /* Standard Glide Window Coordinates (division-free hot path!) */
+        const float inv65535 = 1.0f / 65535.0f;
+        const float inv255   = 1.0f / 255.0f;
         float vx = unsnap_xy(in->x);
         float vy = unsnap_xy(in->y);
-        float ndc_x = vx * inv_w - 1.0f;
+        float ndc_x = vx * c->inv_w2 - 1.0f;
         float ndc_y = (s->origin == G_ORIGIN_LOWER_LEFT)
-                          ? (vy * inv_h - 1.0f)
-                          : (1.0f - vy * inv_h);
+                          ? (vy * c->inv_h2 - 1.0f)
+                          : (1.0f - vy * c->inv_h2);
         float depth_n = 0.0f;
 
-        ooz_n = g_isfinite(in->ooz) ? clamp01(in->ooz / 65535.0f) : 0.0f;
+        ooz_n = g_isfinite(in->ooz) ? clamp01(in->ooz * inv65535) : 0.0f;
 
         if (s->depth_mode == G_DEPTH_ZBUFFER) {
-            depth_n = clamp01(ooz_n + (float)s->depth_bias / 65535.0f);
+            depth_n = clamp01(ooz_n + (float)s->depth_bias * inv65535);
         } else if (s->depth_mode == G_DEPTH_ZBUFFER_BIAS) {
-            depth_n = clamp01((float)s->depth_bias / 65535.0f);
+            depth_n = clamp01((float)s->depth_bias * inv65535);
         } else {
             depth_n = 0.5f; /* W-buffer writes OUT[1].z in FS */
         }
@@ -403,10 +451,10 @@ static void convert_vertex(const glide_ctx_t *c, const g_vtx_in_t *in, g_gpu_vtx
         out->z = depth_n * 2.0f - 1.0f;
         out->w = 1.0f;
 
-        out->r = clamp01(in->r * (1.0f / 255.0f));
-        out->g = clamp01(in->g * (1.0f / 255.0f));
-        out->b = clamp01(in->b * (1.0f / 255.0f));
-        out->a = clamp01(in->a * (1.0f / 255.0f));
+        out->r = clamp01(in->r * inv255);
+        out->g = clamp01(in->g * inv255);
+        out->b = clamp01(in->b * inv255);
+        out->a = clamp01(in->a * inv255);
 
         /* Safely read oow ONLY when active & valid (prevents uninitialized stack garbage in 2D tests) */
         oow = 1.0f;
@@ -418,12 +466,12 @@ static void convert_vertex(const glide_ctx_t *c, const g_vtx_in_t *in, g_gpu_vtx
         fog_q = (in->has_fog && g_isfinite(in->fog_ext) && in->fog_ext > 1e-7f && in->fog_ext < 1e6f)
                     ? in->fog_ext : oow;
 
-        out->s0  = g_isfinite(in->sow[0]) ? (in->sow[0] / s0_max) : 0.0f;
-        out->t0  = g_isfinite(in->tow[0]) ? (in->tow[0] / t0_max) : 0.0f;
+        out->s0  = g_isfinite(in->sow[0]) ? (in->sow[0] * c->tmu_inv_s[0]) : 0.0f;
+        out->t0  = g_isfinite(in->tow[0]) ? (in->tow[0] * c->tmu_inv_t[0]) : 0.0f;
         out->q0  = q0;
         out->fog = fog_q;
-        out->s1  = g_isfinite(in->sow[1]) ? (in->sow[1] / s1_max) : 0.0f;
-        out->t1  = g_isfinite(in->tow[1]) ? (in->tow[1] / t1_max) : 0.0f;
+        out->s1  = g_isfinite(in->sow[1]) ? (in->sow[1] * c->tmu_inv_s[1]) : 0.0f;
+        out->t1  = g_isfinite(in->tow[1]) ? (in->tow[1] * c->tmu_inv_t[1]) : 0.0f;
         out->q1  = q1;
         out->ooz = ooz_n;
         out->oow = oow;
@@ -452,7 +500,7 @@ void gc_draw_line(const g_vtx_in_t *v0, const g_vtx_in_t *v1) {
 
 void gc_draw_triangle(const g_vtx_in_t *a, const g_vtx_in_t *b, const g_vtx_in_t *cv) {
     glide_ctx_t *c = &g_glide;
-    g_gpu_vtx_t gv[3];
+    g_gpu_vtx_t *gv;
     if (!c->win_open || !a || !b || !cv) return;
     c->stat_tris_in++;
 
@@ -467,6 +515,14 @@ void gc_draw_triangle(const g_vtx_in_t *a, const g_vtx_in_t *b, const g_vtx_in_t
         if (c->st.cull_mode == G_CULL_NEGATIVE && area <= 0.0f) return;
     }
 
+    if (c->batch_count > 0u &&
+        (c->batch_prim != PIPE_PRIM_TRIANGLES ||
+         c->batch_count + 3u > GLIDE_BATCH_MAX_VERTS)) {
+        gv_flush_batch(c);
+    }
+    if (c->batch_count == 0u) c->batch_prim = PIPE_PRIM_TRIANGLES;
+
+    gv = &c->batch_verts[c->batch_count];
     convert_vertex(c, a,  &gv[0]);
     convert_vertex(c, b,  &gv[1]);
     convert_vertex(c, cv, &gv[2]);
@@ -476,7 +532,10 @@ void gc_draw_triangle(const g_vtx_in_t *a, const g_vtx_in_t *b, const g_vtx_in_t
         gv[2].r = gv[0].r; gv[2].g = gv[0].g; gv[2].b = gv[0].b;
     }
 
-    gv_emit_batch_verts(c, PIPE_PRIM_TRIANGLES, gv, 3u);
+    c->batch_count += 3u;
+    if (c->batch_count + 3u > GLIDE_BATCH_MAX_VERTS) {
+        gv_flush_batch(c);
+    }
     c->stat_tris_out++;
 }
 
@@ -561,40 +620,75 @@ void gc_tex_download_table(uint32_t tmu, uint32_t type, const void *data,
                            int start_idx, int end_idx) {
     glide_ctx_t *c = &g_glide;
     if (tmu >= GLIDE_NUM_TMUS || !data) return;
-    gv_flush_batch(c);
 
     if (type == G_TEXTABLE_PALETTE || type == G_TEXTABLE_PALETTE_6666) {
         const uint32_t *src = (const uint32_t *)data;
-        int i;
+        uint32_t *dst = c->tmu_pal[tmu];
+        int i, changed = 0;
         if (start_idx < 0) start_idx = 0;
         if (end_idx > 255) end_idx = 255;
+        if (start_idx > end_idx) return;
         for (i = start_idx; i <= end_idx; i++) {
+            uint32_t e = src[i];
+            uint32_t v = (type == G_TEXTABLE_PALETTE) ? ((e & 0x00FFFFFFu) | 0xFF000000u) : e;
+            if (dst[i] != v) {
+                changed = 1;
+                break;
+            }
+        }
+        if (!changed) return;
+        gv_flush_batch(c);
+        for (; i <= end_idx; i++) {
             uint32_t e = src[i];
             if (type == G_TEXTABLE_PALETTE) {
                 /* Standard 3dfx palette is 0x00RRGGBB (opaque alpha) */
-                c->tmu_pal[tmu][i] = (e & 0x00FFFFFFu) | 0xFF000000u;
+                dst[i] = (e & 0x00FFFFFFu) | 0xFF000000u;
             } else {
-                c->tmu_pal[tmu][i] = e;
+                dst[i] = e;
             }
         }
-        c->tmu_table_gen[tmu]++;
+        hash_u32_64(dst, 256u * 4u, &c->tmu_pal_hash0[tmu], &c->tmu_pal_hash1[tmu]);
+        c->tmu_last_hit[tmu] = -1;
         c->state_dirty = 1u;
     } else if (type == G_TEXTABLE_NCC0 || type == G_TEXTABLE_NCC1) {
         uint32_t slot = (type == G_TEXTABLE_NCC1) ? 1u : 0u;
+        const uint8_t *s8 = (const uint8_t *)data;
+        const uint8_t *d8 = (const uint8_t *)&c->tmu_ncc[tmu][slot];
+        uint32_t k, changed = 0u;
+        for (k = 0u; k < (uint32_t)sizeof(g_ncc_table_t); k++) {
+            if (d8[k] != s8[k]) { changed = 1u; break; }
+        }
+        if (!changed) return;
+        gv_flush_batch(c);
         g_memcpy(&c->tmu_ncc[tmu][slot], data, sizeof(g_ncc_table_t));
-        c->tmu_table_gen[tmu]++;
+        hash_u32_64(&c->tmu_ncc[tmu][slot], (uint32_t)sizeof(g_ncc_table_t),
+                    &c->tmu_ncc_hash0[tmu][slot], &c->tmu_ncc_hash1[tmu][slot]);
+        c->tmu_last_hit[tmu] = -1;
         c->state_dirty = 1u;
     }
 }
 
 void gc_tex_source(uint32_t tmu, uint32_t addr, uint32_t even_odd, const g_tex_desc_t *desc) {
     glide_ctx_t *c = &g_glide;
+    g_tmu_state_t *ts;
+    uint32_t eo;
     if (tmu >= GLIDE_NUM_TMUS || !desc) return;
+    ts = &c->st.tmu[tmu];
+    eo = even_odd ? even_odd : G_MIPMAPMASK_BOTH;
+    if (ts->valid && ts->start_addr == addr && ts->even_odd == eo &&
+        ts->info.small_lod_log2 == desc->small_lod_log2 &&
+        ts->info.large_lod_log2 == desc->large_lod_log2 &&
+        ts->info.aspect_log2 == desc->aspect_log2 &&
+        ts->info.format == desc->format) {
+        return;
+    }
     gv_flush_batch(c);
-    c->st.tmu[tmu].start_addr = addr;
-    c->st.tmu[tmu].even_odd   = even_odd ? even_odd : G_MIPMAPMASK_BOTH;
-    c->st.tmu[tmu].info       = *desc;
-    c->st.tmu[tmu].valid      = 1u;
+    ts->start_addr = addr;
+    ts->even_odd   = eo;
+    ts->info       = *desc;
+    ts->valid      = 1u;
+    gc_update_tmu_scales(c, tmu);
+    c->tmu_last_hit[tmu] = -1;
     c->state_dirty = 1u;
 }
 
@@ -603,11 +697,13 @@ void gc_tex_multibase_addr(uint32_t tmu, uint32_t range_idx, uint32_t addr,
     glide_ctx_t *c = &g_glide;
     if (tmu >= GLIDE_NUM_TMUS || range_idx >= 4u || !desc) return;
     gv_flush_batch(c);
-    c->st.tmu[tmu].mb_addr[range_idx]    = addr;
+    c->st.tmu[tmu].mb_addr[range_idx]     = addr;
     c->st.tmu[tmu].mb_even_odd[range_idx] = even_odd ? even_odd : G_MIPMAPMASK_BOTH;
-    c->st.tmu[tmu].mb_info[range_idx]    = *desc;
-    c->st.tmu[tmu].mb_valid[range_idx]   = 1u;
-    c->st.tmu[tmu].valid                 = 1u;
+    c->st.tmu[tmu].mb_info[range_idx]     = *desc;
+    c->st.tmu[tmu].mb_valid[range_idx]    = 1u;
+    c->st.tmu[tmu].valid                  = 1u;
+    gc_update_tmu_scales(c, tmu);
+    c->tmu_last_hit[tmu] = -1;
     c->state_dirty = 1u;
 }
 

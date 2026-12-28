@@ -224,8 +224,27 @@ static void g2_vtx_to_in(const GrVertex *v, g_vtx_in_t *out) {
     out->sow[0] = v->tmuvtx[0].sow;
     out->tow[0] = v->tmuvtx[0].tow;
     out->q[0]   = v->tmuvtx[0].oow;
-    out->sow[1] = v->tmuvtx[1].sow;
-    out->tow[1] = v->tmuvtx[1].tow;
+    {
+        /* Per 3dfx Voodoo2 hardware (GR_STWHINT_ST_DIFF_TMU1 = bit 4): when both TMU0
+         * and TMU1 sample their own textures and ST_DIFF_TMU1 is clear, TMU1 inherits
+         * TMU0's (sow, tow) coordinates (used by detail-texture and trilinear passes). */
+        int t0_uses_local =
+            (s->tmu[0].rgb_func != G_COMBINE_FUNC_ZERO &&
+             !(s->tmu[0].rgb_func == G_COMBINE_FUNC_SCALE_OTHER &&
+               s->tmu[0].rgb_factor != G_COMBINE_FACTOR_LOCAL &&
+               s->tmu[0].rgb_factor != G_COMBINE_FACTOR_LOCAL_ALPHA &&
+               s->tmu[0].rgb_factor != G_COMBINE_FACTOR_ONE_MINUS_LOCAL &&
+               s->tmu[0].rgb_factor != G_COMBINE_FACTOR_ONE_MINUS_LOCAL_ALPHA)) ||
+            (s->tmu[0].alpha_func != G_COMBINE_FUNC_ZERO &&
+             !(s->tmu[0].alpha_func == G_COMBINE_FUNC_SCALE_OTHER &&
+               s->tmu[0].alpha_factor != G_COMBINE_FACTOR_LOCAL &&
+               s->tmu[0].alpha_factor != G_COMBINE_FACTOR_LOCAL_ALPHA &&
+               s->tmu[0].alpha_factor != G_COMBINE_FACTOR_ONE_MINUS_LOCAL &&
+               s->tmu[0].alpha_factor != G_COMBINE_FACTOR_ONE_MINUS_LOCAL_ALPHA));
+        int t1_diff_st = (!t0_uses_local) || ((s->stw_hint & (1u << 4)) != 0u);
+        out->sow[1] = t1_diff_st ? v->tmuvtx[1].sow : v->tmuvtx[0].sow;
+        out->tow[1] = t1_diff_st ? v->tmuvtx[1].tow : v->tmuvtx[0].tow;
+    }
     out->q[1]   = v->tmuvtx[1].oow;
     out->has_oow = (uint8_t)(uses_w ? 1u : 0u);
     out->has_q[0] = (uint8_t)((s->stw_hint & (1u << 1)) ? 1u : 0u); /* GR_STWHINT_W_DIFF_TMU0 */
@@ -422,6 +441,8 @@ void WINAPI grGlideSetState(const void *state_ptr) {
         s->tmu[t].detail_scale        = ps->tmu[t].detail_scale;
         s->tmu[t].lod_bias            = ps->tmu[t].lod_bias;
         s->tmu[t].detail_max          = ps->tmu[t].detail_max;
+        gc_update_tmu_scales(&g_glide, t);
+        g_glide.tmu_last_hit[t]       = -1;
     }
     g_memcpy(s->fog_table, ps->fog_table, 64u);
     g_glide.fb_dirty = 1u;
@@ -438,6 +459,7 @@ void WINAPI grGlideShamelessPlug(const FxBool on) {
 
 void WINAPI grHints(FxU32 hintType, FxU32 hintMask) {
     if (hintType == 0u) { /* GR_HINT_STWHINT */
+        if (g_glide.st.stw_hint == hintMask) return;
         gv_flush_batch(&g_glide);
         g_glide.st.stw_hint = hintMask;
         g_glide.state_dirty = 1u;
@@ -495,8 +517,10 @@ FxBool WINAPI grSstControl(FxU32 code) {
 }
 
 void WINAPI grSstOrigin(FxI32 origin) {
+    uint32_t org = (origin == G_ORIGIN_LOWER_LEFT) ? G_ORIGIN_LOWER_LEFT : G_ORIGIN_UPPER_LEFT;
+    if (g_glide.st.origin == org) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.origin = (origin == G_ORIGIN_LOWER_LEFT) ? G_ORIGIN_LOWER_LEFT : G_ORIGIN_UPPER_LEFT;
+    g_glide.st.origin = org;
     g_glide.scissor_dirty = 1u;
     g_glide.state_dirty   = 1u;
 }
@@ -554,8 +578,10 @@ void WINAPI grBufferSwap(int swap_interval) {
 }
 
 void WINAPI grRenderBuffer(FxI32 buffer) {
+    uint32_t rb = (buffer == G_BUFFER_FRONTBUFFER) ? G_BUFFER_FRONTBUFFER : G_BUFFER_BACKBUFFER;
+    if (g_glide.st.render_buf == rb) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.render_buf = (buffer == G_BUFFER_FRONTBUFFER) ? G_BUFFER_FRONTBUFFER : G_BUFFER_BACKBUFFER;
+    g_glide.st.render_buf = rb;
     g_glide.fb_dirty = 1u;
     g_glide.state_dirty = 1u;
 }
@@ -627,6 +653,12 @@ void WINAPI grAADrawTriangle(const GrVertex *a, const GrVertex *b, const GrVerte
 /* ---- Render State Configuration ---- */
 
 void WINAPI grAlphaBlendFunction(FxI32 rgb_sf, FxI32 rgb_df, FxI32 alpha_sf, FxI32 alpha_df) {
+    if (g_glide.st.blend_rgb_sf == (uint32_t)rgb_sf &&
+        g_glide.st.blend_rgb_df == (uint32_t)rgb_df &&
+        g_glide.st.blend_a_sf   == (uint32_t)alpha_sf &&
+        g_glide.st.blend_a_df   == (uint32_t)alpha_df) {
+        return;
+    }
     gv_flush_batch(&g_glide);
     g_glide.st.blend_rgb_sf = (uint32_t)rgb_sf;
     g_glide.st.blend_rgb_df = (uint32_t)rgb_df;
@@ -636,28 +668,41 @@ void WINAPI grAlphaBlendFunction(FxI32 rgb_sf, FxI32 rgb_df, FxI32 alpha_sf, FxI
 }
 
 void WINAPI grAlphaCombine(FxI32 function, FxI32 factor, FxI32 local, FxI32 other, FxBool invert) {
+    uint8_t inv = (uint8_t)(invert ? 1u : 0u);
+    if (g_glide.st.ac_func   == (uint32_t)function &&
+        g_glide.st.ac_factor == (uint32_t)factor &&
+        g_glide.st.ac_local  == (uint32_t)local &&
+        g_glide.st.ac_other  == (uint32_t)other &&
+        g_glide.st.ac_invert == inv) {
+        return;
+    }
     gv_flush_batch(&g_glide);
     g_glide.st.ac_func   = (uint32_t)function;
     g_glide.st.ac_factor = (uint32_t)factor;
     g_glide.st.ac_local  = (uint32_t)local;
     g_glide.st.ac_other  = (uint32_t)other;
-    g_glide.st.ac_invert = (uint8_t)(invert ? 1u : 0u);
+    g_glide.st.ac_invert = inv;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grAlphaControlsITRGBLighting(FxBool enable) {
+    uint8_t en = (uint8_t)(enable ? 1u : 0u);
+    if (g_glide.st.alpha_controls_itrgb == en) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.alpha_controls_itrgb = (uint8_t)(enable ? 1u : 0u);
+    g_glide.st.alpha_controls_itrgb = en;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grAlphaTestFunction(FxI32 function) {
+    uint32_t fn = (uint32_t)(function & 7);
+    if (g_glide.st.alpha_test_func == fn) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.alpha_test_func = (uint32_t)(function & 7);
+    g_glide.st.alpha_test_func = fn;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grAlphaTestReferenceValue(GrAlpha_t value) {
+    if (g_glide.st.alpha_test_ref == value) return;
     gv_flush_batch(&g_glide);
     g_glide.st.alpha_test_ref = value;
     g_glide.fs_const_dirty = 1u;
@@ -665,19 +710,27 @@ void WINAPI grAlphaTestReferenceValue(GrAlpha_t value) {
 }
 
 void WINAPI grChromakeyMode(FxI32 mode) {
+    uint8_t en = (uint8_t)(mode ? 1u : 0u);
+    if (g_glide.st.chroma_en == en) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.chroma_en = (uint8_t)(mode ? 1u : 0u);
+    g_glide.st.chroma_en = en;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grChromakeyValue(GrColor_t value) {
+    uint32_t ck = gc_color_to_argb(value, g_glide.st.color_format) & 0x00FFFFFFu;
+    if (g_glide.st.chroma_key == ck) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.chroma_key = gc_color_to_argb(value, g_glide.st.color_format) & 0x00FFFFFFu;
+    g_glide.st.chroma_key = ck;
     g_glide.fs_const_dirty = 1u;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grClipWindow(FxU32 minx, FxU32 miny, FxU32 maxx, FxU32 maxy) {
+    if (g_glide.st.clip_minx == minx && g_glide.st.clip_miny == miny &&
+        g_glide.st.clip_maxx == maxx && g_glide.st.clip_maxy == maxy) {
+        return;
+    }
     gv_flush_batch(&g_glide);
     g_glide.st.clip_minx = minx;
     g_glide.st.clip_miny = miny;
@@ -688,33 +741,48 @@ void WINAPI grClipWindow(FxU32 minx, FxU32 miny, FxU32 maxx, FxU32 maxy) {
 }
 
 void WINAPI grColorCombine(FxI32 function, FxI32 factor, FxI32 local, FxI32 other, FxBool invert) {
+    uint8_t inv = (uint8_t)(invert ? 1u : 0u);
+    if (g_glide.st.cc_func     == (uint32_t)function &&
+        g_glide.st.cc_factor   == (uint32_t)factor &&
+        g_glide.st.cc_local    == (uint32_t)local &&
+        g_glide.st.cc_other    == (uint32_t)other &&
+        g_glide.st.cc_invert   == inv &&
+        g_glide.st.delta0_mode == 0u) {
+        return;
+    }
     gv_flush_batch(&g_glide);
     g_glide.st.cc_func   = (uint32_t)function;
     g_glide.st.cc_factor = (uint32_t)factor;
     g_glide.st.cc_local  = (uint32_t)local;
     g_glide.st.cc_other  = (uint32_t)other;
-    g_glide.st.cc_invert = (uint8_t)(invert ? 1u : 0u);
+    g_glide.st.cc_invert = inv;
     g_glide.st.delta0_mode = 0u;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grColorMask(FxBool rgb, FxBool a) {
+    uint8_t mrgb = (uint8_t)(rgb ? 1u : 0u);
+    uint8_t ma   = (uint8_t)(a ? 1u : 0u);
+    if (g_glide.st.color_mask_rgb == mrgb && g_glide.st.color_mask_a == ma) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.color_mask_rgb = (uint8_t)(rgb ? 1u : 0u);
-    g_glide.st.color_mask_a   = (uint8_t)(a ? 1u : 0u);
+    g_glide.st.color_mask_rgb = mrgb;
+    g_glide.st.color_mask_a   = ma;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grCullMode(FxI32 mode) {
+    if (g_glide.st.cull_mode == (uint32_t)mode) return;
     gv_flush_batch(&g_glide);
     g_glide.st.cull_mode = (uint32_t)mode;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grConstantColorValue(GrColor_t value) {
+    uint32_t argb = gc_color_to_argb(value, g_glide.st.color_format);
+    if (g_glide.st.constant_color == argb && g_glide.st.constant_color_raw == value) return;
     gv_flush_batch(&g_glide);
     g_glide.st.constant_color_raw = value;
-    g_glide.st.constant_color = gc_color_to_argb(value, g_glide.st.color_format);
+    g_glide.st.constant_color = argb;
     g_glide.fs_const_dirty = 1u;
     g_glide.state_dirty = 1u;
 }
@@ -727,6 +795,7 @@ void WINAPI grConstantColorValue4(float a, float r, float g, float b) {
     if (ig < 0) ig = 0; else if (ig > 255) ig = 255;
     if (ib < 0) ib = 0; else if (ib > 255) ib = 255;
     argb = ((uint32_t)ia << 24) | ((uint32_t)ir << 16) | ((uint32_t)ig << 8) | (uint32_t)ib;
+    if (g_glide.st.constant_color == argb) return;
     gv_flush_batch(&g_glide);
     g_glide.st.constant_color = argb;
     g_glide.fs_const_dirty = 1u;
@@ -734,6 +803,7 @@ void WINAPI grConstantColorValue4(float a, float r, float g, float b) {
 }
 
 void WINAPI grDepthBiasLevel(FxI16 level) {
+    if (g_glide.st.depth_bias == (int32_t)level) return;
     gv_flush_batch(&g_glide);
     g_glide.st.depth_bias = (int32_t)level;
     g_glide.fs_const_dirty = 1u;
@@ -741,20 +811,25 @@ void WINAPI grDepthBiasLevel(FxI16 level) {
 }
 
 void WINAPI grDepthBufferFunction(FxI32 function) {
+    uint32_t fn = (uint32_t)(function & 7);
+    if (g_glide.st.depth_func == fn) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.depth_func = (uint32_t)(function & 7);
+    g_glide.st.depth_func = fn;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grDepthBufferMode(FxI32 mode) {
+    if (g_glide.st.depth_mode == (uint32_t)mode) return;
     gv_flush_batch(&g_glide);
     g_glide.st.depth_mode = (uint32_t)mode;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grDepthMask(FxBool mask) {
+    uint8_t m = (uint8_t)(mask ? 1u : 0u);
+    if (g_glide.st.depth_mask == m) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.depth_mask = (uint8_t)(mask ? 1u : 0u);
+    g_glide.st.depth_mask = m;
     g_glide.state_dirty = 1u;
 }
 
@@ -772,19 +847,23 @@ void WINAPI grDisableAllEffects(void) {
 }
 
 void WINAPI grDitherMode(FxI32 mode) {
+    if (g_glide.st.dither_mode == (uint32_t)mode) return;
     gv_flush_batch(&g_glide);
     g_glide.st.dither_mode = (uint32_t)mode;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grFogColorValue(GrColor_t fogcolor) {
+    uint32_t fc = gc_color_to_argb(fogcolor, g_glide.st.color_format) & 0x00FFFFFFu;
+    if (g_glide.st.fog_color == fc) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.fog_color = gc_color_to_argb(fogcolor, g_glide.st.color_format) & 0x00FFFFFFu;
+    g_glide.st.fog_color = fc;
     g_glide.fs_const_dirty = 1u;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grFogMode(FxI32 mode) {
+    if (g_glide.st.fog_mode == (uint32_t)mode) return;
     gv_flush_batch(&g_glide);
     /* Glide 2.x fog enum values match canonical G_FOG_* directly (0=DIS,1=ALPHA,2=TABLE_W,3=Z,0x100=MULT2,0x200=ADD2) */
     g_glide.st.fog_mode = (uint32_t)mode;
@@ -792,7 +871,12 @@ void WINAPI grFogMode(FxI32 mode) {
 }
 
 void WINAPI grFogTable(const GrFog_t ft[]) {
+    uint32_t i, diff = 0u;
     if (!ft) return;
+    for (i = 0u; i < GLIDE_FOG_TABLE_SIZE; i++) {
+        if (g_glide.st.fog_table[i] != ft[i]) { diff = 1u; break; }
+    }
+    if (!diff) return;
     gv_flush_batch(&g_glide);
     g_memcpy(g_glide.st.fog_table, ft, GLIDE_FOG_TABLE_SIZE);
     g_glide.fog_table_dirty = 1u;
@@ -824,10 +908,12 @@ FxU32 WINAPI grTexMinAddress(FxI32 tmu) { (void)tmu; return 0u; }
 FxU32 WINAPI grTexMaxAddress(FxI32 tmu) { (void)tmu; return GLIDE_TMU_MEM_BYTES - 8u; }
 
 void WINAPI grTexNCCTable(FxI32 tmu, FxU32 table) {
+    uint8_t sel = (uint8_t)(table & 1u);
     if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    if (g_glide.st.tmu[tmu].ncc_select == sel) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.tmu[tmu].ncc_select = (uint8_t)(table & 1u);
-    g_glide.tmu_table_gen[tmu]++;
+    g_glide.st.tmu[tmu].ncc_select = sel;
+    g_glide.tmu_last_hit[tmu] = -1;
     g_glide.state_dirty = 1u;
 }
 
@@ -840,6 +926,10 @@ void WINAPI grTexSource(FxI32 tmu, FxU32 startAddress, FxU32 evenOdd, GrTexInfo 
 
 void WINAPI grTexClampMode(FxI32 tmu, FxI32 s_clamp, FxI32 t_clamp) {
     if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    if (g_glide.st.tmu[tmu].s_clamp == (uint32_t)s_clamp &&
+        g_glide.st.tmu[tmu].t_clamp == (uint32_t)t_clamp) {
+        return;
+    }
     gv_flush_batch(&g_glide);
     g_glide.st.tmu[tmu].s_clamp = (uint32_t)s_clamp;
     g_glide.st.tmu[tmu].t_clamp = (uint32_t)t_clamp;
@@ -849,14 +939,24 @@ void WINAPI grTexClampMode(FxI32 tmu, FxI32 s_clamp, FxI32 t_clamp) {
 void WINAPI grTexCombine(FxI32 tmu, FxI32 rgb_func, FxI32 rgb_factor,
                          FxI32 alpha_func, FxI32 alpha_factor,
                          FxBool rgb_invert, FxBool alpha_invert) {
+    uint8_t rinv = (uint8_t)(rgb_invert ? 1u : 0u);
+    uint8_t ainv = (uint8_t)(alpha_invert ? 1u : 0u);
     if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    if (g_glide.st.tmu[tmu].rgb_func     == (uint32_t)rgb_func &&
+        g_glide.st.tmu[tmu].rgb_factor   == (uint32_t)rgb_factor &&
+        g_glide.st.tmu[tmu].alpha_func   == (uint32_t)alpha_func &&
+        g_glide.st.tmu[tmu].alpha_factor == (uint32_t)alpha_factor &&
+        g_glide.st.tmu[tmu].rgb_invert   == rinv &&
+        g_glide.st.tmu[tmu].alpha_invert == ainv) {
+        return;
+    }
     gv_flush_batch(&g_glide);
     g_glide.st.tmu[tmu].rgb_func     = (uint32_t)rgb_func;
     g_glide.st.tmu[tmu].rgb_factor   = (uint32_t)rgb_factor;
     g_glide.st.tmu[tmu].alpha_func   = (uint32_t)alpha_func;
     g_glide.st.tmu[tmu].alpha_factor = (uint32_t)alpha_factor;
-    g_glide.st.tmu[tmu].rgb_invert   = (uint8_t)(rgb_invert ? 1u : 0u);
-    g_glide.st.tmu[tmu].alpha_invert = (uint8_t)(alpha_invert ? 1u : 0u);
+    g_glide.st.tmu[tmu].rgb_invert   = rinv;
+    g_glide.st.tmu[tmu].alpha_invert = ainv;
     g_glide.state_dirty = 1u;
 }
 
@@ -915,6 +1015,11 @@ void WINAPI grTexCombineFunction(FxI32 tmu, FxI32 fnc) {
 
 void WINAPI grTexDetailControl(FxI32 tmu, int lod_bias, FxU8 detail_scale, float detail_max) {
     if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    if (g_glide.st.tmu[tmu].detail_bias  == lod_bias &&
+        g_glide.st.tmu[tmu].detail_scale == detail_scale &&
+        g_f2u(g_glide.st.tmu[tmu].detail_max) == g_f2u(detail_max)) {
+        return;
+    }
     gv_flush_batch(&g_glide);
     g_glide.st.tmu[tmu].detail_bias  = lod_bias;
     g_glide.st.tmu[tmu].detail_scale = detail_scale;
@@ -925,6 +1030,10 @@ void WINAPI grTexDetailControl(FxI32 tmu, int lod_bias, FxU8 detail_scale, float
 
 void WINAPI grTexFilterMode(FxI32 tmu, FxI32 minfilter, FxI32 magfilter) {
     if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    if (g_glide.st.tmu[tmu].min_filter == (uint32_t)minfilter &&
+        g_glide.st.tmu[tmu].mag_filter == (uint32_t)magfilter) {
+        return;
+    }
     gv_flush_batch(&g_glide);
     g_glide.st.tmu[tmu].min_filter = (uint32_t)minfilter;
     g_glide.st.tmu[tmu].mag_filter = (uint32_t)magfilter;
@@ -933,16 +1042,22 @@ void WINAPI grTexFilterMode(FxI32 tmu, FxI32 minfilter, FxI32 magfilter) {
 
 void WINAPI grTexLodBiasValue(FxI32 tmu, float bias) {
     if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    if (g_f2u(g_glide.st.tmu[tmu].lod_bias) == g_f2u(bias)) return;
     gv_flush_batch(&g_glide);
     g_glide.st.tmu[tmu].lod_bias = bias;
     g_glide.state_dirty = 1u;
 }
 
 void WINAPI grTexMipMapMode(FxI32 tmu, FxI32 mode, FxBool lodBlend) {
+    uint8_t lb = (uint8_t)(lodBlend ? 1u : 0u);
     if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    if (g_glide.st.tmu[tmu].mipmap_mode == (uint32_t)mode &&
+        g_glide.st.tmu[tmu].lod_blend   == lb) {
+        return;
+    }
     gv_flush_batch(&g_glide);
     g_glide.st.tmu[tmu].mipmap_mode = (uint32_t)mode;
-    g_glide.st.tmu[tmu].lod_blend   = (uint8_t)(lodBlend ? 1u : 0u);
+    g_glide.st.tmu[tmu].lod_blend   = lb;
     g_glide.state_dirty = 1u;
 }
 
@@ -985,17 +1100,30 @@ void WINAPI ConvertAndDownloadRle(FxI32 tmu, FxU32 startAddress, FxI32 thisLod,
 }
 
 void WINAPI grTexDownloadTable(FxI32 tmu, FxU32 type, void *data) {
-    gc_tex_download_table((uint32_t)tmu, type, data, 0, 255);
+    uint32_t t;
+    if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    /* Real 3dfx Voodoo2 Glide 2.x broadcasts palette and NCC tables to all TMUs
+     * (single global palette model relied on by Unreal Engine 1 / UT99 GlideDrv). */
+    for (t = 0u; t < GLIDE_NUM_TMUS; t++) {
+        gc_tex_download_table(t, type, data, 0, 255);
+    }
 }
 
 void WINAPI grTexDownloadTablePartial(FxI32 tmu, FxU32 type, void *data, int start, int end) {
-    gc_tex_download_table((uint32_t)tmu, type, data, start, end);
+    uint32_t t;
+    if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    for (t = 0u; t < GLIDE_NUM_TMUS; t++) {
+        gc_tex_download_table(t, type, data, start, end);
+    }
 }
 
 void WINAPI grTexMultibase(FxI32 tmu, FxBool enable) {
+    uint8_t en = (uint8_t)(enable ? 1u : 0u);
     if (tmu < 0 || tmu >= (FxI32)GLIDE_NUM_TMUS) return;
+    if (g_glide.st.tmu[tmu].multibase_en == en) return;
     gv_flush_batch(&g_glide);
-    g_glide.st.tmu[tmu].multibase_en = (uint8_t)(enable ? 1u : 0u);
+    g_glide.st.tmu[tmu].multibase_en = en;
+    g_glide.tmu_last_hit[tmu] = -1;
     g_glide.state_dirty = 1u;
 }
 
@@ -1135,7 +1263,11 @@ void WINAPI guColorCombineFunction(FxI32 fnc) {
     default:
         break;
     }
-    g_glide.st.delta0_mode = d0;
+    if (g_glide.st.delta0_mode != d0) {
+        gv_flush_batch(&g_glide);
+        g_glide.st.delta0_mode = d0;
+        g_glide.state_dirty = 1u;
+    }
 }
 
 float WINAPI guFogTableIndexToW(int i)                          { return gc_fog_index_to_w(i); }
@@ -1345,9 +1477,12 @@ void WINAPI guTexDownloadMipMap(GrMipMapId_t mmid, const void *src, const g_ncc_
     if (mmid >= GLIDE_MAX_MIPMAPS || !g_glide.mm_slots[mmid].valid) return;
     sl = &g_glide.mm_slots[mmid];
     if (table) {
+        uint32_t t;
         sl->ncc = *table;
         sl->has_ncc = 1u;
-        gc_tex_download_table(sl->tmu, G_TEXTABLE_NCC0, table, 0, 0);
+        for (t = 0u; t < GLIDE_NUM_TMUS; t++) {
+            gc_tex_download_table(t, G_TEXTABLE_NCC0, table, 0, 0);
+        }
     }
     gc_tex_download_mipmap(sl->tmu, sl->addr, sl->even_odd, &sl->desc, src);
 }
@@ -1375,6 +1510,11 @@ void WINAPI guTexSource(GrMipMapId_t id) {
     grTexFilterMode(sl->tmu, (FxI32)sl->min_f, (FxI32)sl->mag_f);
     grTexMipMapMode(sl->tmu, (FxI32)sl->mm_mode, sl->trilinear ? FXTRUE : FXFALSE);
     grTexLodBiasValue(sl->tmu, sl->lod_bias);
-    if (sl->has_ncc) gc_tex_download_table(sl->tmu, G_TEXTABLE_NCC0, &sl->ncc, 0, 0);
+    if (sl->has_ncc) {
+        uint32_t t;
+        for (t = 0u; t < GLIDE_NUM_TMUS; t++) {
+            gc_tex_download_table(t, G_TEXTABLE_NCC0, &sl->ncc, 0, 0);
+        }
+    }
     gc_tex_source(sl->tmu, sl->addr, sl->even_odd, &sl->desc);
 }
