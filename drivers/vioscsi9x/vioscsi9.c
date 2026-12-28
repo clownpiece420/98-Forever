@@ -52,7 +52,8 @@ typedef struct {
     virtio_scsi_cmd_req_t  req;
     uint8_t                pad1[13]; /* align resp to offset 64 */
     virtio_scsi_cmd_resp_t resp;
-    uint8_t                pad2[256 - 64 - sizeof(virtio_scsi_cmd_resp_t)];
+    uint8_t                scratch[16]; /* internal READ CAPACITY (10) DMA buffer */
+    uint8_t                pad2[256 - 64 - sizeof(virtio_scsi_cmd_resp_t) - 16];
 } vioscsi_dma_slot_t;
 
 typedef struct {
@@ -95,7 +96,8 @@ typedef struct {
     uint32_t            dma_phys;
     uint64_t            tag;
     uint8_t             in_use;
-    uint8_t             is_flush; /* Synthetic SYNCHRONIZE CACHE for SRB_FUNCTION_FLUSH/SHUTDOWN */
+    uint8_t             is_flush;   /* Synthetic SYNCHRONIZE CACHE for SRB_FUNCTION_FLUSH/SHUTDOWN */
+    uint8_t             is_readcap; /* Synthetic READ CAPACITY (10) prefix to sync QEMU scsi-cd max_lba */
     uint8_t             orig_op;
 } cmd_slot_t;
 
@@ -121,6 +123,8 @@ typedef struct {
     uint32_t             ctrl_dma_phys;
 
     uint8_t              target_is_disk[MAX_TARGETS];
+    uint8_t              target_is_cdrom[MAX_TARGETS];
+    uint8_t              cdrom_need_readcap[MAX_TARGETS];
     uint32_t             inflight_count;
     uint32_t             cmd_counter;
     uint8_t              initialized;
@@ -496,13 +500,14 @@ static BOOLEAN vioscsi_init_hw(vioscsi_ext_t *ext)
 
     /* 6. Set up 31 request command DMA slots + 1 control TMF slot */
     for (i = 0; i < MAX_CMD_SLOTS; i++) {
-        ext->slots[i].srb      = NULL;
-        ext->slots[i].in_use   = 0;
-        ext->slots[i].is_flush = 0;
-        ext->slots[i].orig_op  = 0;
-        ext->slots[i].tag      = 0;
-        ext->slots[i].dma      = (vioscsi_dma_slot_t *)(ext->dma_base_virt + offset + i * 256U);
-        ext->slots[i].dma_phys = ext->dma_base_phys + offset + i * 256U;
+        ext->slots[i].srb        = NULL;
+        ext->slots[i].in_use     = 0;
+        ext->slots[i].is_flush   = 0;
+        ext->slots[i].is_readcap = 0;
+        ext->slots[i].orig_op    = 0;
+        ext->slots[i].tag        = 0;
+        ext->slots[i].dma        = (vioscsi_dma_slot_t *)(ext->dma_base_virt + offset + i * 256U);
+        ext->slots[i].dma_phys   = ext->dma_base_phys + offset + i * 256U;
     }
     ext->ctrl_dma      = (vioscsi_ctrl_slot_t *)(ext->dma_base_virt + offset + MAX_CMD_SLOTS * 256U);
     ext->ctrl_dma_phys = ext->dma_base_phys + offset + MAX_CMD_SLOTS * 256U;
@@ -608,6 +613,10 @@ static uint8_t vioscsi_send_tmf(vioscsi_ext_t *ext, uint32_t subtype,
     return result;
 }
 
+/* Forward declaration for synthetic READ CAPACITY (10) -> original SRB chaining */
+static BOOLEAN vioscsi_submit_cmd(vioscsi_ext_t *ext, PSCSI_REQUEST_BLOCK Srb,
+                                  BOOLEAN is_flush, BOOLEAN skip_readcap);
+
 /* -------------------------------------------------------------------------
  * Request Queue Completion Drainer (shared by HwInterrupt, TMF, HwAdapterState)
  * ------------------------------------------------------------------------- */
@@ -638,13 +647,83 @@ static uint32_t vioscsi_drain_requestq(vioscsi_ext_t *ext, BOOLEAN notify_scsipo
             cmd_slot_t *slot = &ext->slots[slot_idx];
             PSCSI_REQUEST_BLOCK srb = slot->srb;
             virtio_scsi_cmd_resp_t *resp = &slot->dma->resp;
-            uint8_t is_flush = slot->is_flush;
+            uint8_t is_flush   = slot->is_flush;
+            uint8_t is_readcap = slot->is_readcap;
             uint8_t path = srb->PathId;
             uint8_t tgt  = srb->TargetId;
             uint8_t lun  = srb->Lun;
 
             if (ext->inflight_count > 0) {
                 ext->inflight_count--;
+            }
+
+            if (is_readcap) {
+                /* Internal READ CAPACITY (10) finished: QEMU scsi-cd has now updated s->qdev.max_lba! */
+                uint8_t forward_ua = 0;
+                if (resp->response == VIRTIO_SCSI_S_OK && resp->status == SCSISTAT_GOOD) {
+                    if (tgt < MAX_TARGETS) {
+                        uint8_t *rc = slot->dma->scratch;
+                        uint32_t max_lba = ((uint32_t)rc[0] << 24) | ((uint32_t)rc[1] << 16) |
+                                           ((uint32_t)rc[2] << 8)  | (uint32_t)rc[3];
+                        uint32_t blk_sz  = ((uint32_t)rc[4] << 24) | ((uint32_t)rc[5] << 16) |
+                                           ((uint32_t)rc[6] << 8)  | (uint32_t)rc[7];
+                        ext->cdrom_need_readcap[tgt] = 0;
+                        dbg_puts("[vioscsi9] CDROM T=");
+                        dbg_hex8(tgt);
+                        dbg_puts(" synced max_lba=0x");
+                        dbg_hex32(max_lba);
+                        dbg_puts(" blk=0x");
+                        dbg_hex32(blk_sz);
+                        dbg_puts("\r\n");
+                    }
+                } else if (resp->response == VIRTIO_SCSI_S_OK &&
+                           resp->status == SCSISTAT_CHECK_CONDITION &&
+                           resp->sense_len >= 3 &&
+                           (resp->sense[2] & 0x0F) == 0x06) {
+                    /* Mid-swap UNIT ATTENTION: never swallow UA — forward straight to guest SRB! */
+                    if (tgt < MAX_TARGETS) {
+                        ext->cdrom_need_readcap[tgt] = 1;
+                    }
+                    srb->ScsiStatus = resp->status;
+                    srb->DataTransferLength = 0;
+                    srb->SrbStatus = SRB_STATUS_ERROR;
+                    if (!(srb->SrbFlags & SRB_FLAGS_DISABLE_AUTOSENSE) &&
+                        srb->SenseInfoBuffer && srb->SenseInfoBufferLength > 0) {
+                        uint32_t slen = resp->sense_len;
+                        if (slen > VIRTIO_SCSI_SENSE_SIZE) slen = VIRTIO_SCSI_SENSE_SIZE;
+                        if (slen > srb->SenseInfoBufferLength) slen = srb->SenseInfoBufferLength;
+                        copy_mem(srb->SenseInfoBuffer, resp->sense, slen);
+                        srb->SenseInfoBufferLength = (UCHAR)slen;
+                        srb->SrbStatus |= SRB_STATUS_AUTOSENSE_VALID;
+                    }
+                    forward_ua = 1;
+                } else if (resp->response == VIRTIO_SCSI_S_ABORTED ||
+                           resp->response == VIRTIO_SCSI_S_RESET) {
+                    srb->SrbStatus = (resp->response == VIRTIO_SCSI_S_ABORTED)
+                                   ? SRB_STATUS_ABORTED : SRB_STATUS_BUS_RESET;
+                    forward_ua = 1;
+                }
+
+                slot->srb        = NULL;
+                slot->in_use     = 0;
+                slot->is_flush   = 0;
+                slot->is_readcap = 0;
+                slot->tag        = 0;
+                completed++;
+
+                if (notify_scsiport) {
+                    if (forward_ua) {
+                        ScsiPortNotification(RequestComplete, ext, srb);
+                        if (ext->inflight_count < MAX_CMD_SLOTS && vq->num_free >= VQ_RESUME_HEADROOM) {
+                            ext->queue_paused = 0;
+                            ScsiPortNotification(NextLuRequest, ext, path, tgt, lun);
+                        }
+                    } else {
+                        /* Now execute the real guest SRB (READ TOC / READ) without another prefix! */
+                        vioscsi_submit_cmd(ext, srb, FALSE, TRUE);
+                    }
+                }
+                continue;
             }
 
             if (is_flush) {
@@ -670,13 +749,18 @@ static uint32_t vioscsi_drain_requestq(vioscsi_ext_t *ext, BOOLEAN notify_scsipo
                         srb->SrbStatus = SRB_STATUS_SUCCESS;
                     }
 
-                    /* Record Direct-Access Disk targets from INQUIRY (PDT == 0x00) */
+                    /* Record Disk (PDT 0x00) and CD-ROM (PDT 0x05) targets from INQUIRY */
                     if (slot->orig_op == 0x12 && lun == 0 && tgt < MAX_TARGETS &&
                         srb->DataBuffer && srb->DataTransferLength >= 1) {
                         uint8_t pdt = ((uint8_t *)srb->DataBuffer)[0] & 0x1F;
                         if (pdt == 0x00) {
                             ext->target_is_disk[tgt] = 1;
+                        } else if (pdt == 0x05) {
+                            ext->target_is_cdrom[tgt] = 1;
+                            ext->cdrom_need_readcap[tgt] = 1;
                         }
+                    } else if (slot->orig_op == 0x25 && tgt < MAX_TARGETS) {
+                        ext->cdrom_need_readcap[tgt] = 0;
                     }
                 } else {
                     srb->SrbStatus = SRB_STATUS_ERROR;
@@ -694,6 +778,14 @@ static uint32_t vioscsi_drain_requestq(vioscsi_ext_t *ext, BOOLEAN notify_scsipo
                         copy_mem(srb->SenseInfoBuffer, resp->sense, slen);
                         srb->SenseInfoBufferLength = (UCHAR)slen;
                         srb->SrbStatus |= SRB_STATUS_AUTOSENSE_VALID;
+                    }
+                    /* Any UNIT ATTENTION or NOT READY on a CD-ROM means media may have changed:
+                     * schedule a READ CAPACITY (10) prefix before the next READ TOC / READ! */
+                    if (tgt < MAX_TARGETS && ext->target_is_cdrom[tgt] && resp->sense_len >= 3) {
+                        uint8_t sk = resp->sense[2] & 0x0F;
+                        if (sk == 0x06 || sk == 0x02) {
+                            ext->cdrom_need_readcap[tgt] = 1;
+                        }
                     }
                     /* Log non-Unit-Attention CHECK CONDITIONs (rate-limited) */
                     if (ext->cmd_counter > 16 && ext->stat_err_logs < 24) {
@@ -751,10 +843,11 @@ static uint32_t vioscsi_drain_requestq(vioscsi_ext_t *ext, BOOLEAN notify_scsipo
                 dbg_puts("\r\n");
             }
 
-            slot->srb      = NULL;
-            slot->in_use   = 0;
-            slot->is_flush = 0;
-            slot->tag      = 0;
+            slot->srb        = NULL;
+            slot->in_use     = 0;
+            slot->is_flush   = 0;
+            slot->is_readcap = 0;
+            slot->tag        = 0;
             completed++;
 
             if (notify_scsiport) {
@@ -1054,10 +1147,16 @@ static BOOLEAN NTAPI HwResetBus(PVOID HwDeviceExtension, ULONG PathId)
 
     /* 2. Clear driver slot tracking before completing requests back to ScsiPort */
     for (i = 0; i < MAX_CMD_SLOTS; i++) {
-        ext->slots[i].srb      = NULL;
-        ext->slots[i].in_use   = 0;
-        ext->slots[i].is_flush = 0;
-        ext->slots[i].tag      = 0;
+        ext->slots[i].srb        = NULL;
+        ext->slots[i].in_use     = 0;
+        ext->slots[i].is_flush   = 0;
+        ext->slots[i].is_readcap = 0;
+        ext->slots[i].tag        = 0;
+    }
+    for (i = 0; i < MAX_TARGETS; i++) {
+        if (ext->target_is_cdrom[i]) {
+            ext->cdrom_need_readcap[i] = 1;
+        }
     }
     ext->inflight_count = 0;
     ext->queue_paused   = 0;
@@ -1158,14 +1257,17 @@ static BOOLEAN NTAPI HwAdapterState(
     return TRUE;
 }
 
-/* Submit a single SCSI command (either normal EXECUTE_SCSI or synthetic SYNCHRONIZE CACHE) */
-static BOOLEAN vioscsi_submit_cmd(vioscsi_ext_t *ext, PSCSI_REQUEST_BLOCK Srb, BOOLEAN is_flush)
+/* Submit a single SCSI command (either normal EXECUTE_SCSI, synthetic SYNCHRONIZE CACHE,
+ * or synthetic READ CAPACITY (10) prefix to keep QEMU scsi-cd max_lba synced after hot-insert) */
+static BOOLEAN vioscsi_submit_cmd(vioscsi_ext_t *ext, PSCSI_REQUEST_BLOCK Srb,
+                                  BOOLEAN is_flush, BOOLEAN skip_readcap)
 {
     virtqueue_t *vq = &ext->vq[VIRTIO_SCSI_VQ_REQUEST];
     int slot_idx = -1;
     int i;
     cmd_slot_t *slot;
     uint8_t is_data_in = 0, is_data_out = 0;
+    uint8_t do_readcap = 0;
     uint32_t sg_addrs[MAX_DATA_SG];
     uint32_t sg_lens[MAX_DATA_SG];
     uint32_t sg_count = 0;
@@ -1173,6 +1275,19 @@ static BOOLEAN vioscsi_submit_cmd(vioscsi_ext_t *ext, PSCSI_REQUEST_BLOCK Srb, B
     int16_t head_desc, prev_desc, cur_desc;
     uint32_t req_phys, resp_phys;
     uint8_t cdb0 = is_flush ? 0x35 : Srb->Cdb[0];
+
+    /* QEMU scsi-cd only updates s->qdev.max_lba on READ CAPACITY (10), whereas Win98SE
+     * CDFS/CDVSD issues READ TOC (0x43) + READ(12) (0xA8) after hot-insert without ever
+     * issuing READ CAPACITY (0x25) — causing LBA 16 to fail with 05/21/00 ("Audio CD")!
+     * Prepend an async internal READ CAPACITY (10) before READ TOC or first READ after media change. */
+    if (!is_flush && !skip_readcap && Srb->TargetId < MAX_TARGETS &&
+        ext->target_is_cdrom[Srb->TargetId]) {
+        if (cdb0 == 0x43 ||
+            (ext->cdrom_need_readcap[Srb->TargetId] &&
+             (cdb0 == 0x08 || cdb0 == 0x28 || cdb0 == 0xA8 || cdb0 == 0xBE))) {
+            do_readcap = 1;
+        }
+    }
 
     /* Allocate a free command slot */
     for (i = 0; i < MAX_CMD_SLOTS; i++) {
@@ -1186,6 +1301,72 @@ static BOOLEAN vioscsi_submit_cmd(vioscsi_ext_t *ext, PSCSI_REQUEST_BLOCK Srb, B
         ext->queue_paused = 1;
         Srb->SrbStatus = SRB_STATUS_BUSY;
         ScsiPortNotification(RequestComplete, ext, Srb);
+        return TRUE;
+    }
+
+    if (do_readcap) {
+        slot = &ext->slots[slot_idx];
+        need_descs = 3; /* req + resp + 8-byte scratch */
+        if (vq->num_free < need_descs) {
+            ext->stat_busy++;
+            ext->queue_paused = 1;
+            Srb->SrbStatus = SRB_STATUS_BUSY;
+            ScsiPortNotification(RequestComplete, ext, Srb);
+            return TRUE;
+        }
+
+        slot->in_use     = 1;
+        slot->is_flush   = 0;
+        slot->is_readcap = 1;
+        slot->orig_op    = 0x25;
+        slot->srb        = Srb;
+        slot->tag        = (uint64_t)(++ext->cmd_counter);
+
+        zero_mem(slot->dma, sizeof(vioscsi_dma_slot_t));
+        slot->dma->req.lun[0]    = 1;
+        slot->dma->req.lun[1]    = Srb->TargetId;
+        slot->dma->req.lun[2]    = (uint8_t)(((Srb->Lun >> 8) & 0x3F) | 0x40);
+        slot->dma->req.lun[3]    = (uint8_t)(Srb->Lun & 0xFF);
+        slot->dma->req.tag       = slot->tag;
+        slot->dma->req.task_attr = VIRTIO_SCSI_S_SIMPLE;
+        slot->dma->req.cdb[0]    = 0x25; /* READ CAPACITY (10) */
+
+        req_phys  = slot->dma_phys + (uint32_t)offsetof(vioscsi_dma_slot_t, req);
+        resp_phys = slot->dma_phys + (uint32_t)offsetof(vioscsi_dma_slot_t, resp);
+
+        head_desc = vq_alloc_desc(vq);
+        vq->desc[head_desc].addr  = (uint64_t)req_phys;
+        vq->desc[head_desc].len   = sizeof(virtio_scsi_cmd_req_t);
+        vq->desc[head_desc].flags = VRING_DESC_F_NEXT;
+
+        prev_desc = vq_alloc_desc(vq);
+        vq->desc[head_desc].next  = (uint16_t)prev_desc;
+        vq->desc[prev_desc].addr  = (uint64_t)resp_phys;
+        vq->desc[prev_desc].len   = sizeof(virtio_scsi_cmd_resp_t);
+        vq->desc[prev_desc].flags = VRING_DESC_F_WRITE | VRING_DESC_F_NEXT;
+
+        cur_desc = vq_alloc_desc(vq);
+        vq->desc[prev_desc].next = (uint16_t)cur_desc;
+        vq->desc[cur_desc].addr  = (uint64_t)(slot->dma_phys + (uint32_t)offsetof(vioscsi_dma_slot_t, scratch));
+        vq->desc[cur_desc].len   = 8;
+        vq->desc[cur_desc].flags = VRING_DESC_F_WRITE;
+        vq->desc[cur_desc].next  = 0;
+
+        vq->desc_to_slot[head_desc] = (int16_t)slot_idx;
+        ext->inflight_count++;
+        if (ext->inflight_count > ext->stat_max_depth) {
+            ext->stat_max_depth = ext->inflight_count;
+        }
+
+        {
+            uint16_t aidx = vq->avail->idx;
+            vq->avail->ring[aidx & (vq->qsize - 1)] = (uint16_t)head_desc;
+            mb();
+            vq->avail->idx = (uint16_t)(aidx + 1);
+            mb();
+            vio_w16(ext, VIRTIO_PCI_QUEUE_NOTIFY, VIRTIO_SCSI_VQ_REQUEST);
+        }
+        /* Hold off NextRequest/NextLuRequest until READ CAPACITY completes so guest READs stay ordered behind it */
         return TRUE;
     }
 
@@ -1282,9 +1463,10 @@ static BOOLEAN vioscsi_submit_cmd(vioscsi_ext_t *ext, PSCSI_REQUEST_BLOCK Srb, B
 
     /* Populate command slot & VirtIO-SCSI request header */
     slot = &ext->slots[slot_idx];
-    slot->in_use   = 1;
-    slot->is_flush = is_flush ? 1 : 0;
-    slot->orig_op  = cdb0;
+    slot->in_use     = 1;
+    slot->is_flush   = is_flush ? 1 : 0;
+    slot->is_readcap = 0;
+    slot->orig_op    = cdb0;
     slot->srb      = Srb;
     slot->tag      = (uint64_t)(++ext->cmd_counter);
 
@@ -1435,7 +1617,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             ScsiPortNotification(NextRequest, ext, NULL);
             return TRUE;
         }
-        return vioscsi_submit_cmd(ext, Srb, FALSE);
+        return vioscsi_submit_cmd(ext, Srb, FALSE, FALSE);
 
     case SRB_FUNCTION_FLUSH:
     case SRB_FUNCTION_SHUTDOWN:
@@ -1451,7 +1633,7 @@ static BOOLEAN NTAPI HwStartIo(PVOID HwDeviceExtension, PSCSI_REQUEST_BLOCK Srb)
             Srb->TargetId < MAX_TARGETS && ext->target_is_disk[Srb->TargetId] &&
             ext->inflight_count < MAX_CMD_SLOTS &&
             ext->vq[VIRTIO_SCSI_VQ_REQUEST].num_free >= 2) {
-            return vioscsi_submit_cmd(ext, Srb, TRUE);
+            return vioscsi_submit_cmd(ext, Srb, TRUE, TRUE);
         }
         Srb->SrbStatus = SRB_STATUS_SUCCESS;
         ScsiPortNotification(RequestComplete, ext, Srb);
@@ -1568,7 +1750,7 @@ ULONG NTAPI DriverEntry(PVOID DriverObject, PVOID Argument2)
     ULONG hw_context = 0;
     ULONG status;
 
-    dbg_puts("\r\n[vioscsi9] v0.2.1 DriverEntry loaded at 0x");
+    dbg_puts("\r\n[vioscsi9] v0.2.2 DriverEntry loaded at 0x");
     dbg_hex32((uint32_t)(uintptr_t)&DriverEntry);
     dbg_puts("\r\n");
 
