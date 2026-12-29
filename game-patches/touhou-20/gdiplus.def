@@ -1,0 +1,12 @@
+LIBRARY gdiplus.dll
+EXPORTS
+    GdipAlloc                   = GdipAlloc@4
+    GdipCloneImage              = GdipCloneImage@8
+    GdipCreateBitmapFromHBITMAP = GdipCreateBitmapFromHBITMAP@12
+    GdipDisposeImage            = GdipDisposeImage@4
+    GdipFree                    = GdipFree@4
+    GdipGetImageEncoders        = GdipGetImageEncoders@12
+    GdipGetImageEncodersSize    = GdipGetImageEncodersSize@8
+    GdipSaveImageToFile         = GdipSaveImageToFile@16
+    GdiplusShutdown             = GdiplusShutdown@4
+    GdiplusStartup              = GdiplusStartup@12

@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""
+Patch Touhou 12 / Touhou 15 PE32 binaries for native Windows 98 SE execution
+without KernelEx:
+  - Backs up untouched original as <exe>.orig (never overwrites existing .orig)
+  - Sets PE OptionalHeader OS/Subsystem versions to 4.0
+  - Clears PE CheckSum (0) so loader accepts modified binary cleanly
+  - Rewrites exact-length 12-char import table DLL names in-place:
+      * d3dx9_40.dll -> d3dx9_31.dll
+      * d3dx9_43.dll -> d3dx9_31.dll
+      * KERNEL32.dll -> th98_k32.dll
+"""
+import os, shutil, struct, sys
+
+REPLACEMENTS = {
+    b"d3dx9_40.dll": b"d3dx9_31.dll",
+    b"d3dx9_43.dll": b"d3dx9_31.dll",
+    b"kernel32.dll": b"th98_k32.dll",
+}
+
+def patch_pe(path):
+    orig = path + ".orig"
+    if not os.path.exists(orig):
+        shutil.copy2(path, orig)
+    with open(orig, "rb") as f:
+        data = bytearray(f.read())
+
+    if data[:2] != b"MZ":
+        raise RuntimeError(f"{path}: not MZ")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe:pe+4] != b"PE\0\0":
+        raise RuntimeError(f"{path}: not PE")
+    _, nsec, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", data, pe + 4)
+    opt = pe + 24
+    magic = struct.unpack_from("<H", data, opt)[0]
+    if magic != 0x10B:
+        raise RuntimeError(f"{path}: not PE32")
+
+    # Patch MajorOS/MinorOS and MajorSubsys/MinorSubsys to 4.0
+    struct.pack_into("<HH", data, opt + 40, 4, 0)
+    struct.pack_into("<HH", data, opt + 48, 4, 0)
+    # Clear CheckSum & modern DllCharacteristics (Win98 ignores/dislikes ASLR/NX)
+    struct.pack_into("<I", data, opt + 64, 0)
+    struct.pack_into("<H", data, opt + 70, 0)
+
+    # Parse sections
+    secs = []
+    so = opt + opt_sz
+    for i in range(nsec):
+        o = so + i * 40
+        vsz, va, rsz, ra = struct.unpack_from("<IIII", data, o + 8)
+        secs.append((va, max(vsz, rsz), ra))
+
+    def r2o(rva):
+        for va, vsz, ra in secs:
+            if va <= rva < va + vsz:
+                return ra + (rva - va)
+        return None
+
+    imp_rva, _ = struct.unpack_from("<II", data, opt + 96 + 8)
+    o = r2o(imp_rva)
+    changed = []
+    while o is not None:
+        ilt, td, fc, name_rva, iat = struct.unpack_from("<IIIII", data, o)
+        if ilt == 0 and name_rva == 0 and iat == 0:
+            break
+        no = r2o(name_rva)
+        end = data.find(b"\0", no)
+        old_name = bytes(data[no:end])
+        key = old_name.lower()
+        if key in REPLACEMENTS:
+            new_name = REPLACEMENTS[key]
+            assert len(new_name) == len(old_name), (old_name, new_name)
+            data[no:end] = new_name
+            changed.append((old_name.decode(), new_name.decode()))
+        o += 20
+
+    with open(path, "wb") as f:
+        f.write(data)
+    print(f"Patched {path}: OS/Subsys=4.0, imports={changed}")
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(f"Usage: {sys.argv[0]} <th12.exe|th15.exe> [custom.exe ...]", file=sys.stderr)
+        sys.exit(1)
+    for p in sys.argv[1:]:
+        patch_pe(p)

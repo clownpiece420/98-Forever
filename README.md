@@ -134,6 +134,7 @@ See [BUILDING.md](BUILDING.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [applian
 - `drivers/vmmous9x/` — Seamless absolute & raw 360° FPS mouse VxD/agent (`vmmous9.vxd`, `vmmous9d.exe`)
 - `drivers/portal98/` — Stage-3 GPU compositor (`win98_compositor.c`), portal XWM (`portal_hostd.c`), Win98 portal/tray/system monitor/setup wizard (`portal98.c`, `tray98.c`, `virtio98.c`), `win98-fuse`, and NVIDIA 550 sync shims
 - `appliance/` — Debian 13 micro-host runtime (`win98-session`, `win98-ctl`, `win98-prepare-disk`), **CIRNO-9 (`⑨-BIOS`)** (`appliance/bios/`), and installer/live ISO builders
+- `game-patches/` — Optional clean-room Win98 SE compatibility shims & PE32 patchers for post-Win98 DX9 games (Touhou 12, 15, 20)
 - `scripts/` — Build, staging, and runtime helper scripts
 - `smoke-test/` — 512-byte x86 boot sector for KVM + VirtIO PCI + Port `0xE9` bring-up
 

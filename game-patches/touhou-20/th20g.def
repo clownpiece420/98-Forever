@@ -1,0 +1,17 @@
+LIBRARY th20g.dll
+EXPORTS
+    CreateFontW           = shim_CreateFontW@56
+    EnumFontFamiliesExW   = shim_EnumFontFamiliesExW@20
+    GetTextExtentPoint32W = shim_GetTextExtentPoint32W@16
+    TextOutW              = shim_TextOutW@20
+
+    CreateCompatibleDC    = GDI32.CreateCompatibleDC
+    CreateDIBSection      = GDI32.CreateDIBSection
+    CreateSolidBrush      = GDI32.CreateSolidBrush
+    DeleteDC              = GDI32.DeleteDC
+    DeleteObject          = GDI32.DeleteObject
+    GetDeviceCaps         = GDI32.GetDeviceCaps
+    GetStockObject        = GDI32.GetStockObject
+    SelectObject          = GDI32.SelectObject
+    SetBkMode             = GDI32.SetBkMode
+    SetTextColor          = GDI32.SetTextColor

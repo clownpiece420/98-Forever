@@ -1,0 +1,7 @@
+LIBRARY th20w.dll
+EXPORTS
+    joyGetDevCapsW  = shim_joyGetDevCapsW@12
+    joyGetPosEx     = WINMM.joyGetPosEx
+    timeBeginPeriod = WINMM.timeBeginPeriod
+    timeEndPeriod   = WINMM.timeEndPeriod
+    timeGetTime     = WINMM.timeGetTime

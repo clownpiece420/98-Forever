@@ -1,0 +1,54 @@
+LIBRARY th20u3.dll
+EXPORTS
+    ; --- Shimmed USER32 *W & XP RawInput APIs (15) ---
+    CreateDialogParamW      = shim_CreateDialogParamW@20
+    CreateWindowExW         = shim_CreateWindowExW@48
+    DefWindowProcW          = shim_DefWindowProcW@16
+    DispatchMessageW        = shim_DispatchMessageW@4
+    EnumDisplaySettingsW    = shim_EnumDisplaySettingsW@12
+    GetRawInputData         = shim_GetRawInputData@20
+    IsDialogMessageW        = shim_IsDialogMessageW@8
+    LoadCursorW             = shim_LoadCursorW@8
+    MessageBoxW             = shim_MessageBoxW@16
+    PeekMessageW            = shim_PeekMessageW@20
+    RegisterClassW          = shim_RegisterClassW@4
+    RegisterRawInputDevices = shim_RegisterRawInputDevices@12
+    SendMessageW            = shim_SendMessageW@16
+    SetWindowLongW          = shim_SetWindowLongW@12
+    SystemParametersInfoW   = shim_SystemParametersInfoW@16
+
+    ; --- Direct PE Export Forwarders to real Win98SE USER32.DLL (34) ---
+    AdjustWindowRectEx      = USER32.AdjustWindowRectEx
+    BeginPaint              = USER32.BeginPaint
+    CheckRadioButton        = USER32.CheckRadioButton
+    DestroyWindow           = USER32.DestroyWindow
+    DialogBoxParamA         = USER32.DialogBoxParamA
+    EnableWindow            = USER32.EnableWindow
+    EndDialog               = USER32.EndDialog
+    EndPaint                = USER32.EndPaint
+    FillRect                = USER32.FillRect
+    GetDC                   = USER32.GetDC
+    GetDlgItem              = USER32.GetDlgItem
+    GetKeyState             = USER32.GetKeyState
+    GetKeyboardState        = USER32.GetKeyboardState
+    GetSystemMetrics        = USER32.GetSystemMetrics
+    GetWindowRect           = USER32.GetWindowRect
+    InvalidateRect          = USER32.InvalidateRect
+    IsDlgButtonChecked      = USER32.IsDlgButtonChecked
+    IsWindow                = USER32.IsWindow
+    KillTimer               = USER32.KillTimer
+    MessageBoxA             = USER32.MessageBoxA
+    MsgWaitForMultipleObjects = USER32.MsgWaitForMultipleObjects
+    PostThreadMessageW      = USER32.PostThreadMessageA
+    ReleaseDC               = USER32.ReleaseDC
+    SendMessageA            = USER32.SendMessageA
+    SetCursor               = USER32.SetCursor
+    SetForegroundWindow     = USER32.SetForegroundWindow
+    SetKeyboardState        = USER32.SetKeyboardState
+    SetTimer                = USER32.SetTimer
+    SetWindowPos            = USER32.SetWindowPos
+    ShowCursor              = USER32.ShowCursor
+    ShowWindow              = USER32.ShowWindow
+    TranslateMessage        = USER32.TranslateMessage
+    UpdateWindow            = USER32.UpdateWindow
+    WINNLSEnableIME         = USER32.WINNLSEnableIME

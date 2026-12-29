@@ -36,6 +36,9 @@ make host-daemons
 # Build guest drivers and pack open-source images/deploy.iso
 make deploy-iso
 
+# Build optional clean-room Win98 SE game compatibility shims (game-patches/)
+make game-patches
+
 # Run syntax & public release hygiene checks
 make check
 

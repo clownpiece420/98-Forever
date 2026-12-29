@@ -1,0 +1,5 @@
+LIBRARY XINPUT1_4.dll
+EXPORTS
+    XInputGetState        = XInputGetState@8        @2
+    XInputSetState        = XInputSetState@8        @3
+    XInputGetCapabilities = XInputGetCapabilities@12 @4
