@@ -20,8 +20,12 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <commctrl.h>
 #include <stdint.h>
 #include "tray_proto.h"
+
+typedef char _chk_tray_sysmon_data_sz[(sizeof(tray_sysmon_data_t) == 196) ? 1 : -1];
+typedef char _chk_tray_proc_info_sz[(sizeof(tray_proc_info_t) == 128) ? 1 : -1];
 
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
@@ -66,8 +70,24 @@
 #define IDC_SM_REFRESH      206
 #define IDC_SM_CLOSE        207
 #define IDC_SM_STATUS       208
+#define IDC_SM_PIN_OFF      209
+#define IDC_SM_PIN_ON       210
+#define IDC_SM_NICE0_ON     211
+#define IDC_SM_NICE0_OFF    212
+#define IDC_SM_GRP_PIN      213
+#define IDC_SM_GRP_NICE     214
 #define TIMER_SYSMON_POLL   10
 #define TIMER_TOAST_EXPIRE  20
+
+#define SM_NUM_COLS         8
+#define SM_COL_PID          0
+#define SM_COL_CPU          1
+#define SM_COL_RAM          2
+#define SM_COL_NICE         3
+#define SM_COL_CPUS         4
+#define SM_COL_PORTAL       5
+#define SM_COL_NAME         6
+#define SM_COL_CMD          7
 
 /* =========================================================================
  * Zero-CRT Utility Helpers
@@ -116,6 +136,63 @@ static void s_cat_u32(char *dst, uint32_t v, size_t cap) {
     char tmp[16];
     u32_to_str(v, tmp);
     s_cat(dst, tmp, cap);
+}
+
+static void i32_to_str(int32_t v, char *out) {
+    if (v < 0) {
+        out[0] = '-';
+        u32_to_str((uint32_t)(-v), out + 1);
+    } else {
+        u32_to_str((uint32_t)v, out);
+    }
+}
+
+static int s_cmp(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static int s_icmp(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + ('a' - 'A'));
+        if (ca != cb) return (int)(unsigned char)ca - (int)(unsigned char)cb;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static void format_cpu_mask(uint32_t mask, char *out, size_t cap) {
+    int c = 0;
+    int first = 1;
+    out[0] = '\0';
+    if (mask == 0u) {
+        s_copy(out, "-", cap);
+        return;
+    }
+    while (c < 32) {
+        if (mask & (1u << c)) {
+            int start = c;
+            while (c + 1 < 32 && (mask & (1u << (c + 1)))) c++;
+            if (!first) s_cat(out, ",", cap);
+            first = 0;
+            s_cat_u32(out, (uint32_t)start, cap);
+            if (c > start + 1) {
+                s_cat(out, "-", cap);
+                s_cat_u32(out, (uint32_t)c, cap);
+            } else if (c == start + 1) {
+                s_cat(out, ",", cap);
+                s_cat_u32(out, (uint32_t)c, cap);
+            }
+        }
+        c++;
+    }
+}
+
+static uint32_t popcount32(uint32_t v) {
+    uint32_t n = 0;
+    while (v) { n += (v & 1u); v >>= 1; }
+    return n;
 }
 
 static void s_cat_pad_left(char *dst, const char *src, size_t width, size_t cap) {
@@ -178,13 +255,20 @@ static tray_wifi_net_t   g_wifi_nets[24];
 static uint8_t           g_wifi_net_cnt = 0;
 
 /* Host System Monitor State */
-static HWND              g_sm_hwnd = NULL;
+static HWND               g_sm_hwnd = NULL;
 static tray_sysmon_data_t g_sm_data;
-static tray_proc_info_t  g_sm_procs[32];
-static uint16_t          g_sm_proc_cnt = 0;
-static uint8_t           g_cpu_hist[HIST_SAMPLES];
-static uint8_t           g_gpu_hist[HIST_SAMPLES];
-static int               g_hist_count = 0;
+static tray_proc_info_t   g_sm_procs[TSYSMON_MAX_PROCS];
+static uint16_t           g_sm_proc_cnt = 0;
+static uint8_t            g_cpu_hist[HIST_SAMPLES];
+static uint8_t            g_gpu_hist[HIST_SAMPLES];
+static int                g_hist_count = 0;
+static int                g_sm_sort_col = SM_COL_CPU;
+static int                g_sm_sort_asc = 0;  /* 0 = descending, 1 = ascending */
+static uint32_t           g_sm_sel_pid = 0;
+static int                g_sm_refreshing = 0;
+static int                g_sm_lv_rows = 0;
+static DWORD              g_sm_sched_hold_until = 0;
+static char               g_sm_cells[TSYSMON_MAX_PROCS][SM_NUM_COLS][76];
 
 /* =========================================================================
  * Socket TX/RX Helpers
@@ -885,10 +969,10 @@ static void sysmon_paint_telemetry(HDC hdc) {
     s_cat(line, g_sm_data.cpu_model[0] ? g_sm_data.cpu_model : "Host CPU", sizeof(line));
     s_cat(line, ")", sizeof(line));
     {
-        RECT tr = { 284, 12, 548, 27 };
+        RECT tr = { 284, 12, 622, 27 };
         DrawTextA(hdc, line, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-    draw_meter_bar(hdc, 284, 28, 264, 14, (int)(g_sm_data.cpu_pct_x10 / 10u), RGB(0, 200, 48));
+    draw_meter_bar(hdc, 284, 28, 338, 14, (int)(g_sm_data.cpu_pct_x10 / 10u), RGB(0, 200, 48));
 
     /* RAM */
     s_copy(line, "Host RAM: ", sizeof(line));
@@ -899,10 +983,10 @@ static void sysmon_paint_telemetry(HDC hdc) {
     s_cat_u32(line, (uint32_t)ram_pct, sizeof(line));
     s_cat(line, "%)", sizeof(line));
     {
-        RECT tr = { 284, 48, 548, 63 };
+        RECT tr = { 284, 48, 622, 63 };
         DrawTextA(hdc, line, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-    draw_meter_bar(hdc, 284, 64, 264, 14, ram_pct, RGB(40, 140, 255));
+    draw_meter_bar(hdc, 284, 64, 338, 14, ram_pct, RGB(40, 140, 255));
 
     /* GPU */
     s_copy(line, "GPU: ", sizeof(line));
@@ -914,10 +998,10 @@ static void sysmon_paint_telemetry(HDC hdc) {
     s_cat(line, "W  ", sizeof(line));
     s_cat(line, g_sm_data.gpu_model, sizeof(line));
     {
-        RECT tr = { 284, 84, 548, 99 };
+        RECT tr = { 284, 84, 622, 99 };
         DrawTextA(hdc, line, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-    draw_meter_bar(hdc, 284, 100, 264, 14, (int)g_sm_data.gpu_pct, RGB(0, 195, 220));
+    draw_meter_bar(hdc, 284, 100, 338, 14, (int)g_sm_data.gpu_pct, RGB(0, 195, 220));
 
     /* VRAM */
     s_copy(line, "GPU VRAM: ", sizeof(line));
@@ -928,10 +1012,10 @@ static void sysmon_paint_telemetry(HDC hdc) {
     s_cat_u32(line, (uint32_t)vram_pct, sizeof(line));
     s_cat(line, "%)", sizeof(line));
     {
-        RECT tr = { 284, 120, 548, 135 };
+        RECT tr = { 284, 120, 622, 135 };
         DrawTextA(hdc, line, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-    draw_meter_bar(hdc, 284, 136, 264, 14, vram_pct, RGB(150, 80, 240));
+    draw_meter_bar(hdc, 284, 136, 338, 14, vram_pct, RGB(150, 80, 240));
 
     /* Host Info summary */
     s_copy(line, "LAN: ", sizeof(line));
@@ -944,64 +1028,225 @@ static void sysmon_paint_telemetry(HDC hdc) {
     s_cat_u32(line, (g_sm_data.uptime_sec % 3600u) / 60u, sizeof(line));
     s_cat(line, "m", sizeof(line));
     {
-        RECT tr = { 284, 154, 548, 169 };
+        RECT tr = { 284, 154, 622, 169 };
         DrawTextA(hdc, line, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     SelectObject(hdc, oldf);
 }
 
+static const char *k_sm_col_titles[SM_NUM_COLS] = {
+    "PID", "CPU%", "RAM", "NI", "CPUs", "Portal", "Process", "Command"
+};
+
+static const int k_sm_col_widths[SM_NUM_COLS] = {
+    48, 56, 62, 34, 46, 48, 104, 192
+};
+
+static int sysmon_cmp_proc(const tray_proc_info_t *a, const tray_proc_info_t *b, int col, int asc) {
+    int cmp = 0;
+    switch (col) {
+        case SM_COL_PID:
+            cmp = (a->pid < b->pid) ? -1 : (a->pid > b->pid ? 1 : 0);
+            break;
+        case SM_COL_CPU:
+            cmp = (a->cpu_x10 < b->cpu_x10) ? -1 : (a->cpu_x10 > b->cpu_x10 ? 1 : 0);
+            break;
+        case SM_COL_RAM:
+            cmp = (a->mem_mb < b->mem_mb) ? -1 : (a->mem_mb > b->mem_mb ? 1 : 0);
+            break;
+        case SM_COL_NICE:
+            cmp = (a->nice_val < b->nice_val) ? -1 : (a->nice_val > b->nice_val ? 1 : 0);
+            break;
+        case SM_COL_CPUS: {
+            uint32_t pa = popcount32(a->cpu_mask), pb = popcount32(b->cpu_mask);
+            if (pa != pb) cmp = (pa < pb) ? -1 : 1;
+            else cmp = (a->cpu_mask < b->cpu_mask) ? -1 : (a->cpu_mask > b->cpu_mask ? 1 : 0);
+            break;
+        }
+        case SM_COL_PORTAL: {
+            int sa = (a->is_portal && a->slot_id >= 0) ? (int)a->slot_id : (a->is_portal ? 99 : 1000);
+            int sb = (b->is_portal && b->slot_id >= 0) ? (int)b->slot_id : (b->is_portal ? 99 : 1000);
+            cmp = (sa < sb) ? -1 : (sa > sb ? 1 : 0);
+            break;
+        }
+        case SM_COL_NAME:
+            cmp = s_icmp(a->name, b->name);
+            break;
+        case SM_COL_CMD:
+            cmp = s_icmp(a->desc, b->desc);
+            break;
+    }
+    if (cmp != 0) return asc ? cmp : -cmp;
+    /* Deterministic PID tie-breaker so equal rows never jitter/swap on refresh */
+    return (a->pid < b->pid) ? -1 : (a->pid > b->pid ? 1 : 0);
+}
+
+static void sysmon_sort_procs(void) {
+    int i, j;
+    for (i = 1; i < (int)g_sm_proc_cnt; i++) {
+        tray_proc_info_t key = g_sm_procs[i];
+        j = i - 1;
+        while (j >= 0 && sysmon_cmp_proc(&key, &g_sm_procs[j], g_sm_sort_col, g_sm_sort_asc) < 0) {
+            g_sm_procs[j + 1] = g_sm_procs[j];
+            j--;
+        }
+        g_sm_procs[j + 1] = key;
+    }
+}
+
+static void sysmon_update_col_headers(HWND hlv) {
+    int c;
+    for (c = 0; c < SM_NUM_COLS; c++) {
+        char title[24];
+        LVCOLUMNA lvc;
+        s_copy(title, k_sm_col_titles[c], sizeof(title));
+        if (c == g_sm_sort_col) {
+            s_cat(title, g_sm_sort_asc ? " ^" : " v", sizeof(title));
+        }
+        m_zero(&lvc, sizeof(lvc));
+        lvc.mask    = LVCF_TEXT;
+        lvc.pszText = title;
+        SendMessageA(hlv, LVM_SETCOLUMNA, (WPARAM)c, (LPARAM)&lvc);
+    }
+}
+
+static void sysmon_sync_sched_radios(void) {
+    char grp[72];
+    if (!g_sm_hwnd || !IsWindow(g_sm_hwnd)) return;
+    CheckRadioButton(g_sm_hwnd, IDC_SM_PIN_OFF, IDC_SM_PIN_ON,
+                     (g_sm_data.sched_flags & TSCHED_PIN_PORTAL) ? IDC_SM_PIN_ON : IDC_SM_PIN_OFF);
+    CheckRadioButton(g_sm_hwnd, IDC_SM_NICE0_ON, IDC_SM_NICE0_OFF,
+                     (g_sm_data.sched_flags & TSCHED_NICE0_PORTAL) ? IDC_SM_NICE0_ON : IDC_SM_NICE0_OFF);
+
+    s_copy(grp, "Portal App CPU Affinity (", sizeof(grp));
+    s_cat_u32(grp, g_sm_data.ncpus ? g_sm_data.ncpus : 1u, sizeof(grp));
+    s_cat(grp, " CPUs", sizeof(grp));
+    if ((g_sm_data.sched_flags & TSCHED_VCPU_PINNED) && g_sm_data.vcpu_core != 0xFFu) {
+        s_cat(grp, ", Win98=CPU ", sizeof(grp));
+        s_cat_u32(grp, g_sm_data.vcpu_core, sizeof(grp));
+    }
+    s_cat(grp, ")", sizeof(grp));
+    SetDlgItemTextA(g_sm_hwnd, IDC_SM_GRP_PIN, grp);
+}
+
+static void sysmon_format_row(const tray_proc_info_t *p, char cells[SM_NUM_COLS][76]) {
+    char num[16];
+    u32_to_str(p->pid, cells[SM_COL_PID]);
+
+    u32_to_str(p->cpu_x10 / 10u, cells[SM_COL_CPU]);
+    s_cat(cells[SM_COL_CPU], ".", 76);
+    u32_to_str(p->cpu_x10 % 10u, num);
+    s_cat(cells[SM_COL_CPU], num, 76);
+    s_cat(cells[SM_COL_CPU], "%", 76);
+
+    u32_to_str(p->mem_mb, cells[SM_COL_RAM]);
+    s_cat(cells[SM_COL_RAM], " MB", 76);
+
+    if (p->nice_val > 0) {
+        cells[SM_COL_NICE][0] = '+';
+        u32_to_str((uint32_t)p->nice_val, cells[SM_COL_NICE] + 1);
+    } else {
+        i32_to_str((int32_t)p->nice_val, cells[SM_COL_NICE]);
+    }
+
+    format_cpu_mask(p->cpu_mask, cells[SM_COL_CPUS], 76);
+
+    if (p->is_portal && p->slot_id >= 0) {
+        s_copy(cells[SM_COL_PORTAL], "S3-", 76);
+        s_cat_u32(cells[SM_COL_PORTAL], (uint32_t)p->slot_id, 76);
+    } else if (p->is_portal) {
+        s_copy(cells[SM_COL_PORTAL], "S3", 76);
+    } else {
+        s_copy(cells[SM_COL_PORTAL], "-", 76);
+    }
+
+    s_copy(cells[SM_COL_NAME], p->name, 76);
+    s_copy(cells[SM_COL_CMD], p->desc, 76);
+}
+
 static void sysmon_refresh_ui(void) {
-    HWND hl;
-    int i, prev_sel;
-    uint32_t prev_pid = 0;
-    char line[160], num[16];
+    HWND hlv;
+    int i, c, new_sel = -1;
+    char cells[SM_NUM_COLS][76];
 
     if (!g_sm_hwnd || !IsWindow(g_sm_hwnd)) return;
 
     {
-        RECT tr = { 8, 8, 552, 174 };
+        RECT tr = { 8, 8, 628, 172 };
         InvalidateRect(g_sm_hwnd, &tr, TRUE);
     }
+    sysmon_sync_sched_radios();
 
-    hl = GetDlgItem(g_sm_hwnd, IDC_SM_LIST);
-    prev_sel = (int)SendMessageA(hl, LB_GETCURSEL, 0, 0);
-    if (prev_sel >= 0 && prev_sel < (int)g_sm_proc_cnt) prev_pid = g_sm_procs[prev_sel].pid;
+    hlv = GetDlgItem(g_sm_hwnd, IDC_SM_LIST);
+    if (!hlv) return;
 
-    SendMessageA(hl, WM_SETREDRAW, FALSE, 0);
-    SendMessageA(hl, LB_RESETCONTENT, 0, 0);
-    int new_sel = 0;
+    sysmon_sort_procs();
+
+    g_sm_refreshing = 1;
+    SendMessageA(hlv, WM_SETREDRAW, FALSE, 0);
+
     for (i = 0; i < (int)g_sm_proc_cnt; i++) {
         const tray_proc_info_t *p = &g_sm_procs[i];
-        line[0] = '\0';
-        u32_to_str(p->pid, num);
-        s_cat_pad_left(line, num, 6, sizeof(line));
-        s_cat(line, "  ", sizeof(line));
-        u32_to_str(p->cpu_x10 / 10u, num);
-        s_cat_pad_left(line, num, 3, sizeof(line));
-        s_cat(line, ".", sizeof(line));
-        u32_to_str(p->cpu_x10 % 10u, num);
-        s_cat(line, num, sizeof(line));
-        s_cat(line, "%  ", sizeof(line));
-        u32_to_str(p->mem_mb, num);
-        s_cat_pad_left(line, num, 5, sizeof(line));
-        s_cat(line, " MB  ", sizeof(line));
-        if (p->is_portal && p->slot_id >= 0) {
-            s_cat(line, "[S3-", sizeof(line));
-            s_cat_u32(line, (uint32_t)p->slot_id, sizeof(line));
-            s_cat(line, "] ", sizeof(line));
-        } else {
-            s_cat(line, "       ", sizeof(line));
+        sysmon_format_row(p, cells);
+        if (g_sm_sel_pid != 0u && p->pid == g_sm_sel_pid) {
+            new_sel = i;
         }
-        s_cat_pad_right(line, p->name, 16, sizeof(line));
-        s_cat(line, " ", sizeof(line));
-        s_cat(line, p->desc, sizeof(line));
-        SendMessageA(hl, LB_ADDSTRING, 0, (LPARAM)line);
-        if (prev_pid && p->pid == prev_pid) new_sel = i;
+        if (i >= g_sm_lv_rows) {
+            LVITEMA lvi;
+            m_zero(&lvi, sizeof(lvi));
+            lvi.mask    = LVIF_TEXT | LVIF_PARAM;
+            lvi.iItem   = i;
+            lvi.iSubItem = 0;
+            lvi.pszText = cells[0];
+            lvi.lParam  = (LPARAM)p->pid;
+            SendMessageA(hlv, LVM_INSERTITEMA, 0, (LPARAM)&lvi);
+            s_copy(g_sm_cells[i][0], cells[0], 76);
+            for (c = 1; c < SM_NUM_COLS; c++) {
+                LVITEMA sub;
+                m_zero(&sub, sizeof(sub));
+                sub.iSubItem = c;
+                sub.pszText  = cells[c];
+                SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&sub);
+                s_copy(g_sm_cells[i][c], cells[c], 76);
+            }
+            g_sm_lv_rows++;
+        } else {
+            for (c = 0; c < SM_NUM_COLS; c++) {
+                if (s_cmp(g_sm_cells[i][c], cells[c]) != 0) {
+                    LVITEMA sub;
+                    m_zero(&sub, sizeof(sub));
+                    sub.iSubItem = c;
+                    sub.pszText  = cells[c];
+                    SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&sub);
+                    s_copy(g_sm_cells[i][c], cells[c], 76);
+                }
+            }
+        }
     }
-    if (g_sm_proc_cnt > 0) SendMessageA(hl, LB_SETCURSEL, (WPARAM)new_sel, 0);
-    SendMessageA(hl, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(hl, NULL, TRUE);
+
+    while (g_sm_lv_rows > (int)g_sm_proc_cnt) {
+        g_sm_lv_rows--;
+        SendMessageA(hlv, LVM_DELETEITEM, (WPARAM)g_sm_lv_rows, 0);
+        for (c = 0; c < SM_NUM_COLS; c++) g_sm_cells[g_sm_lv_rows][c][0] = '\0';
+    }
+
+    /* Update selection state without scrolling the viewport (zero jump on refresh!) */
+    for (i = 0; i < g_sm_lv_rows; i++) {
+        UINT cur_st = (UINT)SendMessageA(hlv, LVM_GETITEMSTATE, (WPARAM)i, (LPARAM)(LVIS_SELECTED | LVIS_FOCUSED));
+        UINT want_st = (i == new_sel) ? (LVIS_SELECTED | LVIS_FOCUSED) : 0u;
+        if (cur_st != want_st) {
+            LVITEMA st;
+            m_zero(&st, sizeof(st));
+            st.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            st.state     = want_st;
+            SendMessageA(hlv, LVM_SETITEMSTATE, (WPARAM)i, (LPARAM)&st);
+        }
+    }
+
+    SendMessageA(hlv, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(hlv, NULL, FALSE);
+    g_sm_refreshing = 0;
 }
 
 static void sysmon_send_req(uint8_t op, uint32_t target) {
@@ -1010,6 +1255,12 @@ static void sysmon_send_req(uint8_t op, uint32_t target) {
     req.op         = op;
     req.target_pid = target;
     send_host_msg(TMSG_SYSMON_REQ, &req, sizeof(req));
+}
+
+static int sysmon_get_selected_idx(HWND hwnd) {
+    HWND hlv = GetDlgItem(hwnd, IDC_SM_LIST);
+    if (!hlv) return -1;
+    return (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, (LPARAM)LVNI_SELECTED);
 }
 
 static LRESULT CALLBACK sysmon_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1026,21 +1277,78 @@ static LRESULT CALLBACK sysmon_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 sysmon_send_req(TSYSMON_POLL, 0);
             }
             return 0;
+        case WM_NOTIFY: {
+            NMHDR *nm = (NMHDR *)lp;
+            if (nm && nm->idFrom == IDC_SM_LIST) {
+                if (nm->code == LVN_COLUMNCLICK) {
+                    NMLISTVIEW *nmlv = (NMLISTVIEW *)lp;
+                    int col = nmlv->iSubItem;
+                    if (col >= 0 && col < SM_NUM_COLS) {
+                        if (col == g_sm_sort_col) {
+                            g_sm_sort_asc = !g_sm_sort_asc;
+                        } else {
+                            g_sm_sort_col = col;
+                            /* Numeric load cols default descending; name/nice/cpus/portal ascending */
+                            g_sm_sort_asc = (col == SM_COL_CPU || col == SM_COL_RAM || col == SM_COL_PID) ? 0 : 1;
+                        }
+                        sysmon_update_col_headers(nm->hwndFrom);
+                        sysmon_refresh_ui();
+                    }
+                    return 0;
+                }
+                if (nm->code == LVN_ITEMCHANGED && !g_sm_refreshing) {
+                    NMLISTVIEW *nmlv = (NMLISTVIEW *)lp;
+                    if ((nmlv->uChanged & LVIF_STATE) && (nmlv->uNewState & LVIS_SELECTED)) {
+                        if (nmlv->iItem >= 0 && nmlv->iItem < (int)g_sm_proc_cnt) {
+                            g_sm_sel_pid = g_sm_procs[nmlv->iItem].pid;
+                        }
+                    }
+                    return 0;
+                }
+                if (nm->code == NM_DBLCLK) {
+                    int sel = sysmon_get_selected_idx(hwnd);
+                    if (sel >= 0 && sel < (int)g_sm_proc_cnt && g_sm_procs[sel].slot_id >= 0) {
+                        sysmon_send_req(TSYSMON_FOCUS_SLOT, (uint32_t)g_sm_procs[sel].slot_id);
+                    }
+                    return 0;
+                }
+            }
+            break;
+        }
         case WM_COMMAND: {
             WORD id = LOWORD(wp);
-            int sel = (int)SendDlgItemMessageA(hwnd, IDC_SM_LIST, LB_GETCURSEL, 0, 0);
+            WORD code = HIWORD(wp);
             if (id == IDC_SM_REFRESH)   { sysmon_send_req(TSYSMON_POLL, 0); return 0; }
             if (id == IDC_SM_OPEN_TERM) { sysmon_send_req(TSYSMON_OPEN_TERM, 0); return 0; }
             if (id == IDC_SM_CLOSE)     { ShowWindow(hwnd, SW_HIDE); return 0; }
-            if (sel >= 0 && sel < (int)g_sm_proc_cnt) {
-                const tray_proc_info_t *p = &g_sm_procs[sel];
-                if (id == IDC_SM_FOCUS) {
-                    if (p->slot_id >= 0) sysmon_send_req(TSYSMON_FOCUS_SLOT, (uint32_t)p->slot_id);
-                    else SetDlgItemTextA(hwnd, IDC_SM_STATUS, "Selected process has no Stage-3 portal window");
-                    return 0;
+            if (code == BN_CLICKED &&
+                (id == IDC_SM_PIN_OFF || id == IDC_SM_PIN_ON ||
+                 id == IDC_SM_NICE0_ON || id == IDC_SM_NICE0_OFF)) {
+                uint32_t flags = 0u;
+                if (IsDlgButtonChecked(hwnd, IDC_SM_PIN_ON) == BST_CHECKED) {
+                    flags |= TSCHED_PIN_PORTAL;
                 }
-                if (id == IDC_SM_TERM) { sysmon_send_req(TSYSMON_KILL_TERM, p->pid); return 0; }
-                if (id == IDC_SM_KILL) { sysmon_send_req(TSYSMON_KILL_KILL, p->pid); return 0; }
+                if (IsDlgButtonChecked(hwnd, IDC_SM_NICE0_ON) == BST_CHECKED) {
+                    flags |= TSCHED_NICE0_PORTAL;
+                }
+                g_sm_data.sched_flags = (uint8_t)((g_sm_data.sched_flags & ~3u) | (flags & 3u));
+                g_sm_sched_hold_until = GetTickCount() + 1500u;
+                SetDlgItemTextA(hwnd, IDC_SM_STATUS, "Applying host scheduling policy...");
+                sysmon_send_req(TSYSMON_SET_SCHED, flags);
+                return 0;
+            }
+            {
+                int sel = sysmon_get_selected_idx(hwnd);
+                if (sel >= 0 && sel < (int)g_sm_proc_cnt) {
+                    const tray_proc_info_t *p = &g_sm_procs[sel];
+                    if (id == IDC_SM_FOCUS) {
+                        if (p->slot_id >= 0) sysmon_send_req(TSYSMON_FOCUS_SLOT, (uint32_t)p->slot_id);
+                        else SetDlgItemTextA(hwnd, IDC_SM_STATUS, "Selected process has no Stage-3 portal window");
+                        return 0;
+                    }
+                    if (id == IDC_SM_TERM) { sysmon_send_req(TSYSMON_KILL_TERM, p->pid); return 0; }
+                    if (id == IDC_SM_KILL) { sysmon_send_req(TSYSMON_KILL_KILL, p->pid); return 0; }
+                }
             }
             break;
         }
@@ -1054,7 +1362,9 @@ static LRESULT CALLBACK sysmon_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 static void show_sysmon_dialog(void) {
     if (!g_sm_hwnd) {
         int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-        int dw = 566, dh = 460;
+        int dw = 640, dh = 528;
+        HWND hlv;
+        int c;
         g_sm_hwnd = CreateWindowExA(
             0, "Win98PortalSysMonDlg", "Linux Host System Monitor & Process Manager",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -1063,21 +1373,51 @@ static void show_sysmon_dialog(void) {
         );
         if (!g_sm_hwnd) return;
 
-        add_ctrl(g_sm_hwnd, 0, "STATIC", "  PID    CPU%    RAM MB  Portal  Process / Command",
-                 SS_LEFT, 12, 178, 536, 15, 0, g_font_mono);
-        add_ctrl(g_sm_hwnd, WS_EX_CLIENTEDGE, "LISTBOX", "",
-                 LBS_NOTIFY | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
-                 12, 194, 536, 168, IDC_SM_LIST, g_font_mono);
+        /* Live Portal98 Scheduling Policy Controls (2 independent radio groups) */
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Portal App CPU Affinity",
+                 BS_GROUPBOX, 12, 174, 300, 48, IDC_SM_GRP_PIN, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "All CPUs (Unpinned)",
+                 BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 22, 194, 134, 20, IDC_SM_PIN_OFF, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Enforce Pinning",
+                 BS_AUTORADIOBUTTON | WS_TABSTOP, 162, 194, 140, 20, IDC_SM_PIN_ON, g_font_ui);
 
-        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Focus Window",   BS_PUSHBUTTON | WS_TABSTOP, 12,  368, 92, 25, IDC_SM_FOCUS, g_font_ui);
-        add_ctrl(g_sm_hwnd, 0, "BUTTON", "End Task",       BS_PUSHBUTTON | WS_TABSTOP, 110, 368, 76, 25, IDC_SM_TERM, g_font_ui);
-        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Force Kill",     BS_PUSHBUTTON | WS_TABSTOP, 192, 368, 76, 25, IDC_SM_KILL, g_font_ui);
-        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Linux Terminal", BS_PUSHBUTTON | WS_TABSTOP, 274, 368, 96, 25, IDC_SM_OPEN_TERM, g_font_ui);
-        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Refresh",        BS_PUSHBUTTON | WS_TABSTOP, 412, 368, 66, 25, IDC_SM_REFRESH, g_font_ui);
-        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Close",          BS_PUSHBUTTON | WS_TABSTOP, 484, 368, 64, 25, IDC_SM_CLOSE, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Portal App Priority (Nice)",
+                 BS_GROUPBOX, 320, 174, 302, 48, IDC_SM_GRP_NICE, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Enforce Nice 0",
+                 BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 332, 194, 124, 20, IDC_SM_NICE0_ON, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Inherit (-5 High)",
+                 BS_AUTORADIOBUTTON | WS_TABSTOP, 464, 194, 146, 20, IDC_SM_NICE0_OFF, g_font_ui);
 
-        add_ctrl(g_sm_hwnd, 0, "STATIC", "Connected to Debian micro-host telemetry",
-                 SS_SUNKEN | SS_LEFT, 12, 400, 536, 20, IDC_SM_STATUS, g_font_ui);
+        /* Native Win98 Report ListView with clickable sortable column headers */
+        hlv = add_ctrl(g_sm_hwnd, WS_EX_CLIENTEDGE, WC_LISTVIEWA, "",
+                       LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+                       12, 228, 610, 204, IDC_SM_LIST, g_font_ui);
+        if (hlv) {
+            SendMessageA(hlv, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
+            for (c = 0; c < SM_NUM_COLS; c++) {
+                LVCOLUMNA lvc;
+                m_zero(&lvc, sizeof(lvc));
+                lvc.mask    = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
+                lvc.fmt     = (c <= SM_COL_NICE) ? LVCFMT_RIGHT : LVCFMT_LEFT;
+                lvc.cx      = k_sm_col_widths[c];
+                lvc.pszText = (char *)k_sm_col_titles[c];
+                lvc.iSubItem = c;
+                SendMessageA(hlv, LVM_INSERTCOLUMNA, (WPARAM)c, (LPARAM)&lvc);
+            }
+            sysmon_update_col_headers(hlv);
+        }
+        g_sm_lv_rows = 0;
+        m_zero(g_sm_cells, sizeof(g_sm_cells));
+
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Focus Window",   BS_PUSHBUTTON | WS_TABSTOP, 12,  440, 94, 25, IDC_SM_FOCUS, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "End Task",       BS_PUSHBUTTON | WS_TABSTOP, 112, 440, 78, 25, IDC_SM_TERM, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Force Kill",     BS_PUSHBUTTON | WS_TABSTOP, 196, 440, 78, 25, IDC_SM_KILL, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Linux Terminal", BS_PUSHBUTTON | WS_TABSTOP, 280, 440, 102, 25, IDC_SM_OPEN_TERM, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Refresh",        BS_PUSHBUTTON | WS_TABSTOP, 480, 440, 68, 25, IDC_SM_REFRESH, g_font_ui);
+        add_ctrl(g_sm_hwnd, 0, "BUTTON", "Close",          BS_PUSHBUTTON | WS_TABSTOP, 554, 440, 68, 25, IDC_SM_CLOSE, g_font_ui);
+
+        add_ctrl(g_sm_hwnd, 0, "STATIC", "Connected to Debian micro-host telemetry (click column headers to sort)",
+                 SS_SUNKEN | SS_LEFT, 12, 472, 610, 20, IDC_SM_STATUS, g_font_ui);
 
         SetTimer(g_sm_hwnd, TIMER_SYSMON_POLL, 1500, NULL);
     }
@@ -1129,12 +1469,19 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
             if (len >= sizeof(tray_sysmon_data_t)) {
                 const tray_sysmon_data_t *sm = (const tray_sysmon_data_t *)buf;
                 uint16_t cnt = sm->proc_count;
-                if (cnt > 32u) cnt = 32u;
+                if (cnt > TSYSMON_MAX_PROCS) cnt = TSYSMON_MAX_PROCS;
                 if (len >= sizeof(*sm) + (uint32_t)cnt * sizeof(tray_proc_info_t)) {
                     uint8_t c_pct = (uint8_t)(sm->cpu_pct_x10 / 10u);
                     uint8_t g_pct = (uint8_t)(sm->gpu_pct > 100u ? 100u : sm->gpu_pct);
                     if (c_pct > 100u) c_pct = 100u;
+                    uint8_t saved_sched = g_sm_data.sched_flags;
                     m_copy(&g_sm_data, sm, sizeof(*sm));
+                    if (g_sm_sched_hold_until != 0u &&
+                        (int32_t)(g_sm_sched_hold_until - GetTickCount()) > 0) {
+                        g_sm_data.sched_flags = (uint8_t)((g_sm_data.sched_flags & ~3u) | (saved_sched & 3u));
+                    } else {
+                        g_sm_sched_hold_until = 0u;
+                    }
                     g_sm_proc_cnt = cnt;
                     if (cnt > 0) m_copy(g_sm_procs, buf + sizeof(*sm), (size_t)cnt * sizeof(tray_proc_info_t));
                     if (g_hist_count < HIST_SAMPLES) {
@@ -1160,6 +1507,7 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
                 if (ar->target == TRES_WIFI && g_wifi_hwnd) {
                     SetDlgItemTextA(g_wifi_hwnd, IDC_WIFI_STATUS, ar->msg);
                 } else if (ar->target == TRES_SYSMON && g_sm_hwnd) {
+                    g_sm_sched_hold_until = 0u;
                     SetDlgItemTextA(g_sm_hwnd, IDC_SM_STATUS, ar->msg);
                 }
             }
@@ -1209,6 +1557,12 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
         case WM_DESTROY:
             g_quit = 1;
+            EnterCriticalSection(&g_tx_cs);
+            if (g_sock != INVALID_SOCKET) {
+                closesocket(g_sock);
+                g_sock = INVALID_SOCKET;
+            }
+            LeaveCriticalSection(&g_tx_cs);
             tray_remove_all();
             PostQuitMessage(0);
             return 0;
@@ -1243,7 +1597,7 @@ static DWORD WINAPI net_thread_proc(LPVOID unused) {
         g_sock = s;
         LeaveCriticalSection(&g_tx_cs);
 
-        hel.version = 1;
+        hel.version = 2;
         hel.flags   = 0;
         send_host_msg(TMSG_HELLO, &hel, sizeof(hel));
 
@@ -1283,12 +1637,33 @@ static void register_service_process(void) {
     }
 }
 
+static int str_contains(const char *hay, const char *needle) {
+    size_t i, j;
+    if (!hay || !needle || !needle[0]) return 0;
+    for (i = 0; hay[i]; i++) {
+        for (j = 0; needle[j] && hay[i + j] == needle[j]; j++) {}
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
 void __stdcall WinMainCRTStartup(void) {
     WSADATA wsa;
     HANDLE hMutex, hThread;
     WNDCLASSA wc;
     MSG msg;
     DWORD tid = 0;
+    const char *cmdline = GetCommandLineA();
+
+    if (str_contains(cmdline, "--quit") || str_contains(cmdline, "--replace")) {
+        HWND old = FindWindowA("Win98PortalTrayMain", NULL);
+        if (old) {
+            int tries;
+            PostMessageA(old, WM_CLOSE, 0, 0);
+            for (tries = 0; tries < 25 && IsWindow(old); tries++) Sleep(100);
+        }
+        if (str_contains(cmdline, "--quit")) ExitProcess(0);
+    }
 
     hMutex = CreateMutexA(NULL, FALSE, "Win98PortalTraySingleInstance");
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1300,6 +1675,7 @@ void __stdcall WinMainCRTStartup(void) {
     g_hinst = GetModuleHandleA(NULL);
     InitializeCriticalSection(&g_tx_cs);
     WSAStartup(MAKEWORD(2, 2), &wsa);
+    InitCommonControls();
 
     g_font_ui   = CreateFontA(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                               ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,

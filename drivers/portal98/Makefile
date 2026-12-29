@@ -29,7 +29,7 @@ portal_open.exe: portal_open.c portal_proto.h
 	$(MINGW) -Os -s -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ portal_open.c -lkernel32 -lws2_32
 
 tray98.exe: tray98.c tray_proto.h
-	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ tray98.c -lkernel32 -luser32 -lgdi32 -lshell32 -lws2_32
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ tray98.c -lkernel32 -luser32 -lgdi32 -lshell32 -lcomctl32 -lws2_32
 
 virtio98.exe: virtio98.c
 	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ virtio98.c -lkernel32 -luser32 -lgdi32 -ladvapi32 -lwinmm -lws2_32

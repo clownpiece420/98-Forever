@@ -81,6 +81,14 @@
 #define TSYSMON_KILL_KILL   2u
 #define TSYSMON_FOCUS_SLOT  3u
 #define TSYSMON_OPEN_TERM   4u
+#define TSYSMON_SET_SCHED   5u   /* target_pid = TSCHED_* bitmask to enforce live + persist for session */
+
+/* Host Portal98 CPU/Nice scheduling policy flags */
+#define TSCHED_PIN_PORTAL   0x01u  /* Pin Portal98 Linux apps to non-vCPU host cores */
+#define TSCHED_NICE0_PORTAL 0x02u  /* Enforce nice 0 on Portal98 Linux apps */
+#define TSCHED_VCPU_PINNED  0x04u  /* Read-only: Win98 vCPU pinning is active */
+
+#define TSYSMON_MAX_PROCS   64u
 
 /* Action result target */
 #define TRES_GENERAL        0u
@@ -165,11 +173,12 @@ typedef struct tray_wifi_state {
 
 typedef struct tray_proc_info {
     uint32_t pid;
-    uint16_t cpu_x10;         /* e.g. 125 = 12.5% */
+    uint16_t cpu_x10;         /* Live delta CPU% x10 (e.g. 125 = 12.5%) */
     uint16_t mem_mb;
     int16_t  slot_id;         /* >=0 if Stage-3 portal session, -1 otherwise */
     uint8_t  is_portal;
-    uint8_t  pad;
+    int8_t   nice_val;        /* Linux nice (-20..19) */
+    uint32_t cpu_mask;        /* Allowed CPU bitmask (bit i = logical CPU i) */
     char     name[40];
     char     desc[72];
 } tray_proc_info_t;
@@ -189,6 +198,10 @@ typedef struct tray_sysmon_data {
     char     cpu_model[64];
     char     gpu_model[64];
     char     lan_ip[32];
+    uint8_t  sched_flags;     /* TSCHED_* live host policy */
+    uint8_t  ncpus;           /* Total online host logical CPUs */
+    uint8_t  vcpu_core;       /* Win98 vCPU pinned core (0xFF if unpinned) */
+    uint8_t  pad_sched;
     /* Followed by proc_count * tray_proc_info_t */
 } tray_sysmon_data_t;
 

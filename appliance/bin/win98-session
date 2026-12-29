@@ -1732,11 +1732,14 @@ start_cpu_pinner() {
     _ncpu="$(nproc --all 2>/dev/null || echo 1)"
     [[ "${_ncpu}" =~ ^[0-9]+$ && "${_ncpu}" -ge 2 ]] && taskset -pc "0-$((_ncpu - 1))" "$$" >/dev/null 2>&1 || true
   fi
-  [[ "${WIN98_CPU_PIN:-auto}" == "0" || "${WIN98_CPU_PIN:-auto}" == "off" ]] && return 0
+  if [[ "${WIN98_CPU_PIN:-auto}" == "0" || "${WIN98_CPU_PIN:-auto}" == "off" ]]; then
+    rm -f "${RUN_DIR}/portal-sched.conf" 2>/dev/null || true
+    return 0
+  fi
   command -v python3 >/dev/null 2>&1 || return 0
-  python3 - "${RUN_DIR}/qmp.sock" "${WIN98_LOG_DIR}/session.log" "${WIN98_CPU_PIN:-auto}" "${WIN98_CPU_PIN_CORE:-0}" "$$" <<'PYPIN' >/dev/null 2>&1 &
+  python3 - "${RUN_DIR}/qmp.sock" "${WIN98_LOG_DIR}/session.log" "${WIN98_CPU_PIN:-auto}" "${WIN98_CPU_PIN_CORE:-0}" "$$" "${RUN_DIR}/portal-sched.conf" <<'PYPIN' >/dev/null 2>&1 &
 import glob, json, os, socket, sys, time
-sock_path, log_path, pin_mode, pin_core_s, session_pid_s = sys.argv[1:6]
+sock_path, log_path, pin_mode, pin_core_s, session_pid_s, sched_conf_path = sys.argv[1:7]
 try:
     session_pid = int(session_pid_s)
 except Exception:
@@ -1790,6 +1793,29 @@ except Exception:
 host_cpus = set(allowed) - sibs
 if not host_cpus:
     host_cpus = set(allowed) - {target_cpu}
+
+# Initialize live Portal98 scheduling policy (controlled dynamically from Host System Monitor):
+# On <=2 CPU hosts (len(host_cpus) < 2), default Portal98 user apps to ALL CPUs + nice 0 so
+# heavy Linux apps/games (e.g. Minecraft) use all cores while Win98/QEMU (-5) & compositor (-10)
+# retain priority; on >=4 CPU hosts, default to strict host-core pinning.
+pin_portal_default = 1 if len(host_cpus) >= 2 else 0
+nice0_portal_default = 1
+if os.environ.get("WIN98_PORTAL_PIN") in ("0", "1"):
+    pin_portal_default = int(os.environ["WIN98_PORTAL_PIN"])
+if os.environ.get("WIN98_PORTAL_NICE0") in ("0", "1"):
+    nice0_portal_default = int(os.environ["WIN98_PORTAL_NICE0"])
+try:
+    tmp_sc = sched_conf_path + ".tmp"
+    with open(tmp_sc, "w", encoding="utf-8") as sf:
+        sf.write(f"PIN_PORTAL={pin_portal_default}\n")
+        sf.write(f"NICE0_PORTAL={nice0_portal_default}\n")
+        sf.write(f"HOST_CPUS={','.join(str(c) for c in sorted(host_cpus))}\n")
+        sf.write(f"ALL_CPUS={','.join(str(c) for c in sorted(allowed))}\n")
+        sf.write(f"VCPU_CORE={target_cpu}\n")
+    os.chmod(tmp_sc, 0o644)
+    os.replace(tmp_sc, sched_conf_path)
+except Exception:
+    pass
 
 vcpu_tids = set()
 for _ in range(400):

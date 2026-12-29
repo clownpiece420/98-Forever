@@ -35,7 +35,9 @@
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sched.h>
 #include <linux/capability.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -4309,9 +4311,102 @@ static pid_t start_xvfb(const char *disp_str) {
     return pid;
 }
 
+static void parse_cpu_list_into_set(const char *s, cpu_set_t *set) {
+    if (!s || !set) return;
+    const char *p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p || *p == '\n' || *p == '\r') break;
+        char *end = NULL;
+        long a = strtol(p, &end, 10);
+        if (end == p) { p++; continue; }
+        long b = a;
+        if (*end == '-') {
+            char *end2 = NULL;
+            b = strtol(end + 1, &end2, 10);
+            if (end2 > end + 1) end = end2;
+        }
+        if (a < 0) a = 0;
+        if (b >= CPU_SETSIZE) b = CPU_SETSIZE - 1;
+        for (long c = a; c <= b; c++) CPU_SET((int)c, set);
+        p = end;
+    }
+}
+
+static void apply_portal_sched_policy(int apply_nice) {
+    int pin_portal = -1;
+    int nice0_portal = -1;
+    char host_cpus[256] = {0};
+    char all_cpus[256] = {0};
+
+    FILE *f = fopen("/run/win98-appliance/portal-sched.conf", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            if (strncmp(line, "PIN_PORTAL=", 11) == 0) {
+                pin_portal = (atoi(line + 11) != 0) ? 1 : 0;
+            } else if (strncmp(line, "NICE0_PORTAL=", 13) == 0) {
+                nice0_portal = (atoi(line + 13) != 0) ? 1 : 0;
+            } else if (strncmp(line, "HOST_CPUS=", 10) == 0) {
+                snprintf(host_cpus, sizeof(host_cpus), "%.255s", line + 10);
+            } else if (strncmp(line, "ALL_CPUS=", 9) == 0) {
+                snprintf(all_cpus, sizeof(all_cpus), "%.255s", line + 9);
+            }
+        }
+        fclose(f);
+    }
+
+    if (!all_cpus[0]) {
+        FILE *of = fopen("/sys/devices/system/cpu/online", "r");
+        if (of) {
+            if (fgets(all_cpus, sizeof(all_cpus), of)) {
+                char *nl = strpbrk(all_cpus, "\r\n");
+                if (nl) *nl = '\0';
+            }
+            fclose(of);
+        }
+    }
+
+    cpu_set_t all_set, host_set;
+    CPU_ZERO(&all_set);
+    CPU_ZERO(&host_set);
+    parse_cpu_list_into_set(all_cpus, &all_set);
+    if (CPU_COUNT(&all_set) == 0) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu < 1) ncpu = 1;
+        if (ncpu > CPU_SETSIZE) ncpu = CPU_SETSIZE;
+        for (long i = 0; i < ncpu; i++) CPU_SET((int)i, &all_set);
+    }
+    parse_cpu_list_into_set(host_cpus, &host_set);
+
+    if (pin_portal < 0) {
+        pin_portal = (CPU_COUNT(&all_set) >= 4) ? 1 : 0;
+    }
+    if (nice0_portal < 0) {
+        nice0_portal = 1;
+    }
+
+    if (pin_portal && CPU_COUNT(&host_set) > 0) {
+        (void)sched_setaffinity(0, sizeof(host_set), &host_set);
+    } else if (CPU_COUNT(&all_set) > 0) {
+        (void)sched_setaffinity(0, sizeof(all_set), &all_set);
+    }
+
+    if (apply_nice && nice0_portal) {
+        errno = 0;
+        int cur = getpriority(PRIO_PROCESS, 0);
+        if (errno == 0 && cur < 0) {
+            (void)setpriority(PRIO_PROCESS, 0, 0);
+        }
+    }
+}
+
 static pid_t start_xwayland_rootless(const char *disp_str, int wl_sock_fd) {
     pid_t pid = fork();
     if (pid == 0) {
+        apply_portal_sched_policy(0);
         char wfd[16];
         int fl = fcntl(wl_sock_fd, F_GETFD);
         if (fl >= 0) fcntl(wl_sock_fd, F_SETFD, fl & ~FD_CLOEXEC);
@@ -4555,6 +4650,7 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
+        apply_portal_sched_policy(1);
         close_inherited_fds();
         setup_child_env_common(s);
         if (hw_gpu) {

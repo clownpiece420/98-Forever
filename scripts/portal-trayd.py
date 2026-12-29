@@ -38,6 +38,7 @@ RUN_DIR = "/run/win98-appliance"
 BRIDGE_SOCK = os.path.join(RUN_DIR, "win98-bridge.sock")
 QMP_SOCK = os.path.join(RUN_DIR, "qmp.sock")
 CTRL_SOCK = os.path.join(RUN_DIR, "portal-tray.sock")
+SCHED_CONF = os.path.join(RUN_DIR, "portal-sched.conf")
 
 TRAY_ID_HOST_NET = 1
 TRAY_ID_HOST_AUDIO = 2
@@ -91,6 +92,13 @@ TSYSMON_KILL_TERM = 1
 TSYSMON_KILL_KILL = 2
 TSYSMON_FOCUS_SLOT = 3
 TSYSMON_OPEN_TERM = 4
+TSYSMON_SET_SCHED = 5
+
+TSCHED_PIN_PORTAL = 0x01
+TSCHED_NICE0_PORTAL = 0x02
+TSCHED_VCPU_PINNED = 0x04
+
+TSYSMON_MAX_PROCS = 64
 
 TRES_GENERAL = 0
 TRES_WIFI = 1
@@ -851,10 +859,335 @@ class HostSysMonBackend:
     def __init__(self):
         self._prev_total = 0
         self._prev_idle = 0
+        self._prev_proc_ticks: dict[int, tuple[int, float]] = {}
+        self._uid = os.getuid()
+        try:
+            self._clk_tck = float(os.sysconf("SC_CLK_TCK"))
+        except Exception:
+            self._clk_tck = 100.0
+        try:
+            self._page_kb = os.sysconf("SC_PAGE_SIZE") // 1024
+        except Exception:
+            self._page_kb = 4
         self.cpu_model = self._read_cpu_model()
         self.gpu_model = self._read_gpu_model()
         self._cached_gpu = (self.gpu_model, 0, 0, 0, 0, 0)
         self._gpu_sampled_once = False
+        self._sched_lock = threading.Lock()
+        self._sample_lock = threading.Lock()
+        self._last_cpu_x10 = 0
+
+    @staticmethod
+    def _parse_cpu_list(raw: str) -> list[int]:
+        out: set[int] = set()
+        for part in (raw or "").strip().split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                try:
+                    a, b = map(int, part.split("-", 1))
+                    out.update(range(a, b + 1))
+                except ValueError:
+                    pass
+            else:
+                try:
+                    out.add(int(part))
+                except ValueError:
+                    pass
+        return sorted(out)
+
+    @classmethod
+    def _online_cpus(cls) -> list[int]:
+        try:
+            cpus = cls._parse_cpu_list(open("/sys/devices/system/cpu/online", "r", encoding="utf-8").read())
+            if cpus:
+                return cpus
+        except OSError:
+            pass
+        return list(range(os.cpu_count() or 1))
+
+    @classmethod
+    def _default_host_cpus(cls, all_cpus: list[int], vcpu_core: int) -> list[int]:
+        if len(all_cpus) < 2 or vcpu_core not in all_cpus:
+            return list(all_cpus)
+        sibs = {vcpu_core}
+        try:
+            raw = open(f"/sys/devices/system/cpu/cpu{vcpu_core}/topology/thread_siblings_list", "r", encoding="utf-8").read()
+            sibs.update(cls._parse_cpu_list(raw))
+        except OSError:
+            pass
+        host = [c for c in all_cpus if c not in sibs]
+        if not host:
+            host = [c for c in all_cpus if c != vcpu_core]
+        return host or list(all_cpus)
+
+    def _detect_live_sched_defaults(self) -> dict:
+        all_cpus = self._online_cpus()
+        vcpu_core = 0xFF
+        vcpu_pinned = False
+        pin_portal = False
+        nice0_portal = True
+        host_cpus = list(all_cpus)
+
+        if len(all_cpus) >= 2:
+            # Query QEMU QMP for exact vCPU thread ID so we read its true CPU affinity
+            if os.path.exists(QMP_SOCK):
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as qs:
+                        qs.settimeout(1.0)
+                        qs.connect(QMP_SOCK)
+                        qf = qs.makefile("rwb", buffering=0)
+                        qf.readline()
+                        qf.write(b'{"execute":"qmp_capabilities"}\n')
+                        qf.readline()
+                        qf.write(b'{"execute":"query-cpus-fast"}\n')
+                        resp = json.loads(qf.readline().decode("utf-8", errors="ignore"))
+                        for cinfo in resp.get("return", []):
+                            tid = int(cinfo.get("thread-id", 0) or 0)
+                            if tid > 0:
+                                aff = os.sched_getaffinity(tid)
+                                if len(aff) == 1:
+                                    vcpu_core = next(iter(aff))
+                                    vcpu_pinned = True
+                                    break
+                except Exception:
+                    pass
+            if vcpu_pinned:
+                host_cpus = self._default_host_cpus(all_cpus, vcpu_core)
+            else:
+                host_cpus = self._default_host_cpus(all_cpus, all_cpus[0])
+
+            # Inspect running portal-hostd child apps (or portal-hostd itself) to reflect actual live state
+            ph_pids = set()
+            ppid_map: dict[int, int] = {}
+            comm_map: dict[int, str] = {}
+            for p in glob.glob("/proc/[0-9]*"):
+                try:
+                    if os.stat(p).st_uid != self._uid:
+                        continue
+                    pid = int(os.path.basename(p))
+                    st = open(f"{p}/stat", "r", encoding="utf-8", errors="ignore").read()
+                    rp = st.rfind(")")
+                    if rp < 0:
+                        continue
+                    comm = st[st.find("(") + 1:rp]
+                    rest = st[rp + 2:].split()
+                    ppid_map[pid] = int(rest[1])
+                    comm_map[pid] = comm
+                    if comm == "portal-hostd":
+                        ph_pids.add(pid)
+                except Exception:
+                    pass
+
+            sample_pids = []
+            for pid, comm in comm_map.items():
+                if pid in ph_pids or comm in ("portal-hostd", "Xwayland"):
+                    continue
+                cur = ppid_map.get(pid, 0)
+                hops = 0
+                while cur > 1 and hops < 16:
+                    if cur in ph_pids:
+                        sample_pids.append(pid)
+                        break
+                    cur = ppid_map.get(cur, 0)
+                    hops += 1
+            if not sample_pids:
+                sample_pids = list(ph_pids)
+            if sample_pids:
+                pinned_cnt = 0
+                any_neg_nice = False
+                checked = 0
+                for pid in sample_pids:
+                    try:
+                        aff = os.sched_getaffinity(pid)
+                        ni = os.getpriority(os.PRIO_PROCESS, pid)
+                        if len(aff) < len(all_cpus):
+                            pinned_cnt += 1
+                        if ni < 0:
+                            any_neg_nice = True
+                        checked += 1
+                    except OSError:
+                        pass
+                if checked > 0:
+                    pin_portal = (pinned_cnt * 2 >= checked)
+                    nice0_portal = (not any_neg_nice)
+
+        return {
+            "pin_portal": pin_portal,
+            "nice0_portal": nice0_portal,
+            "vcpu_pinned": vcpu_pinned,
+            "vcpu_core": vcpu_core,
+            "all_cpus": all_cpus,
+            "host_cpus": host_cpus,
+        }
+
+    def read_sched_state(self) -> dict:
+        with self._sched_lock:
+            all_cpus = self._online_cpus()
+            kv: dict[str, str] = {}
+            try:
+                with open(SCHED_CONF, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if "=" in line and not line.startswith("#"):
+                            k, v = line.split("=", 1)
+                            kv[k.strip()] = v.strip()
+            except OSError:
+                pass
+            if not kv:
+                return self._detect_live_sched_defaults()
+            vcpu_core = int(kv.get("VCPU_CORE", "255") or "255")
+            vcpu_pinned = (vcpu_core != 255 and vcpu_core in all_cpus and len(all_cpus) >= 2)
+            host_cpus = self._parse_cpu_list(kv.get("HOST_CPUS", "")) or self._default_host_cpus(
+                all_cpus, vcpu_core if vcpu_pinned else all_cpus[0]
+            )
+            return {
+                "pin_portal": kv.get("PIN_PORTAL", "0") == "1",
+                "nice0_portal": kv.get("NICE0_PORTAL", "1") == "1",
+                "vcpu_pinned": vcpu_pinned,
+                "vcpu_core": vcpu_core if vcpu_pinned else 0xFF,
+                "all_cpus": all_cpus,
+                "host_cpus": host_cpus,
+            }
+
+    def apply_sched_policy(self, pin_portal: bool, nice0_portal: bool, write_conf: bool = True) -> tuple[bool, str]:
+        st = self.read_sched_state()
+        all_cpus = st["all_cpus"]
+        vcpu_core = st["vcpu_core"]
+        host_cpus = st["host_cpus"]
+        if len(all_cpus) < 2:
+            pin_portal = False
+            host_cpus = list(all_cpus)
+        target_cpus = set(host_cpus if pin_portal else all_cpus)
+
+        # Persist policy atomically so portal-hostd applies it to all future app launches
+        if write_conf:
+            with self._sched_lock:
+                try:
+                    tmp = SCHED_CONF + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(f"PIN_PORTAL={1 if pin_portal else 0}\n")
+                        f.write(f"NICE0_PORTAL={1 if nice0_portal else 0}\n")
+                        f.write(f"HOST_CPUS={','.join(str(c) for c in host_cpus)}\n")
+                        f.write(f"ALL_CPUS={','.join(str(c) for c in all_cpus)}\n")
+                        f.write(f"VCPU_CORE={vcpu_core}\n")
+                    os.chmod(tmp, 0o644)
+                    os.replace(tmp, SCHED_CONF)
+                except OSError as e:
+                    return False, f"Failed to save policy: {e}"
+
+        # Walk all processes owned by this user and find every portal-hostd descendant
+        ph_pids: set[int] = set()
+        ppid_map: dict[int, int] = {}
+        comm_map: dict[int, str] = {}
+        for p in glob.glob("/proc/[0-9]*"):
+            try:
+                if os.stat(p).st_uid != self._uid:
+                    continue
+                pid = int(os.path.basename(p))
+                raw = open(f"{p}/stat", "r", encoding="utf-8", errors="ignore").read()
+                rp = raw.rfind(")")
+                if rp < 0:
+                    continue
+                comm = raw[raw.find("(") + 1:rp]
+                rest = raw[rp + 2:].split()
+                ppid_map[pid] = int(rest[1])
+                comm_map[pid] = comm
+                if comm == "portal-hostd":
+                    ph_pids.add(pid)
+            except Exception:
+                pass
+
+        # Also catch detached/setsid Portal98 apps whose slot worker PID is in portal-slot-*.info
+        # or that hold DISPLAY=:98..:120
+        slot_pids: set[int] = set()
+        for info_p in glob.glob(os.path.join(RUN_DIR, "portal-slot-*.info")):
+            try:
+                for line in open(info_p, "r", encoding="utf-8", errors="ignore"):
+                    if line.startswith("pid="):
+                        sp = int(line.split("=", 1)[1].strip() or "0")
+                        if sp > 0:
+                            slot_pids.add(sp)
+            except Exception:
+                pass
+        root_portal_pids = ph_pids | slot_pids
+
+        target_procs: list[tuple[int, str]] = []
+        for pid, comm in comm_map.items():
+            if pid in root_portal_pids or comm in PROTECTED_PROCS:
+                continue
+            is_desc = False
+            cur = ppid_map.get(pid, 0)
+            hops = 0
+            while cur > 1 and hops < 24:
+                if cur in root_portal_pids:
+                    is_desc = True
+                    break
+                cur = ppid_map.get(cur, 0)
+                hops += 1
+            if not is_desc:
+                # Catch setsid()-reparented Portal98 user apps by their Stage-3 Xwayland DISPLAY=:9x
+                try:
+                    env_b = open(f"/proc/{pid}/environ", "rb").read()
+                    for item in env_b.split(b"\x00"):
+                        if item.startswith(b"DISPLAY=:9") or item.startswith(b"DISPLAY=:10"):
+                            is_desc = True
+                            break
+                except OSError:
+                    pass
+            if is_desc:
+                target_procs.append((pid, comm))
+
+        # Also update portal-hostd master/worker CPU affinity (without touching its nice!) so
+        # newly forked apps immediately inherit the chosen CPU mask even before a session restart.
+        for ph_pid in ph_pids:
+            for tpath in glob.glob(f"/proc/{ph_pid}/task/*"):
+                try:
+                    os.sched_setaffinity(int(os.path.basename(tpath)), target_cpus)
+                except (ValueError, OSError):
+                    pass
+
+        procs_ok = 0
+        tids_ok = 0
+        nice_eperm = 0
+        for pid, comm in target_procs:
+            proc_touched = False
+            for tpath in glob.glob(f"/proc/{pid}/task/*"):
+                try:
+                    tid = int(os.path.basename(tpath))
+                except ValueError:
+                    continue
+                try:
+                    os.sched_setaffinity(tid, target_cpus)
+                    tids_ok += 1
+                    proc_touched = True
+                except OSError:
+                    pass
+                # Keep Xwayland at its elevated priority for smooth composition; apply nice policy to user apps
+                if comm != "Xwayland":
+                    try:
+                        cur_ni = os.getpriority(os.PRIO_PROCESS, tid)
+                        if nice0_portal:
+                            if cur_ni < 0:
+                                os.setpriority(os.PRIO_PROCESS, tid, 0)
+                                proc_touched = True
+                        else:
+                            if cur_ni == 0:
+                                os.setpriority(os.PRIO_PROCESS, tid, -5)
+                                proc_touched = True
+                    except PermissionError:
+                        nice_eperm += 1
+                    except OSError:
+                        pass
+            if proc_touched:
+                procs_ok += 1
+
+        cpu_lbl = f"Pinned [{','.join(str(c) for c in sorted(target_cpus))}]" if pin_portal else f"All CPUs [{','.join(str(c) for c in sorted(target_cpus))}]"
+        ni_lbl = "Nice 0" if nice0_portal else "Inherit (-5)"
+        if nice_eperm > 0 and not nice0_portal:
+            return True, f"Policy: {cpu_lbl}, {ni_lbl} ({procs_ok} apps; restart app to raise nice)"
+        return True, f"Policy: {cpu_lbl}, {ni_lbl} ({procs_ok} apps, {tids_ok} threads)"
 
     @staticmethod
     def _read_cpu_model() -> str:
@@ -877,21 +1210,25 @@ class HostSysMonBackend:
             return "Host GPU"
 
     def _sample_cpu_pct_x10(self) -> int:
-        try:
-            with open("/proc/stat", "r", encoding="utf-8") as f:
-                parts = f.readline().split()
-            vals = [int(x) for x in parts[1:9]]
-            idle = vals[3] + vals[4]
-            total = sum(vals)
-            dt = total - self._prev_total
-            di = idle - self._prev_idle
-            self._prev_total = total
-            self._prev_idle = idle
-            if dt <= 0:
-                return 0
-            return max(0, min(1000, int(((dt - di) * 1000) // dt)))
-        except Exception:
-            return 0
+        with self._sample_lock:
+            try:
+                with open("/proc/stat", "r", encoding="utf-8") as f:
+                    parts = f.readline().split()
+                vals = [int(x) for x in parts[1:9]]
+                idle = vals[3] + vals[4]
+                total = sum(vals)
+                dt = total - self._prev_total
+                di = idle - self._prev_idle
+                if self._prev_total > 0 and dt < 5:
+                    return self._last_cpu_x10
+                self._prev_total = total
+                self._prev_idle = idle
+                if dt <= 0:
+                    return self._last_cpu_x10
+                self._last_cpu_x10 = max(0, min(1000, int(((dt - di) * 1000) // dt)))
+                return self._last_cpu_x10
+            except Exception:
+                return self._last_cpu_x10
 
     def _sample_mem_mb(self) -> tuple[int, int]:
         mem = {}
@@ -938,7 +1275,7 @@ class HostSysMonBackend:
 
     def _sample_portals_and_procs(self) -> tuple[int, list[dict]]:
         # Read active Stage-3 portal slots
-        portals = {}
+        portals: dict[int, dict] = {}
         for info_p in sorted(glob.glob(os.path.join(RUN_DIR, "portal-slot-*.info"))):
             m = re.search(r"portal-slot-(\d+)\.info$", info_p)
             if not m:
@@ -952,49 +1289,141 @@ class HostSysMonBackend:
                         kv[k] = v
                 pid = int(kv.get("pid", "0") or "0")
                 if pid > 0 and os.path.exists(f"/proc/{pid}"):
-                    portals[slot] = {"slot": slot, "pid": pid, "app": kv.get("app", "portal")}
+                    portals[slot] = {
+                        "slot": slot,
+                        "pid": pid,
+                        "app": kv.get("app", "portal"),
+                        "disp": kv.get("disp", ""),
+                    }
             except Exception:
                 pass
 
-        procs = []
-        # Map child app PIDs under each portal-hostd worker
-        rc, out = run_cmd(["ps", "-u", "win98", "-eo", "pid=,ppid=,pcpu=,rss=,comm=,args=", "--sort=-rss"], timeout=2.0)
-        if rc == 0:
-            portal_pids = {v["pid"]: k for k, v in portals.items()}
-            for line in out.splitlines():
-                parts = line.strip().split(None, 5)
-                if len(parts) < 5:
+        portal_pids = {v["pid"]: k for k, v in portals.items()}
+        disp_to_slot = {v["disp"]: k for k, v in portals.items() if v.get("disp")}
+        now = time.monotonic()
+
+        raw_procs: dict[int, dict] = {}
+        ph_pids: set[int] = set()
+        for p in glob.glob("/proc/[0-9]*"):
+            try:
+                if os.stat(p).st_uid != self._uid:
                     continue
+                pid = int(os.path.basename(p))
+                st = open(f"{p}/stat", "r", encoding="utf-8", errors="ignore").read()
+                lp = st.find("(")
+                rp = st.rfind(")")
+                if lp < 0 or rp < 0:
+                    continue
+                comm = st[lp + 1:rp]
+                rest = st[rp + 2:].split()
+                if len(rest) < 22:
+                    continue
+                ppid = int(rest[1])
+                utime = int(rest[11])
+                stime = int(rest[12])
+                nice_val = max(-20, min(19, int(rest[16])))
+                rss_pages = int(rest[21])
+                mem_mb = (rss_pages * self._page_kb) // 1024
+                ticks = utime + stime
+                cpu_x10 = 0
+                prev = self._prev_proc_ticks.get(pid)
+                if prev is not None:
+                    dt_s = now - prev[1]
+                    dt_t = ticks - prev[0]
+                    if dt_s > 0.05 and dt_t >= 0:
+                        cpu_x10 = int(round((dt_t / self._clk_tck) / dt_s * 1000.0))
+                self._prev_proc_ticks[pid] = (ticks, now)
+
+                cpu_mask = 0
                 try:
-                    pid = int(parts[0])
-                    ppid = int(parts[1])
-                    cpu_x10 = int(float(parts[2]) * 10)
-                    mem_mb = int(parts[3]) // 1024
-                except ValueError:
-                    continue
-                comm = parts[4]
-                args = parts[5] if len(parts) > 5 else comm
-                if comm in ("ps", "sh", "bash") and ppid not in portal_pids:
-                    continue
-                if "QtWebEngineProcess" in comm or "--type=renderer" in args or "--type=zygote" in args:
-                    continue
-                is_p = 1 if (ppid in portal_pids or pid in portal_pids) else 0
-                slot_id = portal_pids.get(ppid, portal_pids.get(pid, -1))
-                if comm in PROTECTED_PROCS and not is_p:
-                    # Still show QEMU / compositor for visibility, just mark non-killable via PROTECTED_PROCS
+                    for c in os.sched_getaffinity(pid):
+                        if 0 <= c < 32:
+                            cpu_mask |= (1 << c)
+                except OSError:
                     pass
-                procs.append({
+
+                try:
+                    cmd_b = open(f"{p}/cmdline", "rb").read()
+                    args = cmd_b.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+                except OSError:
+                    args = ""
+                if not args:
+                    args = comm
+
+                if comm == "portal-hostd":
+                    ph_pids.add(pid)
+                raw_procs[pid] = {
                     "pid": pid,
-                    "cpu_x10": min(9999, cpu_x10),
-                    "mem_mb": min(65535, mem_mb),
-                    "slot_id": slot_id,
-                    "is_portal": is_p,
-                    "name": comm[:38],
-                    "desc": args[:70],
-                })
-        # Put active portal apps at top, then highest RAM/CPU
-        procs.sort(key=lambda r: (-r["is_portal"], -r["mem_mb"], -r["cpu_x10"]))
-        return len(portals), procs[:32]
+                    "ppid": ppid,
+                    "comm": comm,
+                    "args": args,
+                    "cpu_x10": min(65535, max(0, cpu_x10)),
+                    "mem_mb": min(65535, max(0, mem_mb)),
+                    "nice_val": nice_val,
+                    "cpu_mask": cpu_mask,
+                }
+            except Exception:
+                continue
+
+        # Prune exited PIDs from delta tick table
+        if len(self._prev_proc_ticks) > len(raw_procs) + 64:
+            self._prev_proc_ticks = {k: v for k, v in self._prev_proc_ticks.items() if k in raw_procs}
+
+        procs: list[dict] = []
+        for pid, r in raw_procs.items():
+            comm = r["comm"]
+            args = r["args"]
+            # Resolve Stage-3 slot ownership via ancestry chain OR DISPLAY=:9x env (for setsid() children!)
+            slot_id = portal_pids.get(pid, -1)
+            is_p = 1 if (pid in portal_pids or pid in ph_pids) else 0
+            cur = r["ppid"]
+            hops = 0
+            while slot_id < 0 and cur > 1 and hops < 24:
+                if cur in portal_pids:
+                    slot_id = portal_pids[cur]
+                    is_p = 1
+                    break
+                if cur in ph_pids:
+                    is_p = 1
+                parent = raw_procs.get(cur)
+                if not parent:
+                    break
+                cur = parent["ppid"]
+                hops += 1
+
+            if slot_id < 0 and disp_to_slot and comm not in PROTECTED_PROCS:
+                try:
+                    env_b = open(f"/proc/{pid}/environ", "rb").read()
+                    for item in env_b.split(b"\x00"):
+                        if item.startswith(b"DISPLAY="):
+                            dv = item[8:].decode("utf-8", errors="ignore")
+                            if dv in disp_to_slot:
+                                slot_id = disp_to_slot[dv]
+                                is_p = 1
+                            break
+                except OSError:
+                    pass
+
+            if comm in ("ps", "sh", "bash") and not is_p and r["cpu_x10"] < 5 and r["mem_mb"] < 16:
+                continue
+            if "--type=zygote" in args and r["cpu_x10"] == 0:
+                continue
+
+            procs.append({
+                "pid": pid,
+                "cpu_x10": r["cpu_x10"],
+                "mem_mb": r["mem_mb"],
+                "slot_id": slot_id,
+                "is_portal": is_p,
+                "nice_val": r["nice_val"],
+                "cpu_mask": r["cpu_mask"],
+                "name": comm[:38],
+                "desc": args[:70],
+            })
+
+        # Deterministic tie-breaking on PID so rows never randomly shuffle
+        procs.sort(key=lambda x: (-x["cpu_x10"], -x["mem_mb"], -x["is_portal"], x["pid"]))
+        return len(portals), procs[:TSYSMON_MAX_PROCS]
 
     def query(self, lan_ip: str, detailed: bool = True) -> dict:
         cpu_x10 = self._sample_cpu_pct_x10()
@@ -1010,8 +1439,17 @@ class HostSysMonBackend:
             pass
         if detailed:
             pcount, procs = self._sample_portals_and_procs()
+            sched = self.read_sched_state()
         else:
             pcount, procs = 0, []
+            sched = {"pin_portal": False, "nice0_portal": False, "vcpu_pinned": False, "vcpu_core": 0xFF, "all_cpus": self._online_cpus()}
+        sflags = 0
+        if sched["pin_portal"]:
+            sflags |= TSCHED_PIN_PORTAL
+        if sched["nice0_portal"]:
+            sflags |= TSCHED_NICE0_PORTAL
+        if sched["vcpu_pinned"]:
+            sflags |= TSCHED_VCPU_PINNED
         return {
             "cpu_pct_x10": cpu_x10,
             "gpu_pct": gpct,
@@ -1026,6 +1464,9 @@ class HostSysMonBackend:
             "cpu_model": self.cpu_model,
             "gpu_model": gname,
             "lan_ip": lan_ip,
+            "sched_flags": sflags,
+            "ncpus": min(255, len(sched["all_cpus"])),
+            "vcpu_core": sched["vcpu_core"] & 0xFF,
             "procs": procs,
         }
 
@@ -1393,36 +1834,75 @@ class PortalTrayDaemon:
     def send_sysmon_data(self, data: dict | None = None) -> None:
         if data is None:
             data = self.sysmon.query(self.last_lan_ip)
-        procs = data["procs"][:32]
-        buf = bytearray(struct.pack(
-            "<HHHHIIIIIHH64s64s32s",
-            data["cpu_pct_x10"],
-            data["gpu_pct"],
-            data["gpu_temp_c"],
-            data["gpu_power_w"],
-            data["ram_used_mb"],
-            data["ram_total_mb"],
-            data["vram_used_mb"],
-            data["vram_total_mb"],
-            data["uptime_sec"],
-            data["portal_count"],
-            len(procs),
-            cp1252_fixed(data["cpu_model"], 64),
-            cp1252_fixed(data["gpu_model"], 64),
-            cp1252_fixed(data["lan_ip"], 32),
-        ))
-        for p in procs:
-            buf += struct.pack(
-                "<IHHhBB40s72s",
-                p["pid"],
-                p["cpu_x10"],
-                p["mem_mb"],
-                p["slot_id"],
-                p["is_portal"],
+        proto_ver = getattr(self, "client_proto_ver", 1)
+        if proto_ver >= 2:
+            procs = data["procs"][:TSYSMON_MAX_PROCS]
+            buf = bytearray(struct.pack(
+                "<HHHHIIIIIHH64s64s32sBBBB",
+                data["cpu_pct_x10"],
+                data["gpu_pct"],
+                data["gpu_temp_c"],
+                data["gpu_power_w"],
+                data["ram_used_mb"],
+                data["ram_total_mb"],
+                data["vram_used_mb"],
+                data["vram_total_mb"],
+                data["uptime_sec"],
+                data["portal_count"],
+                len(procs),
+                cp1252_fixed(data["cpu_model"], 64),
+                cp1252_fixed(data["gpu_model"], 64),
+                cp1252_fixed(data["lan_ip"], 32),
+                data.get("sched_flags", 0) & 0xFF,
+                data.get("ncpus", 1) & 0xFF,
+                data.get("vcpu_core", 0xFF) & 0xFF,
                 0,
-                cp1252_fixed(p["name"], 40),
-                cp1252_fixed(p["desc"], 72),
-            )
+            ))
+            for p in procs:
+                buf += struct.pack(
+                    "<IHHhBbI40s72s",
+                    p["pid"],
+                    p["cpu_x10"],
+                    p["mem_mb"],
+                    p["slot_id"],
+                    p["is_portal"],
+                    max(-128, min(127, int(p.get("nice_val", 0)))),
+                    p.get("cpu_mask", 0) & 0xFFFFFFFF,
+                    cp1252_fixed(p["name"], 40),
+                    cp1252_fixed(p["desc"], 72),
+                )
+        else:
+            # Backwards-compatible v1 wire layout for legacy tray98.exe
+            procs = data["procs"][:32]
+            buf = bytearray(struct.pack(
+                "<HHHHIIIIIHH64s64s32s",
+                data["cpu_pct_x10"],
+                data["gpu_pct"],
+                data["gpu_temp_c"],
+                data["gpu_power_w"],
+                data["ram_used_mb"],
+                data["ram_total_mb"],
+                data["vram_used_mb"],
+                data["vram_total_mb"],
+                data["uptime_sec"],
+                data["portal_count"],
+                len(procs),
+                cp1252_fixed(data["cpu_model"], 64),
+                cp1252_fixed(data["gpu_model"], 64),
+                cp1252_fixed(data["lan_ip"], 32),
+            ))
+            for p in procs:
+                buf += struct.pack(
+                    "<IHHhBB40s72s",
+                    p["pid"],
+                    p["cpu_x10"],
+                    p["mem_mb"],
+                    p["slot_id"],
+                    p["is_portal"],
+                    0,
+                    cp1252_fixed(p["name"], 40),
+                    cp1252_fixed(p["desc"], 72),
+                )
         self.send_msg(TMSG_SYSMON_DATA, bytes(buf))
 
     def send_action_result(self, ok: bool, target: int, msg: str) -> None:
@@ -1440,8 +1920,6 @@ class PortalTrayDaemon:
         last_cpu_bucket = -1
         while True:
             try:
-                sysmon_open = (time.time() < self.sysmon_open_until)
-
                 # 1) Network & Wi-Fi icon (on boot, then every 12s to avoid subprocess churn)
                 if tick % 4 == 0:
                     st = self.net.query_state()
@@ -1502,27 +1980,28 @@ class PortalTrayDaemon:
                         self.remove_icon(TRAY_ID_HOST_USB)
                         self._last_usb_visible = False
 
-                # 4) Host System Monitor icon: lightweight /proc only when dialog is closed
-                # (zero nvidia-smi / ps spawns!), full telemetry when SysMon dialog is open.
-                sm = self.sysmon.query(self.last_lan_ip, detailed=sysmon_open)
+                # 4) Host System Monitor tray icon (lightweight /proc only — dialog refreshes
+                # are driven cleanly by tray98.exe's TIMER_SYSMON_POLL to prevent double-refresh jumps!)
+                sm = self.sysmon.query(self.last_lan_ip, detailed=False)
                 cpu_i = sm["cpu_pct_x10"] // 10
                 cpu_bucket = cpu_i // 5
-                if sysmon_open or tick == 0 or cpu_bucket != last_cpu_bucket:
+                if tick == 0 or cpu_bucket != last_cpu_bucket:
                     last_cpu_bucket = cpu_bucket
                     ram_u_gb = sm["ram_used_mb"] / 1024.0
                     ram_t_gb = sm["ram_total_mb"] / 1024.0
                     tip = f"Host CPU {cpu_i}% | RAM {ram_u_gb:.1f}/{ram_t_gb:.1f}G | GPU {sm['gpu_temp_c']}C"
                     self.push_icon(TRAY_ID_HOST_SYSMON, TKIND_HOST_SYSMON, tip, make_sysmon_cpu_bgra16(cpu_i))
 
-                # Push live SysMon refresh if Win98 dialog is open
-                if sysmon_open:
-                    self.send_sysmon_data(sm)
+                # 5) Enforce active user-selected scheduling policy on any newly-spawned Portal98 apps
+                if os.path.exists(SCHED_CONF):
+                    st_sc = self.sysmon.read_sched_state()
+                    self.sysmon.apply_sched_policy(st_sc["pin_portal"], st_sc["nice0_portal"], write_conf=False)
 
                 tick += 1
             except Exception as e:
                 sys.stderr.write(f"[portal-trayd] poll error: {e}\n")
                 sys.stderr.flush()
-            time.sleep(2.0 if time.time() < self.sysmon_open_until else 3.0)
+            time.sleep(3.0)
 
     # -------------------------------------------------------------------------
     # Linux StatusNotifierItem (SNI) & DBusMenu Integration
@@ -1952,7 +2431,11 @@ class PortalTrayDaemon:
     # -------------------------------------------------------------------------
     def handle_guest_msg(self, mtype: int, payload: bytes) -> None:
         if mtype == TMSG_HELLO:
-            sys.stderr.write("[portal-trayd] Win98 tray98.exe connected!\n")
+            ver = 1
+            if len(payload) >= 4:
+                ver = struct.unpack("<I", payload[:4])[0]
+            self.client_proto_ver = ver
+            sys.stderr.write(f"[portal-trayd] Win98 tray98.exe connected (proto v{ver})!\n")
             sys.stderr.flush()
             self.resend_all_icons()
         elif mtype == TMSG_ICON_CLICK and len(payload) >= 12:
@@ -2000,6 +2483,14 @@ class PortalTrayDaemon:
                 self.send_action_result(ok, TRES_SYSMON, f"Focused slot {pid}" if ok else "Window not running")
             elif op == TSYSMON_OPEN_TERM:
                 send_unix_cmd(BRIDGE_SOCK, "LAUNCH_PORTAL term\t\n")
+            elif op == TSYSMON_SET_SCHED:
+                def _do_sched():
+                    pin_p = bool(pid & TSCHED_PIN_PORTAL)
+                    nice0_p = bool(pid & TSCHED_NICE0_PORTAL)
+                    ok, msg = self.sysmon.apply_sched_policy(pin_p, nice0_p)
+                    self.send_action_result(ok, TRES_SYSMON, msg)
+                    self.send_sysmon_data()
+                threading.Thread(target=_do_sched, daemon=True).start()
 
     # -------------------------------------------------------------------------
     # TCP Server Thread (127.0.0.1:9900) & Unix Control Socket Thread
