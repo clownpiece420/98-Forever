@@ -1078,6 +1078,9 @@ static void do_install_tools(HWND hwnd) {
     total++; ok += copy_tool(root, "PORTAL98\\TRAY98.EXE",      "C:\\TOOLS\\TRAY98.EXE");
     total++; ok += copy_tool(root, "PORTAL98\\PORTAL_OPEN.EXE", "C:\\TOOLS\\PORTALOP.EXE");
     total++; ok += copy_tool(root, "VIOGPU9\\VIOGPUDD.DLL",     "C:\\WINDOWS\\SYSTEM\\VIOGPUDD.DLL");
+    total++; ok += copy_tool(root, "VIOGPU9\\GLIDE2X.DLL",      "C:\\WINDOWS\\SYSTEM\\GLIDE2X.DLL");
+    total++; ok += copy_tool(root, "VIOGPU9\\GLIDE3X.DLL",      "C:\\WINDOWS\\SYSTEM\\GLIDE3X.DLL");
+    total++; ok += copy_tool(root, "VIOGPU9\\VIOGPUGL.DLL",     "C:\\WINDOWS\\SYSTEM\\VIOGPUGL.DLL");
     total++; ok += copy_tool(root, "VIOGPU9\\HOSTGPU.EXE",      "C:\\WINDOWS\\SYSTEM\\HOSTGPU.EXE");
     total++; ok += copy_tool(root, "VMMOUS9\\VMMOUS9.VXD",      "C:\\WINDOWS\\SYSTEM\\VMMOUS9.VXD");
     total++; ok += copy_tool(root, "VMMOUS9\\VMMOUS9D.EXE",     "C:\\WINDOWS\\SYSTEM\\VMMOUS9D.EXE");
@@ -1085,6 +1088,16 @@ static void do_install_tools(HWND hwnd) {
                                  "C:\\WINDOWS\\SYSTEM\\VIOGPU9.VXD",
                                  "C:\\WINDOWS\\SYSTEM\\VIOGPU9.NEW");
     if (vxd_rc > 0) { total++; ok++; }
+    int drv_rc = update_vxd_file(root, "VIOGPU9\\VIOGPU9.DRV",
+                                 "C:\\WINDOWS\\SYSTEM\\VIOGPU9.DRV",
+                                 "C:\\WINDOWS\\SYSTEM\\VIOGPUD.NEW");
+    if (drv_rc > 0) { total++; ok++; }
+    if (drv_rc == 3 && vxd_rc != 3) vxd_rc = 3;
+
+    /* Register OpenGL 1.5 Hardware ICD for stock Win98 SE OPENGL32.DLL */
+    reg_set_sz(HKEY_LOCAL_MACHINE,
+               "Software\\Microsoft\\Windows\\CurrentVersion\\OpenGLDrivers",
+               "VIOGPU", "viogpugl.dll");
 
     /* Copy ourselves to C:\TOOLS\VIRTIO98.EXE as well */
     char selfPath[260];

@@ -14,7 +14,7 @@ A minimal, hardware-agnostic **Debian 13 (`trixie`) Stable** micro-host that boo
 | **Audio + Mixer** | `viosnd9.vxd` + `viosnd9.drv` (VirtIO-Sound) | PipeWire / WirePlumber + `win98-audio-sync` IVSHMEM |
 | **Native 9P + FUSE3** | `viofs9.vxd` (`L:\`) + `win98bridge.exe` | QEMU `virtio-9p-pci` + `win98-fuse` (`/mnt/win98/C`) |
 | **Mouse** | `vmmous9.vxd` + `vmmous9d.exe` | XInput2 `XI_RawMotion` + IVSHMEM 360° FPS mouselook |
-| **Modern Linux Apps** | `portal98.exe` + `tray98.exe` + `sysmon98.exe` + `portal_open.exe` | `win98-compositor` + `portal-hostd` + `portal-trayd` + `portal-appsync` |
+| **Modern Linux Apps** | `portal98.exe` + `tray98.exe` (Tray + SysMon) + `portal_open.exe` | `win98-compositor` + `portal-hostd` + `portal-trayd` + `portal-appsync` |
 | **Display & Early Boot** | Fullscreen Win98SE on `tty1` | `cirno-bios` (initramfs POST/Setup/Backups) → Bare Xorg Direct-Flip `win98-compositor` |
 
 ## Option 1 (Primary): Official Debian 13 Installer ISO (`d-i`)

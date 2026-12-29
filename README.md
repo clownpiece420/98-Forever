@@ -132,7 +132,7 @@ See [BUILDING.md](BUILDING.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [applian
 - `drivers/viosnd9x/` — VirtIO-Sound driver (`viosnd9.vxd`, `viosnd9.drv`)
 - `drivers/viofs9x/` — VirtIO-9P `IFSMgr` network filesystem driver (`viofs9.vxd`, mounts Linux home as `L:\`)
 - `drivers/vmmous9x/` — Seamless absolute & raw 360° FPS mouse VxD/agent (`vmmous9.vxd`, `vmmous9d.exe`)
-- `drivers/portal98/` — Stage-3 GPU compositor (`win98_compositor.c`), portal XWM (`portal_hostd.c`), Win98 portal/setup wizard/system monitor (`portal98.c`, `virtio98.c`, `sysmon98.c`), `win98-fuse`, and NVIDIA 550 sync shims
+- `drivers/portal98/` — Stage-3 GPU compositor (`win98_compositor.c`), portal XWM (`portal_hostd.c`), Win98 portal/tray/system monitor/setup wizard (`portal98.c`, `tray98.c`, `virtio98.c`), `win98-fuse`, and NVIDIA 550 sync shims
 - `appliance/` — Debian 13 micro-host runtime (`win98-session`, `win98-ctl`, `win98-prepare-disk`), **CIRNO-9 (`⑨-BIOS`)** (`appliance/bios/`), and installer/live ISO builders
 - `scripts/` — Build, staging, and runtime helper scripts
 - `smoke-test/` — 512-byte x86 boot sector for KVM + VirtIO PCI + Port `0xE9` bring-up

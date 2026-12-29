@@ -35,7 +35,7 @@ Windows 98 SE runs under KVM (`qemu-system-i386 -enable-kvm -cpu host`) with zer
 ## 3. Portal XWM & Shell Integration (`portal-hostd` ↔ `portal98.exe`)
 
 - `portal-hostd` acts as an authoritative ICCCM/EWMH X11 Window Manager for each rootless Xwayland display (uniform `CreateNotify` lifecycle, Sommelier single-in-flight `XSyncAlarm` configure barrier, `_MOTIF_WM_HINTS` CSD, `XShape`, in-process `CLIPBOARD` + `INCR`, `XDND v5`).
-- `portal98.exe` creates matching native Win98 HWNDs, publishes live geometry/Z-order/clip-rects into IVSHMEM v2, extracts Win98's 12 live native `HCURSOR` bitmaps on connect for 0-hop unified host cursor rendering, bridges Win98 `HKCR` file associations to Linux apps, and integrates natively with the Win98 taskbar, Alt-Tab switcher, Start Menu, and Host System Monitor (`sysmon98.exe`, live CPU pinning & nice-0 policy controls).
+- `portal98.exe` creates matching native Win98 HWNDs, publishes live geometry/Z-order/clip-rects into IVSHMEM v2, extracts Win98's 12 live native `HCURSOR` bitmaps on connect for 0-hop unified host cursor rendering, bridges Win98 `HKCR` file associations to Linux apps, and integrates natively with the Win98 taskbar, Alt-Tab switcher, and Start Menu; `tray98.exe` bridges Linux system tray icons and provides the native Win98 Host System Monitor (live CPU pinning & nice-0 policy controls).
 
 ## 4. Early-Boot Setup, Backups & Diagnostics (`CIRNO-9 / ⑨-BIOS`)
 

@@ -9,7 +9,7 @@ help:
 	@echo "  make guest-drivers  - Build ALL Windows 98 SE guest drivers & agents (MinGW + Open Watcom)"
 	@echo "  make guest-mingw    - Build MinGW-only Win98 drivers/agents (vioscsi9, vionet9, portal98, d3d/tools)"
 	@echo "  make guest-watcom   - Build Open Watcom Win98 VxD/16-bit DRV drivers (viogpu9, viosnd9, viofs9, vmmous9)"
-	@echo "  make host-daemons   - Build ALL 5 Debian 13 Linux host binaries (win98-compositor, portal-hostd, win98-fuse, NV550 layers)"
+	@echo "  make host-daemons   - Build Debian 13 Linux host binaries (win98-compositor, portal-hostd, win98-fuse, cirno-bios, NV550 layers)"
 	@echo "  make deploy-iso     - Build guest drivers & pack open-source images/deploy.iso"
 	@echo "  make deb            - Build Debian 13 ABI-matched appliance/out/win98-virtio-appliance_*.deb (requires sudo)"
 	@echo "  make installer-iso  - Build primary Debian 13 d-i bare-metal Installer ISO (win98-debian-installer.iso)"
@@ -83,5 +83,6 @@ clean:
 	$(MAKE) -C drivers/viofs9x   clean
 	$(MAKE) -C drivers/vmmous9x  clean
 	$(MAKE) -C drivers/portal98  clean
+	$(MAKE) -C appliance/bios    clean
 	rm -f smoke-test/smoke.img
 	rm -rf scripts/__pycache__ tools/__pycache__ drivers/*/__pycache__

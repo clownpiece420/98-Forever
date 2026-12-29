@@ -254,6 +254,7 @@ win98_build_and_install_daemons() {
       /usr/local/bin/win98-fuse \
       /usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so \
       /usr/lib/x86_64-linux-gnu/libVkLayer_win98_nv550_sync.so
+    [[ -x /usr/local/bin/cirno-bios ]] && strip /usr/local/bin/cirno-bios || true
   fi
   ldconfig || true
 }

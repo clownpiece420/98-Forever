@@ -120,6 +120,7 @@ if [[ "${NATIVE_BUILD}" == "1" ]]; then
     "${PKG_ROOT}/usr/local/bin/win98-fuse" \
     "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/libwin98_nv550_sync.so" \
     "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/libVkLayer_win98_nv550_sync.so"
+  [[ -x "${PKG_ROOT}/usr/local/bin/cirno-bios" ]] && strip "${PKG_ROOT}/usr/local/bin/cirno-bios" || true
 else
   # Minimal Debian 13 build chroot (fast: only runtime shared libs + build headers)
   CHROOT_LIBS=(
@@ -154,8 +155,8 @@ apt-mark manual \
   libx11-6 libxext6 libxtst6 libxfixes3 libxrender1 libxrandr2 libxi6 libxcursor1 \
   libxcb1 libxcb-present0 libdrm2 libpng16-16t64 zlib1g libfuse3-4 >/dev/null
 apt-get purge -y --auto-remove "${WIN98_BUILD_PKGS[@]}" >/dev/null
-for bin in /usr/local/bin/win98-compositor /usr/local/bin/portal-hostd /usr/local/bin/win98-fuse; do
-  if ldd "${bin}" | grep -q "not found"; then
+for bin in /usr/local/bin/win98-compositor /usr/local/bin/portal-hostd /usr/local/bin/win98-fuse /usr/local/bin/cirno-bios; do
+  if [ -x "${bin}" ] && ldd "${bin}" | grep -q "not found"; then
     echo "ERROR: Missing shared library in ${bin}:" >&2
     ldd "${bin}" >&2
     exit 1

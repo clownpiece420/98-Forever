@@ -2,8 +2,8 @@
 
 ## Default Security Posture (Public Builds)
 - **No baked SSH keys or default root passwords:** Public builds produced by
-  `appliance/build-appliance-iso.sh` and `appliance/build-appliance-image.sh`
-  do **not** embed any SSH keys, disable SSH password authentication
+  `appliance/build-installer-iso.sh`, `appliance/build-live-iso.sh`, and
+  `appliance/build-appliance-image.sh` do **not** embed any SSH keys, disable SSH password authentication
   (`PasswordAuthentication no`, `PermitRootLogin prohibit-password`), and lock
   the `root` account unless explicitly overridden with `--ssh-pubkey`,
   `--admin-pass`, or `--dev-debug`.
