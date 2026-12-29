@@ -804,8 +804,16 @@ typedef struct compositor {
     GLuint     prog_fs;
     GLuint     prog_base;
     GLuint     prog_slot;
+    GLuint     prog_cursor;
     GLuint     vao;
     GLuint     dummy_tex;
+
+    /* Program 4 (prog_cursor: VSync-latched Premultiplied RGBA8 GL Cursor; Render Thread only) */
+    GLint      u_cur_ndc_rect;
+    GLint      u_cur_uv_bounds;
+    GLint      u_cur_tex;
+    GLuint     gl_cur_tex;
+    uint64_t   gl_cur_rt_tex_gen;
 
     /* Program 1 (prog_fs: 1-fetch Fullscreen Bypass) uniform locations (Render Thread only) */
     GLint      u_fs_ndc_rect;
@@ -910,6 +918,25 @@ typedef struct compositor {
     size_t           cursor_argb_sz;
     int              cursor_scaled_vw, cursor_scaled_vh;
     uint32_t         cursor_scaled_gw, cursor_scaled_gh;
+
+    /* VSync-latched GL Cursor (eliminates un-VSynced Xorg HWCursor scanline split/flicker
+     * on high-polling-rate mice; default ON, opt-out via WIN98_GL_CURSOR=0) */
+    bool             use_gl_cursor;       /* Immutable after startup */
+    bool             gl_cur_in_win;       /* Main Thread only: true while pointer is inside c->xwin */
+    bool             gl_cur_visible_mt;   /* Main Thread shadow of gl_cur_visible */
+    uint64_t         gl_cur_hash_mt;      /* Main Thread: FNV-1a hash of last published cursor bitmap */
+    int              gl_cur_w_mt, gl_cur_h_mt;
+    int              gl_cur_hx_mt, gl_cur_hy_mt;
+    bool             gl_cur_scale_mt;
+    int              gl_cur_x;            /* Atomic host window X (Main writes, Render reads lock-free) */
+    int              gl_cur_y;            /* Atomic host window Y (Main writes, Render reads lock-free) */
+    bool             gl_cur_visible;      /* Guarded by c->lock */
+    bool             gl_cur_scale_guest;  /* Guarded by c->lock: scale by (vpw/gw, vph/gh) */
+    int              gl_cur_w, gl_cur_h;  /* Guarded by c->lock */
+    int              gl_cur_hx, gl_cur_hy;/* Guarded by c->lock */
+    uint64_t         gl_cur_tex_gen;      /* Guarded by c->lock: bumped only when bitmap/dims change */
+    uint8_t         *gl_cur_rgba;         /* Guarded by c->lock: premultiplied RGBA8 top-down */
+    size_t           gl_cur_rgba_cap;     /* Guarded by c->lock */
 
     /* True Raw Relative 360-Degree FPS Mouselook (#44) & Native Wayland Seat Input (Main Thread only) */
     bool             has_xi2;
@@ -1200,6 +1227,16 @@ static const char *k_frag_slot_src =
     "    vec2 uv = clamp(u_slot_uv_rect.xy + puv * u_slot_uv_rect.zw, uv_min, uv_max);\n"
     "    vec4 s = texture(u_slot, uv);\n"
     "    fragColor = vec4(s.rgb, 1.0);\n"
+    "}\n";
+
+static const char *k_frag_cursor_src =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec2 v_uv;\n"
+    "out vec4 fragColor;\n"
+    "uniform sampler2D u_cur;\n"
+    "void main() {\n"
+    "    fragColor = texture(u_cur, v_uv);\n"
     "}\n";
 
 /* ============================================================================
@@ -2216,11 +2253,12 @@ static bool init_egl_gl_rt(compositor_t *c) {
             gl_vendor ? gl_vendor : "unknown",
             (const char *)glGetString(GL_RENDERER),
             (const char *)glGetString(GL_VERSION));
-    fprintf(stderr, "[win98-compositor] DMA-BUF import=%d modifiers=%d fence=%d explicit_sync=%d nvidia=%d timer_query=%d late_latch=%d redzone=%uus slots=%u render_dev=0x%lx window=%dx%d\n",
+    fprintf(stderr, "[win98-compositor] DMA-BUF import=%d modifiers=%d fence=%d explicit_sync=%d nvidia=%d timer_query=%d late_latch=%d redzone=%uus gl_cursor=%d slots=%u render_dev=0x%lx window=%dx%d\n",
             (int)c->has_dmabuf_import, (int)c->has_dmabuf_modifiers,
             (int)c->has_fence_sync, (int)c->has_explicit_sync,
             (int)c->is_nvidia, (int)c->has_timer_query,
             (int)c->late_latch_enabled, (unsigned)c->redzone_us,
+            (int)c->use_gl_cursor,
             (unsigned)STAGE3_MAX_SLOTS,
             (unsigned long)c->drm_render_dev, c->win_w, c->win_h);
 
@@ -2232,11 +2270,12 @@ static bool init_egl_gl_rt(compositor_t *c) {
     if (!vs) {
         goto fail;
     }
-    c->prog_fs   = link_program_rt(vs, k_frag_fs_src,   "prog_fs");
-    c->prog_base = link_program_rt(vs, k_frag_base_src, "prog_base");
-    c->prog_slot = link_program_rt(vs, k_frag_slot_src, "prog_slot");
+    c->prog_fs     = link_program_rt(vs, k_frag_fs_src,     "prog_fs");
+    c->prog_base   = link_program_rt(vs, k_frag_base_src,   "prog_base");
+    c->prog_slot   = link_program_rt(vs, k_frag_slot_src,   "prog_slot");
+    c->prog_cursor = link_program_rt(vs, k_frag_cursor_src, "prog_cursor");
     glDeleteShader(vs);
-    if (!c->prog_fs || !c->prog_base || !c->prog_slot) {
+    if (!c->prog_fs || !c->prog_base || !c->prog_slot || !c->prog_cursor) {
         goto fail;
     }
 
@@ -2268,6 +2307,10 @@ static bool init_egl_gl_rt(compositor_t *c) {
     c->u_sl_slot_tex_inv  = glGetUniformLocation(c->prog_slot, "u_slot_tex_inv");
     c->u_sl_scale_to_rect = glGetUniformLocation(c->prog_slot, "u_scale_to_rect");
 
+    c->u_cur_ndc_rect  = glGetUniformLocation(c->prog_cursor, "u_ndc_rect");
+    c->u_cur_uv_bounds = glGetUniformLocation(c->prog_cursor, "u_uv_bounds");
+    c->u_cur_tex       = glGetUniformLocation(c->prog_cursor, "u_cur");
+
     /* Bind static texture sampler units once per program */
     glUseProgram(c->prog_fs);
     glUniform1i(c->u_fs_slot, 0);
@@ -2276,6 +2319,8 @@ static bool init_egl_gl_rt(compositor_t *c) {
     glUseProgram(c->prog_slot);
     glUniform1i(c->u_sl_win98, 0);
     glUniform1i(c->u_sl_slot, 1);
+    glUseProgram(c->prog_cursor);
+    glUniform1i(c->u_cur_tex, 0);
     glUseProgram(0);
 
     glGenVertexArrays(1, &c->vao);
@@ -2295,11 +2340,13 @@ fail:
             c->glDeleteQueriesEXT(4, c->timer_queries);
             c->timer_query_allocated = false;
         }
-        if (c->dummy_tex) { glDeleteTextures(1, &c->dummy_tex); c->dummy_tex = 0; }
-        if (c->vao)       { glDeleteVertexArrays(1, &c->vao);   c->vao = 0; }
-        if (c->prog_fs)   { glDeleteProgram(c->prog_fs);        c->prog_fs = 0; }
-        if (c->prog_base) { glDeleteProgram(c->prog_base);      c->prog_base = 0; }
-        if (c->prog_slot) { glDeleteProgram(c->prog_slot);      c->prog_slot = 0; }
+        if (c->dummy_tex)   { glDeleteTextures(1, &c->dummy_tex);  c->dummy_tex = 0; }
+        if (c->gl_cur_tex)  { glDeleteTextures(1, &c->gl_cur_tex); c->gl_cur_tex = 0; }
+        if (c->vao)         { glDeleteVertexArrays(1, &c->vao);    c->vao = 0; }
+        if (c->prog_fs)     { glDeleteProgram(c->prog_fs);         c->prog_fs = 0; }
+        if (c->prog_base)   { glDeleteProgram(c->prog_base);       c->prog_base = 0; }
+        if (c->prog_slot)   { glDeleteProgram(c->prog_slot);       c->prog_slot = 0; }
+        if (c->prog_cursor) { glDeleteProgram(c->prog_cursor);     c->prog_cursor = 0; }
     }
     if (c->egl_dpy != EGL_NO_DISPLAY) {
         eglMakeCurrent(c->egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -3023,8 +3070,33 @@ static void *render_thread_fn(void *arg) {
         /* Snapshot active Stage-3 portal slots & lock-refcount their DMA-BUFs */
         slot_snap_t snap[STAGE3_MAX_SLOTS];
         memset(snap, 0, sizeof(snap));
+        bool     cur_visible     = false;
+        bool     cur_scale_guest = false;
+        int      cur_w = 0, cur_h = 0, cur_hx = 0, cur_hy = 0;
+        uint64_t cur_tex_gen     = 0ULL;
+        uint8_t *cur_rgba_upload = NULL;
         bool fs_win98_guard = false;
         if (do_draw) {
+            if (c->use_gl_cursor) {
+                cur_visible     = c->gl_cur_visible;
+                cur_scale_guest = c->gl_cur_scale_guest;
+                cur_w           = c->gl_cur_w;
+                cur_h           = c->gl_cur_h;
+                cur_hx          = c->gl_cur_hx;
+                cur_hy          = c->gl_cur_hy;
+                cur_tex_gen     = c->gl_cur_tex_gen;
+                if (cur_visible && cur_w > 0 && cur_h > 0 &&
+                    cur_tex_gen != 0ULL && cur_tex_gen != c->gl_cur_rt_tex_gen &&
+                    c->gl_cur_rgba != NULL) {
+                    size_t csz = (size_t)cur_w * (size_t)cur_h * 4u;
+                    if (csz <= c->gl_cur_rgba_cap) {
+                        cur_rgba_upload = (uint8_t *)malloc(csz);
+                        if (cur_rgba_upload) {
+                            memcpy(cur_rgba_upload, c->gl_cur_rgba, csz);
+                        }
+                    }
+                }
+            }
             uint32_t clamp_gw = c->win98_rt_w ? c->win98_rt_w : c->win98_w;
             uint32_t clamp_gh = c->win98_rt_h ? c->win98_rt_h : c->win98_h;
             uint64_t snap_now = now_ms();
@@ -3378,6 +3450,25 @@ static void *render_thread_fn(void *arg) {
             }
         }
 
+        if (cur_rgba_upload) {
+            if (!c->gl_cur_tex) {
+                glGenTextures(1, &c->gl_cur_tex);
+                glBindTexture(GL_TEXTURE_2D, c->gl_cur_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            } else {
+                glBindTexture(GL_TEXTURE_2D, c->gl_cur_tex);
+            }
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)cur_w, (GLsizei)cur_h,
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, cur_rgba_upload);
+            free(cur_rgba_upload);
+            cur_rgba_upload = NULL;
+            c->gl_cur_rt_tex_gen = cur_tex_gen;
+        }
+
         /* 4. Draw composite frame (wrapped in non-blocking 4-slot GL_TIME_ELAPSED_EXT ring) */
         poll_timer_queries_rt(c);
         uint64_t cpu_draw_t0 = now_us();
@@ -3612,6 +3703,57 @@ static void *render_thread_fn(void *arg) {
             render_composite_pass_rt(c, active_w98_tex, active_w98_yflip, w98_uv_rect,
                                      gw, gh, vpx, vpy, vpw, vph,
                                      draw_items, n_draw, n_tomb);
+        }
+
+        /* VSync-latched GL Cursor pass: reads latest atomic host pointer coords right before
+         * flush so cursor movement is 100% locked to monitor VBlank (zero scanline split/flicker!). */
+        if (c->use_gl_cursor && cur_visible && c->gl_cur_tex != 0 &&
+            c->gl_cur_rt_tex_gen != 0ULL &&
+            cur_w > 0 && cur_h > 0 && win_w > 0 && win_h > 0) {
+            int mx = __atomic_load_n(&c->gl_cur_x, __ATOMIC_ACQUIRE);
+            int my = __atomic_load_n(&c->gl_cur_y, __ATOMIC_ACQUIRE);
+            int dw = cur_w, dh = cur_h;
+            int dhx = cur_hx, dhy = cur_hy;
+            if (cur_scale_guest && gw > 0u && gh > 0u && vpw > 0 && vph > 0) {
+                double sx = (double)vpw / (double)gw;
+                double sy = (double)vph / (double)gh;
+                if (sx < 0.98 || sx > 1.02 || sy < 0.98 || sy > 1.02) {
+                    dw  = (int)(cur_w * sx + 0.5);
+                    dh  = (int)(cur_h * sy + 0.5);
+                    dhx = (int)(cur_hx * sx + 0.5);
+                    dhy = (int)(cur_hy * sy + 0.5);
+                    if (dw < 8) dw = 8;
+                    if (dh < 8) dh = 8;
+                    if (dw > 128) dw = 128;
+                    if (dh > 128) dh = 128;
+                }
+            }
+            if (dhx < 0) dhx = 0;
+            if (dhy < 0) dhy = 0;
+            if (dhx >= dw) dhx = dw - 1;
+            if (dhy >= dh) dhy = dh - 1;
+
+            int px0 = mx - dhx;
+            int py0 = my - dhy;
+            int px1 = px0 + dw;
+            int py1 = py0 + dh;
+            float ndc_x0    = ((float)px0 / (float)win_w) * 2.0f - 1.0f;
+            float ndc_x1    = ((float)px1 / (float)win_w) * 2.0f - 1.0f;
+            float ndc_y_top = 1.0f - ((float)py0 / (float)win_h) * 2.0f;
+            float ndc_y_bot = 1.0f - ((float)py1 / (float)win_h) * 2.0f;
+
+            glViewport(0, 0, win_w, win_h);
+            glBindVertexArray(c->vao);
+            glDisable(GL_SCISSOR_TEST);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(c->prog_cursor);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, c->gl_cur_tex);
+            glUniform4f(c->u_cur_ndc_rect, ndc_x0, ndc_y_bot, ndc_x1, ndc_y_top);
+            glUniform4f(c->u_cur_uv_bounds, 0.0f, 0.0f, 1.0f, 1.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDisable(GL_BLEND);
         }
 
         if (tq_started) {
@@ -4166,12 +4308,14 @@ static void *render_thread_fn(void *arg) {
         c->glDeleteQueriesEXT(4, c->timer_queries);
         c->timer_query_allocated = false;
     }
-    if (c->win98_tex) glDeleteTextures(1, &c->win98_tex);
-    if (c->dummy_tex) glDeleteTextures(1, &c->dummy_tex);
+    if (c->win98_tex)  glDeleteTextures(1, &c->win98_tex);
+    if (c->gl_cur_tex) { glDeleteTextures(1, &c->gl_cur_tex); c->gl_cur_tex = 0; }
+    if (c->dummy_tex)  glDeleteTextures(1, &c->dummy_tex);
     if (c->vao) glDeleteVertexArrays(1, &c->vao);
-    if (c->prog_fs)   { glDeleteProgram(c->prog_fs);   c->prog_fs = 0; }
-    if (c->prog_base) { glDeleteProgram(c->prog_base); c->prog_base = 0; }
-    if (c->prog_slot) { glDeleteProgram(c->prog_slot); c->prog_slot = 0; }
+    if (c->prog_fs)     { glDeleteProgram(c->prog_fs);     c->prog_fs = 0; }
+    if (c->prog_base)   { glDeleteProgram(c->prog_base);   c->prog_base = 0; }
+    if (c->prog_slot)   { glDeleteProgram(c->prog_slot);   c->prog_slot = 0; }
+    if (c->prog_cursor) { glDeleteProgram(c->prog_cursor); c->prog_cursor = 0; }
     vblank_cleanup_rt(c);
     if (c->egl_dpy != EGL_NO_DISPLAY) {
         eglMakeCurrent(c->egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -4195,6 +4339,8 @@ static void *render_thread_fn(void *arg) {
 static void schedule_idle_cb_timer_mt(compositor_t *c);
 static void update_low_latency_present_mt(compositor_t *c);
 static void apply_active_host_cursor_mt(compositor_t *c);
+static void update_gl_cursor_pos_mt(compositor_t *c, int x, int y);
+static void sync_gl_cursor_pos_from_x11_mt(compositor_t *c);
 static void rebuild_win98_std_cursor_mt(compositor_t *c, unsigned shape);
 static void rebuild_all_win98_std_cursors_mt(compositor_t *c);
 static wl_surf_state_t *wl_get_locked_surf_mt(compositor_t *c);
@@ -9302,17 +9448,178 @@ static void stage_pixman_rect(compositor_t *c, int x, int y, int w, int h,
     arm_w98_shm_recheck_timer_mt(c);
 }
 
+static uint64_t gl_cur_hash_argb(const uint8_t *src, int w, int h, int stride_bytes,
+                                 bool src_premul, bool is_xrgb) {
+    uint64_t hv = 14695981039346656037ULL;
+    uint32_t meta = ((uint32_t)w & 0xFFFFu) | (((uint32_t)h & 0xFFFFu) << 16);
+    hv ^= (uint64_t)meta;         hv *= 1099511628211ULL;
+    hv ^= (uint64_t)(src_premul ? 1u : 0u) | ((uint64_t)(is_xrgb ? 2u : 0u));
+    hv *= 1099511628211ULL;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = src + (size_t)y * (size_t)stride_bytes;
+        for (int x = 0; x < w; x++) {
+            uint32_t px = 0;
+            memcpy(&px, row + (size_t)x * 4u, 4u);
+            if (is_xrgb) px |= 0xFF000000u;
+            hv ^= (uint64_t)px;
+            hv *= 1099511628211ULL;
+        }
+    }
+    return hv ? hv : 1ULL;
+}
+
+static void publish_gl_cursor_mt(compositor_t *c, bool visible,
+                                 const uint8_t *src_argb, int w, int h, int stride_bytes,
+                                 int hx, int hy, bool src_premul, bool is_xrgb, bool scale_guest) {
+    if (!c->use_gl_cursor) return;
+
+    bool eff_vis = visible && c->gl_cur_in_win &&
+                   src_argb != NULL && w > 0 && h > 0 && w <= 256 && h <= 256 &&
+                   stride_bytes >= w * 4;
+    if (!eff_vis) {
+        if (!c->gl_cur_visible_mt) return;
+        c->gl_cur_visible_mt = false;
+        pthread_mutex_lock(&c->lock);
+        c->gl_cur_visible = false;
+        c->render_dirty   = true;
+        if (!c->in_swap) pthread_cond_signal(&c->cond);
+        pthread_mutex_unlock(&c->lock);
+        return;
+    }
+
+    if (hx < 0) hx = 0;
+    if (hy < 0) hy = 0;
+    if (hx >= w) hx = w - 1;
+    if (hy >= h) hy = h - 1;
+
+    uint64_t hv = gl_cur_hash_argb(src_argb, w, h, stride_bytes, src_premul, is_xrgb);
+    bool same_bmp = (c->gl_cur_hash_mt == hv &&
+                     c->gl_cur_w_mt == w &&
+                     c->gl_cur_h_mt == h);
+    if (same_bmp) {
+        if (c->gl_cur_visible_mt &&
+            c->gl_cur_hx_mt == hx &&
+            c->gl_cur_hy_mt == hy &&
+            c->gl_cur_scale_mt == scale_guest) {
+            return;
+        }
+        c->gl_cur_visible_mt = true;
+        c->gl_cur_hx_mt      = hx;
+        c->gl_cur_hy_mt      = hy;
+        c->gl_cur_scale_mt   = scale_guest;
+        pthread_mutex_lock(&c->lock);
+        c->gl_cur_visible     = true;
+        c->gl_cur_hx          = hx;
+        c->gl_cur_hy          = hy;
+        c->gl_cur_scale_guest = scale_guest;
+        c->render_dirty       = true;
+        if (!c->in_swap) pthread_cond_signal(&c->cond);
+        pthread_mutex_unlock(&c->lock);
+        return;
+    }
+
+    size_t sz = (size_t)w * (size_t)h * 4u;
+    uint8_t *rgba = (uint8_t *)malloc(sz);
+    if (!rgba) return;
+
+    /* Convert little-endian 0xAARRGGBB ([B,G,R,A]) -> GL_RGBA premultiplied ([R,G,B,A]) */
+    for (int y = 0; y < h; y++) {
+        const uint8_t *srow = src_argb + (size_t)y * (size_t)stride_bytes;
+        uint8_t *drow = rgba + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; x++) {
+            uint32_t px = 0;
+            memcpy(&px, srow + (size_t)x * 4u, 4u);
+            uint32_t a = is_xrgb ? 0xFFu : ((px >> 24) & 0xFFu);
+            uint32_t r = (px >> 16) & 0xFFu;
+            uint32_t g = (px >>  8) & 0xFFu;
+            uint32_t b =  px        & 0xFFu;
+            if (a == 0u) {
+                r = g = b = 0u;
+            } else if (!src_premul && a < 255u) {
+                r = (r * a + 127u) / 255u;
+                g = (g * a + 127u) / 255u;
+                b = (b * a + 127u) / 255u;
+            }
+            drow[x * 4 + 0] = (uint8_t)r;
+            drow[x * 4 + 1] = (uint8_t)g;
+            drow[x * 4 + 2] = (uint8_t)b;
+            drow[x * 4 + 3] = (uint8_t)a;
+        }
+    }
+
+    uint8_t *old_buf = NULL;
+    pthread_mutex_lock(&c->lock);
+    old_buf               = c->gl_cur_rgba;
+    c->gl_cur_rgba        = rgba;
+    c->gl_cur_rgba_cap    = sz;
+    c->gl_cur_w           = w;
+    c->gl_cur_h           = h;
+    c->gl_cur_hx          = hx;
+    c->gl_cur_hy          = hy;
+    c->gl_cur_scale_guest = scale_guest;
+    c->gl_cur_visible     = true;
+    c->gl_cur_tex_gen++;
+    c->render_dirty       = true;
+    if (!c->in_swap) pthread_cond_signal(&c->cond);
+    pthread_mutex_unlock(&c->lock);
+    free(old_buf);
+
+    c->gl_cur_visible_mt = true;
+    c->gl_cur_hash_mt    = hv;
+    c->gl_cur_w_mt       = w;
+    c->gl_cur_h_mt       = h;
+    c->gl_cur_hx_mt      = hx;
+    c->gl_cur_hy_mt      = hy;
+    c->gl_cur_scale_mt   = scale_guest;
+}
+
+static void update_gl_cursor_pos_mt(compositor_t *c, int x, int y) {
+    int prev_x = __atomic_load_n(&c->gl_cur_x, __ATOMIC_RELAXED);
+    int prev_y = __atomic_load_n(&c->gl_cur_y, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->gl_cur_x, x, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->gl_cur_y, y, __ATOMIC_RELEASE);
+    if (c->use_gl_cursor && c->gl_cur_visible_mt && c->gl_cur_in_win &&
+        (x != prev_x || y != prev_y)) {
+        pthread_mutex_lock(&c->lock);
+        c->render_dirty = true;
+        if (!c->in_swap) pthread_cond_signal(&c->cond);
+        pthread_mutex_unlock(&c->lock);
+    }
+}
+
+static void sync_gl_cursor_pos_from_x11_mt(compositor_t *c) {
+    if (!c->use_gl_cursor || !c->xdpy || !c->xwin) return;
+    Window q_root = None, q_child = None;
+    int q_rx = 0, q_ry = 0, q_wx = 0, q_wy = 0;
+    unsigned int q_mask = 0;
+    if (XQueryPointer(c->xdpy, c->xwin, &q_root, &q_child,
+                      &q_rx, &q_ry, &q_wx, &q_wy, &q_mask)) {
+        c->last_host_mx = q_wx;
+        c->last_host_my = q_wy;
+        if (c->fullscreen || (q_wx >= 0 && q_wy >= 0 && q_wx < c->win_w && q_wy < c->win_h)) {
+            c->gl_cur_in_win = true;
+        }
+        update_gl_cursor_pos_mt(c, q_wx, q_wy);
+    }
+}
+
 static void apply_active_host_cursor_mt(compositor_t *c) {
     if (c->shutting_down || !c->xdpy || !c->xwin) return;
     Cursor want = None;
+    bool   gl_resolved = false;
+
     if (c->pointer_grabbed || wl_get_locked_surf_mt(c) != NULL || c->win98_rel_active) {
         want = c->invis_cursor;
+        publish_gl_cursor_mt(c, false, NULL, 0, 0, 0, 0, 0, false, false, false);
+        gl_resolved = true;
     } else if (c->wl_ptr_focus_surf != NULL && c->wl_ptr_focus_surf->owner != NULL) {
         portal_client_t *cli = c->wl_ptr_focus_surf->owner;
         cli->cursor_blank = false;
         if (cli->cursor_has_set) {
             if (cli->cursor_hidden) {
                 want = c->invis_cursor;
+                publish_gl_cursor_mt(c, false, NULL, 0, 0, 0, 0, 0, false, false, false);
+                gl_resolved = true;
             } else if (cli->cursor_surf && cli->cursor_surf->cursor_rgba &&
                        cli->cursor_surf->cursor_w > 0 && cli->cursor_surf->cursor_h > 0) {
                 wl_surf_state_t *sf = cli->cursor_surf;
@@ -9327,10 +9634,25 @@ static void apply_active_host_cursor_mt(compositor_t *c) {
                 if (std_shape == WL_CUR_SHAPE_NONE) {
                     cli->cursor_blank = true;
                     want = c->invis_cursor;
+                    publish_gl_cursor_mt(c, false, NULL, 0, 0, 0, 0, 0, false, false, false);
+                    gl_resolved = true;
                 } else if (std_shape >= 0 && std_shape < (int)STAGE3_WIN98_STD_CURSORS) {
-                    want = (c->win98_std_cur[std_shape].x11_cur != None)
-                           ? c->win98_std_cur[std_shape].x11_cur
-                           : ((c->cursor_shown && c->guest_cursor != None) ? c->guest_cursor : c->invis_cursor);
+                    if (c->use_gl_cursor && c->win98_std_cur[std_shape].argb != NULL &&
+                        c->win98_std_cur[std_shape].w > 0 && c->win98_std_cur[std_shape].h > 0) {
+                        publish_gl_cursor_mt(c, true,
+                                             (const uint8_t *)c->win98_std_cur[std_shape].argb,
+                                             c->win98_std_cur[std_shape].w,
+                                             c->win98_std_cur[std_shape].h,
+                                             c->win98_std_cur[std_shape].w * 4,
+                                             c->win98_std_cur[std_shape].hx,
+                                             c->win98_std_cur[std_shape].hy,
+                                             true, false, true);
+                        gl_resolved = true;
+                    } else if (!c->use_gl_cursor) {
+                        want = (c->win98_std_cur[std_shape].x11_cur != None)
+                               ? c->win98_std_cur[std_shape].x11_cur
+                               : ((c->cursor_shown && c->guest_cursor != None) ? c->guest_cursor : c->invis_cursor);
+                    }
                 } else {
                     bool seen = false;
                     for (int k = 0; k < c->logged_custom_cur_n; k++) {
@@ -9345,29 +9667,50 @@ static void apply_active_host_cursor_mt(compositor_t *c) {
                                 sf->cursor_w, sf->cursor_h, cli->cursor_hx, cli->cursor_hy,
                                 (unsigned long long)chash);
                     }
-                    cli->cursor_x11 = c->cursor_cache
-                        ? wl_cursor_cache_get(c->cursor_cache,
-                                              sf->cursor_rgba,
-                                              sf->cursor_w, sf->cursor_h,
-                                              sf->cursor_stride,
-                                              cli->cursor_hx, cli->cursor_hy,
-                                              sf->cursor_is_xrgb)
-                        : None;
-                    if (cli->cursor_x11 != None) {
-                        want = cli->cursor_x11;
+                    if (c->use_gl_cursor) {
+                        publish_gl_cursor_mt(c, true,
+                                             (const uint8_t *)sf->cursor_rgba,
+                                             sf->cursor_w, sf->cursor_h, sf->cursor_stride,
+                                             cli->cursor_hx, cli->cursor_hy,
+                                             true, sf->cursor_is_xrgb, false);
+                        gl_resolved = true;
                     } else {
-                        want = (c->cursor_shown && c->guest_cursor != None) ? c->guest_cursor : c->invis_cursor;
+                        cli->cursor_x11 = c->cursor_cache
+                            ? wl_cursor_cache_get(c->cursor_cache,
+                                                  sf->cursor_rgba,
+                                                  sf->cursor_w, sf->cursor_h,
+                                                  sf->cursor_stride,
+                                                  cli->cursor_hx, cli->cursor_hy,
+                                                  sf->cursor_is_xrgb)
+                            : None;
+                        if (cli->cursor_x11 != None) {
+                            want = cli->cursor_x11;
+                        } else {
+                            want = (c->cursor_shown && c->guest_cursor != None) ? c->guest_cursor : c->invis_cursor;
+                        }
                     }
                 }
-            } else {
-                want = (c->cursor_shown && c->guest_cursor != None) ? c->guest_cursor : c->invis_cursor;
             }
-        } else {
-            want = (c->cursor_shown && c->guest_cursor != None) ? c->guest_cursor : c->invis_cursor;
         }
-    } else {
+    }
+
+    if (c->use_gl_cursor) {
+        if (!gl_resolved) {
+            if (c->cursor_shown && c->cursor_has_shape && c->cursor_argb != NULL &&
+                c->cursor_w > 0 && c->cursor_h > 0) {
+                publish_gl_cursor_mt(c, true,
+                                     c->cursor_argb, c->cursor_w, c->cursor_h, c->cursor_w * 4,
+                                     c->cursor_hx, c->cursor_hy,
+                                     false, false, true);
+            } else {
+                publish_gl_cursor_mt(c, false, NULL, 0, 0, 0, 0, 0, false, false, false);
+            }
+        }
+        want = c->invis_cursor;
+    } else if (want == None) {
         want = (c->cursor_shown && c->guest_cursor != None) ? c->guest_cursor : c->invis_cursor;
     }
+
     if (want != None && want != c->applied_x11_cursor) {
         XDefineCursor(c->xdpy, c->xwin, want);
         XFlush(c->xdpy);
@@ -9380,6 +9723,10 @@ static void rebuild_win98_std_cursor_mt(compositor_t *c, unsigned shape) {
     if (c->shutting_down || !c->xdpy || shape >= STAGE3_WIN98_STD_CURSORS) return;
     if (!c->win98_std_cur[shape].argb ||
         c->win98_std_cur[shape].w <= 0 || c->win98_std_cur[shape].h <= 0) {
+        return;
+    }
+    if (c->use_gl_cursor) {
+        apply_active_host_cursor_mt(c);
         return;
     }
 
@@ -9453,6 +9800,7 @@ static void rebuild_win98_std_cursor_mt(compositor_t *c, unsigned shape) {
 }
 
 static void rebuild_all_win98_std_cursors_mt(compositor_t *c) {
+    if (c->use_gl_cursor) return;
     if (c->shutting_down || !c->xdpy || c->win98_std_cur_loaded_mask == 0u) return;
 
     pthread_mutex_lock(&c->lock);
@@ -9478,6 +9826,11 @@ static void rebuild_all_win98_std_cursors_mt(compositor_t *c) {
 
 static void rebuild_x11_cursor_mt(compositor_t *c) {
     if (!c->xdpy || !c->xwin) return;
+    if (c->use_gl_cursor) {
+        c->cursor_has_shape = (c->cursor_argb != NULL && c->cursor_w > 0 && c->cursor_h > 0);
+        apply_active_host_cursor_mt(c);
+        return;
+    }
 
     pthread_mutex_lock(&c->lock);
     int cw = c->cursor_w, ch = c->cursor_h;
@@ -10130,22 +10483,36 @@ static void on_listener_method(GDBusConnection *conn, const gchar *sender,
         if (cw > 0 && ch > 0 && cw <= 256 && ch <= 256 &&
             data && len >= (gsize)cw * (gsize)ch * 4u) {
             size_t sz = (size_t)cw * (size_t)ch * 4u;
+            bool unchanged = false;
             pthread_mutex_lock(&c->lock);
-            uint8_t *copy = (uint8_t *)realloc(c->cursor_argb, sz);
-            if (copy) {
-                memcpy(copy, data, sz);
-                c->cursor_argb    = copy;
-                c->cursor_argb_sz = sz;
-                c->cursor_w       = cw;
-                c->cursor_h       = ch;
-                c->cursor_hx      = hx;
-                c->cursor_hy      = hy;
+            if (c->cursor_has_shape && (c->use_gl_cursor || c->guest_cursor != None) &&
+                c->cursor_argb != NULL &&
+                c->cursor_argb_sz == sz &&
+                c->cursor_w == cw && c->cursor_h == ch &&
+                c->cursor_hx == hx && c->cursor_hy == hy &&
+                memcmp(c->cursor_argb, data, sz) == 0) {
+                unchanged = true;
+            } else {
+                uint8_t *copy = (uint8_t *)realloc(c->cursor_argb, sz);
+                if (copy) {
+                    memcpy(copy, data, sz);
+                    c->cursor_argb      = copy;
+                    c->cursor_argb_sz   = sz;
+                    c->cursor_w         = cw;
+                    c->cursor_h         = ch;
+                    c->cursor_hx        = hx;
+                    c->cursor_hy        = hy;
+                    c->cursor_has_shape = true;
+                }
             }
             pthread_mutex_unlock(&c->lock);
-            rebuild_x11_cursor_mt(c);
+            if (!unchanged) {
+                rebuild_x11_cursor_mt(c);
+            }
             if (!c->logged_hw_cursor) {
                 c->logged_hw_cursor = true;
-                fprintf(stderr, "[win98-compositor] Hardware Cursor ACTIVE: %dx%d hot=(%d,%d)\n",
+                fprintf(stderr, "[win98-compositor] Hardware Cursor ACTIVE (%s): %dx%d hot=(%d,%d)\n",
+                        c->use_gl_cursor ? "GL VSync-latched" : "X11 HWCursor",
                         cw, ch, hx, hy);
             }
         }
@@ -11052,6 +11419,7 @@ static void wl_seat_warp_to_constraint_hint_mt(compositor_t *c, wl_ptr_constrain
     XFlush(c->xdpy);
     c->last_host_mx = host_x;
     c->last_host_my = host_y;
+    update_gl_cursor_pos_mt(c, host_x, host_y);
     qemu_send_mouse_move(c, host_x, host_y);
 
     if (c->wl_ptr_focus_surf == pc->surf && pc->surf->owner && c->wl_dpy) {
@@ -11537,12 +11905,16 @@ static void update_pointer_grab_mt(compositor_t *c) {
         if (rc == GrabSuccess) {
             c->pointer_grabbed = true;
             c->applied_x11_cursor = c->invis_cursor;
+            if (c->use_gl_cursor) {
+                apply_active_host_cursor_mt(c);
+            }
         }
         XFlush(c->xdpy);
     } else if (!want_grab && c->pointer_grabbed) {
         XUngrabPointer(c->xdpy, CurrentTime);
         c->pointer_grabbed = false;
         c->applied_x11_cursor = None;
+        sync_gl_cursor_pos_from_x11_mt(c);
         apply_active_host_cursor_mt(c);
         XFlush(c->xdpy);
     }
@@ -11897,7 +12269,9 @@ static void sync_win98_rel_mode_mt(compositor_t *c) {
                 want ? "ON (XI_RawMotion -> IVSHMEM)" : "OFF (seamless abs)");
         if (!want) {
             c->pending_mouse = false;
+            sync_gl_cursor_pos_from_x11_mt(c);
         }
+        apply_active_host_cursor_mt(c);
     }
     update_pointer_grab_mt(c);
 }
@@ -12236,6 +12610,8 @@ static void flush_x11_motion_batches_mt(compositor_t *c,
 
     if (*io_saw_motion) {
         *io_saw_motion = false;
+        c->gl_cur_in_win = true;
+        update_gl_cursor_pos_mt(c, mot_x, mot_y);
         double rdx = *io_wl_dx;
         double rdy = *io_wl_dy;
         *io_wl_dx = 0.0;
@@ -12716,6 +13092,8 @@ static gboolean on_x11_fd(gint fd, GIOCondition cond, gpointer user_data) {
             c->ignore_warp_active = false;
             c->last_host_mx = xev.core.xbutton.x;
             c->last_host_my = xev.core.xbutton.y;
+            c->gl_cur_in_win = true;
+            update_gl_cursor_pos_mt(c, xev.core.xbutton.x, xev.core.xbutton.y);
             if (c->host_alt_super_mask == 0u && c->sys_combo_escape_slot >= 0) {
                 __atomic_store_n(&c->sys_combo_escape_slot, -1, __ATOMIC_RELEASE);
                 c->sys_combo_escape_rel_ms = 0ULL;
@@ -12809,6 +13187,7 @@ static gboolean on_x11_fd(gint fd, GIOCondition cond, gpointer user_data) {
             c->ignore_warp_active = false;
             c->last_host_mx = xev.core.xbutton.x;
             c->last_host_my = xev.core.xbutton.y;
+            update_gl_cursor_pos_mt(c, xev.core.xbutton.x, xev.core.xbutton.y);
             if (is_held_mouse_btn(btn)) {
                 c->host_mouse_btns &= ~(1u << btn);
             }
@@ -12901,6 +13280,21 @@ static gboolean on_x11_fd(gint fd, GIOCondition cond, gpointer user_data) {
             wl_seat_sync_constraints_mt(c);
             break;
         }
+        case EnterNotify:
+            c->gl_cur_in_win = true;
+            c->last_host_mx = xev.core.xcrossing.x;
+            c->last_host_my = xev.core.xcrossing.y;
+            update_gl_cursor_pos_mt(c, xev.core.xcrossing.x, xev.core.xcrossing.y);
+            apply_active_host_cursor_mt(c);
+            break;
+        case LeaveNotify:
+            if (!c->fullscreen &&
+                xev.core.xcrossing.mode == NotifyNormal &&
+                xev.core.xcrossing.detail != NotifyInferior) {
+                c->gl_cur_in_win = false;
+                apply_active_host_cursor_mt(c);
+            }
+            break;
         case FocusIn:
             if (xev.core.xfocus.mode != NotifyGrab && xev.core.xfocus.mode != NotifyUngrab) {
                 c->has_focus = true;
@@ -13108,7 +13502,8 @@ static bool init_x11_window(compositor_t *c) {
     swa.border_pixel     = 0;
     swa.colormap         = c->xcolormap;
     swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
-                     PointerMotionMask | ButtonPressMask | ButtonReleaseMask | FocusChangeMask;
+                     PointerMotionMask | ButtonPressMask | ButtonReleaseMask |
+                     EnterWindowMask | LeaveWindowMask | FocusChangeMask;
     unsigned long cw_mask = CWBackPixel | CWBorderPixel | CWColormap | CWEventMask;
     if (c->fullscreen) {
         swa.override_redirect = True;
@@ -13166,6 +13561,25 @@ static bool init_x11_window(compositor_t *c) {
         c->has_focus = true;
     }
     XSync(c->xdpy, False);
+    c->gl_cur_in_win = c->fullscreen;
+    {
+        Window q_root = None, q_child = None;
+        int q_rx = 0, q_ry = 0, q_wx = c->win_w / 2, q_wy = c->win_h / 2;
+        unsigned int q_mask = 0;
+        if (XQueryPointer(c->xdpy, c->xwin, &q_root, &q_child,
+                          &q_rx, &q_ry, &q_wx, &q_wy, &q_mask)) {
+            c->last_host_mx = q_wx;
+            c->last_host_my = q_wy;
+            __atomic_store_n(&c->gl_cur_x, q_wx, __ATOMIC_RELEASE);
+            __atomic_store_n(&c->gl_cur_y, q_wy, __ATOMIC_RELEASE);
+            if (q_wx >= 0 && q_wy >= 0 && q_wx < c->win_w && q_wy < c->win_h) {
+                c->gl_cur_in_win = true;
+            }
+        } else {
+            __atomic_store_n(&c->gl_cur_x, c->win_w / 2, __ATOMIC_RELEASE);
+            __atomic_store_n(&c->gl_cur_y, c->win_h / 2, __ATOMIC_RELEASE);
+        }
+    }
     init_xrandr_mt(c);
 
     /* Host XKB keymap memfd + live XkbStateNotify modifier tracking + detectable repeat + 0-hop cursor cache */
@@ -13382,6 +13796,7 @@ int main(int argc, char **argv) {
     g_comp.vblank_period_us = 16667ULL;
     g_comp.monitor_period_us = 16667ULL;
     g_comp.late_latch_enabled = true;
+    g_comp.use_gl_cursor = true;
     g_comp.redzone_us = 2500u;
     g_comp.rolling_max_draw_us = 1500ULL;
     g_comp.xi_rel_x_val = 0;
@@ -13405,6 +13820,7 @@ int main(int argc, char **argv) {
         const char *max_hz_env = getenv("WIN98_MAX_HOST_HZ");
         const char *tear_env   = getenv("WIN98_ALLOW_TEARING");
         const char *ll_env     = getenv("WIN98_LATE_LATCH");
+        const char *glcur_env  = getenv("WIN98_GL_CURSOR");
         const char *rz_env     = getenv("WIN98_REDZONE_US");
         const char *scale_env  = getenv("WIN98_SCALE_MODE");
         if (win_env && strcmp(win_env, "1") == 0) g_comp.fullscreen = false;
@@ -13417,6 +13833,7 @@ int main(int argc, char **argv) {
             else                                        g_scale_mode = 0;
         }
         if (ll_env && strcmp(ll_env, "0") == 0) g_comp.late_latch_enabled = false;
+        if (glcur_env && strcmp(glcur_env, "0") == 0) g_comp.use_gl_cursor = false;
         if (rz_env && rz_env[0]) {
             int v = atoi(rz_env);
             if (v >= 0 && v <= 12000) g_comp.redzone_us = (uint32_t)v;
@@ -13669,6 +14086,7 @@ shutdown:
     }
     free(g_comp.pixman_rgba);
     free(g_comp.cursor_argb);
+    free(g_comp.gl_cur_rgba);
     if (g_comp.cursor_classifier) {
         wl_cursor_std_classifier_destroy(g_comp.cursor_classifier);
         g_comp.cursor_classifier = NULL;
