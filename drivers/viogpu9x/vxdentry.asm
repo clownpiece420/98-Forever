@@ -44,6 +44,8 @@ EXTRN _g_vt_ms_mult:DWORD
 EXTRN _g_vt_ms_shift_m32:DWORD
 EXTRN _g_vt_in_usc:DWORD
 EXTRN _g_vt_usc_catchup_ms:DWORD
+EXTRN _g_prev_vmm_usc:DWORD
+EXTRN _g_vt_in_vmm_usc:DWORD
 
 ; ============================================================================
 ; VxD Device Descriptor Block (DDB) - exported as ordinal @1 in LE Entry Table
@@ -252,7 +254,9 @@ _vmm_UpdateSystemClock_raw PROC NEAR
     push edi
     push ebp
     int  20h
-    dd   000100C0h                  ; VMM Update_System_Clock (ECX = msElapsed, CLI required)
+    dd   00010001h                  ; VMM Get_Cur_VM_Handle -> EBX = hVM (pre-snapped at init)
+    int  20h
+    dd   000100C0h                  ; VMM Update_System_Clock (ECX = msElapsed, EBX = hVM, CLI)
     pop  ebp
     pop  edi
     pop  esi
@@ -263,12 +267,13 @@ _vmm_UpdateSystemClock_raw PROC NEAR
     ret
 _vmm_UpdateSystemClock_raw ENDP
 
-; Register-based ASYNC VMM service: Get_VMM_Reenter_Count (0x00010006) -> EAX = count
+; Register-based ASYNC VMM service: Get_VMM_Reenter_Count (0x00010006) -> ECX = count
     ALIGN 16
 PUBLIC _vmm_GetVmmReenterCount
 _vmm_GetVmmReenterCount PROC NEAR
     int  20h
     dd   00010006h
+    mov  eax, ecx
     ret
 _vmm_GetVmmReenterCount ENDP
 
@@ -399,9 +404,12 @@ _viogpu_hw_irq_cb PROC NEAR
     push esi
     push edi
     push ebp
+    pushfd
+    cld
     push eax                        ; arg1: irq_handle
     call _viogpu_on_hw_irq
     add  esp, 4
+    popfd
     test eax, eax
     pop  ebp
     pop  edi
@@ -701,6 +709,30 @@ vt_passthrough:
     jmp  dword ptr [_g_prev_vtd_rt]
 _viotime_vtd_hook ENDP
 
+; _viotime_vmm_usc_hook: Hook_Proc for VMM!Update_System_Clock (0x000100C0)
+;   Tracks live execution inside VMM!Update_System_Clock (including direct calls from
+;   hardware PIT IRQ 0 VTD!PitHwIntProc -> UpdtWinClock) so _viotime_usc_hook NEVER
+;   re-enters VMM!Update_System_Clock while VMM is mutating its timeout lists under CLI!
+;   Preserves ALL GPRs (EAX..EBP) and ALL EFLAGS.
+    ALIGN 16
+_viotime_vmm_usc_preamble:
+    db 0EBh, 06h
+    db 0FFh, 25h
+    dd OFFSET _g_prev_vmm_usc
+PUBLIC _viotime_vmm_usc_hook
+_viotime_vmm_usc_hook PROC NEAR
+    pushfd
+    cli
+    inc  dword ptr [_g_vt_in_vmm_usc]
+    popfd
+    call dword ptr [_g_prev_vmm_usc]
+    pushfd
+    cli
+    dec  dword ptr [_g_vt_in_vmm_usc]
+    popfd
+    ret
+_viotime_vmm_usc_hook ENDP
+
 ; _viotime_usc_hook: Hook_Proc for VTD_Update_System_Clock (0x00050001)
 ;   1) Coalesces sub-0.50ms VTD_Update_System_Clock storms via 0-VMEXIT RDTSC.
 ;   2) Calls stock VTD_Update_System_Clock to keep VTD's PIT latch drained.
@@ -723,8 +755,11 @@ _viotime_usc_hook PROC NEAR
     push edx
     cli
 
-    ; Reentrancy guard (never recurse into stock VTD or Update_System_Clock)
+    ; Reentrancy guards: NEVER recurse into stock VTD OR VMM!Update_System_Clock
+    ; (including when hardware PIT IRQ 0 VTD!PitHwIntProc is currently inside 0x000100C0!)
     cmp  dword ptr [_g_vt_in_usc], 0
+    jne  short usc_fast_ret
+    cmp  dword ptr [_g_vt_in_vmm_usc], 0
     jne  short usc_fast_ret
 
     db   0Fh, 31h                   ; rdtsc -> EDX:EAX (0 VMEXITs!)
@@ -751,11 +786,15 @@ usc_do_sync:
     push ebx
     push ecx
     push esi
+    push edi
+    push ebp
     call dword ptr [_g_prev_vtd_usc]
     cli                             ; guarantee CLI for Update_System_Clock
 
     cmp  dword ptr [_g_vt_ms_mult], 0
-    je   short usc_done
+    je   usc_done
+    cmp  dword ptr [_g_vt_in_vmm_usc], 0
+    jne  usc_done
 
     ; cur_ms = Get_Last_Updated_System_Time() (0 VMEXITs, no recursion)
     call _vmm_GetLastUpdatedSystemTime
@@ -812,6 +851,8 @@ usc_pop_done:
     add  esp, 8                     ; discard saved now_tsc_lo/hi
 
 usc_done:
+    pop  ebp
+    pop  edi
     pop  esi
     pop  ecx
     pop  ebx

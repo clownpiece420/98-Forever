@@ -150,6 +150,10 @@ typedef struct {
     uint32_t             stat_tmfs;
     uint32_t             stat_errors;
     uint32_t             stat_err_logs;
+
+    /* Scratch SG arrays kept off the Ring-0 IRQ/StartIo stack (-512 B per HwInterrupt!) */
+    uint32_t             sg_addrs[MAX_DATA_SG];
+    uint32_t             sg_lens[MAX_DATA_SG];
 } vioscsi_ext_t;
 
 /* -------------------------------------------------------------------------
@@ -235,10 +239,10 @@ static void copy_mem(void *dst, const void *src, uint32_t len)
     }
 }
 
-/* Compiler + i586-safe full memory barrier */
+/* Full x86 hardware store-load memory barrier (required vs SMP KVM host VirtIO thread) */
 static inline void mb(void)
 {
-    __asm__ volatile("" ::: "memory");
+    __asm__ volatile("lock; addl $0, (%%esp)" ::: "memory", "cc");
 }
 
 /* Windows 95/98/Me Ring-0 VMMCall _MapPhysToLinear (VMM Device 0x0001, Service 0x006C).
@@ -429,7 +433,7 @@ static void vq_free_chain(virtqueue_t *vq, uint16_t head)
 {
     uint16_t cur = head;
     uint16_t safety = vq->qsize;
-    while (safety--) {
+    while (safety-- && cur < vq->qsize) {
         uint16_t flags = vq->desc[cur].flags;
         uint16_t next  = vq->desc[cur].next;
         vq->desc[cur].next  = vq->free_head;
@@ -715,7 +719,6 @@ static uint32_t vioscsi_drain_requestq(vioscsi_ext_t *ext, BOOLEAN notify_scsipo
                     if (forward_ua) {
                         ScsiPortNotification(RequestComplete, ext, srb);
                         if (ext->inflight_count < MAX_CMD_SLOTS && vq->num_free >= VQ_RESUME_HEADROOM) {
-                            ext->queue_paused = 0;
                             ScsiPortNotification(NextLuRequest, ext, path, tgt, lun);
                         }
                     } else {
@@ -853,7 +856,6 @@ static uint32_t vioscsi_drain_requestq(vioscsi_ext_t *ext, BOOLEAN notify_scsipo
             if (notify_scsiport) {
                 ScsiPortNotification(RequestComplete, ext, srb);
                 if (ext->inflight_count < MAX_CMD_SLOTS && vq->num_free >= VQ_RESUME_HEADROOM) {
-                    ext->queue_paused = 0;
                     ScsiPortNotification(NextLuRequest, ext, path, tgt, lun);
                 }
             }
@@ -1268,8 +1270,8 @@ static BOOLEAN vioscsi_submit_cmd(vioscsi_ext_t *ext, PSCSI_REQUEST_BLOCK Srb,
     cmd_slot_t *slot;
     uint8_t is_data_in = 0, is_data_out = 0;
     uint8_t do_readcap = 0;
-    uint32_t sg_addrs[MAX_DATA_SG];
-    uint32_t sg_lens[MAX_DATA_SG];
+    uint32_t *sg_addrs = ext->sg_addrs;
+    uint32_t *sg_lens  = ext->sg_lens;
     uint32_t sg_count = 0;
     uint32_t need_descs;
     int16_t head_desc, prev_desc, cur_desc;
@@ -1494,6 +1496,9 @@ static BOOLEAN vioscsi_submit_cmd(vioscsi_ext_t *ext, PSCSI_REQUEST_BLOCK Srb,
         slot->dma->req.cdb[0] = 0x35;
     } else {
         uint32_t cdb_len = Srb->CdbLength;
+        if (cdb_len > sizeof(Srb->Cdb)) {
+            cdb_len = sizeof(Srb->Cdb);
+        }
         if (cdb_len > VIRTIO_SCSI_CDB_SIZE) {
             cdb_len = VIRTIO_SCSI_CDB_SIZE;
         }

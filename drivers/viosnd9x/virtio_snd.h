@@ -139,5 +139,8 @@ typedef struct virtio_snd_pcm_status {
 #define VIOSND_API_MIX_SET          0x000Du  /* In: BX=sink|(ctrl<<8), CX=val_l/mute, DX=val_r; Out: AX=0 */
 #define VIOSND_API_SET_DEFAULT_SINK 0x000Eu  /* In: BX=sink_idx; Out: AX=0 */
 #define VIOSND_API_POLL_HOST_SEQ    0x000Fu  /* Out: DX:AX=host_seq */
+#define VIOSND_API_LOCK_BUF         0x0010u  /* In: BX=slot, CX:DX=user_lin, SI=npages; Out: DX:AX=global_lin */
+#define VIOSND_API_DEFER_UNLOCK     0x0011u  /* In: BX=slot, CX:DX=global_lin, SI=npages; Out: AX=0 (IRQ-safe) */
+#define VIOSND_API_WRITE_SYNC       0x0012u  /* In: BX=slot, CX:DX=user_lin, SI=len; Out: AX=bytes_accepted (task-time) */
 
 #endif /* VIOSND9_VIRTIO_SND_H */

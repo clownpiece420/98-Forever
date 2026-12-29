@@ -87,5 +87,22 @@ _viosnd_pm_call_cx_dx PROC NEAR
     ret
 _viosnd_pm_call_cx_dx ENDP
 
+; WORD __cdecl drv_try_lock(volatile BYTE *flag)
+; Atomically sets *flag = 1 using XCHG; returns 1 if acquired (was 0), 0 if busy.
+PUBLIC _drv_try_lock
+_drv_try_lock PROC NEAR
+    push bp
+    mov  bp, sp
+    push bx
+    mov  bx, word ptr [bp+4]
+    mov  al, 1
+    xchg byte ptr [bx], al
+    xor  ah, ah
+    xor  ax, 1
+    pop  bx
+    pop  bp
+    ret
+_drv_try_lock ENDP
+
 _TEXT ENDS
 END

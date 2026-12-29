@@ -140,21 +140,23 @@ _vmmous_post_preamble:
     dd OFFSET _g_prev_post
 PUBLIC _vmmous_post_hook
 _vmmous_post_hook PROC NEAR
+    pushfd
     cmp  dword ptr [_g_vmmouse_enabled], 0
     je   short post_passthrough
     cmp  dword ptr [_g_in_hook], 0
     jne  short post_passthrough
 
+    cld
     pushad
-    pushfd
     push edx                ; arg1: Mouse_Instance (pMI)
     call _vmmous_handle_irq
     add  esp, 4
-    popfd
     popad
+    popfd
     ret
 
 post_passthrough:
+    popfd
     jmp  dword ptr [_g_prev_post]
 _vmmous_post_hook ENDP
 
@@ -179,6 +181,7 @@ _vmmous_call_prev_post PROC NEAR
     cli
     mov  dword ptr [_g_in_hook], 1
     call dword ptr [_g_prev_post]
+    cli
     mov  dword ptr [_g_in_hook], 0
     popfd
     pop  ebp

@@ -135,6 +135,20 @@ _vmm_CopyPageTable PROC NEAR
 _vmm_CopyPageTable ENDP
 
     ALIGN 16
+PUBLIC _vmm_LinPageLock
+_vmm_LinPageLock PROC NEAR
+    int  20h
+    dd   00018063h
+_vmm_LinPageLock ENDP
+
+    ALIGN 16
+PUBLIC _vmm_LinPageUnLock
+_vmm_LinPageUnLock PROC NEAR
+    int  20h
+    dd   00018064h
+_vmm_LinPageUnLock ENDP
+
+    ALIGN 16
 PUBLIC _vmm_MapPhysToLinear
 _vmm_MapPhysToLinear PROC NEAR
     int  20h

@@ -153,6 +153,7 @@ extern u32  __cdecl cpu_has_rdtsc(void);
 extern void __cdecl viotime_seed_baseline(void);
 extern void __cdecl viotime_vtd_hook(void);
 extern void __cdecl viotime_usc_hook(void);
+extern void __cdecl viotime_vmm_usc_hook(void);
 
 extern void __cdecl io_outb(u16 port, u8 val);
 extern u8   __cdecl io_inb(u16 port);

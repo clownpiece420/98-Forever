@@ -27,6 +27,12 @@
 #define CLIENT_RING_PAGES   16u     /* 64 KB per client (dynamically allocated via _PageAllocate) */
 #define CLIENT_RING_BYTES   (CLIENT_RING_PAGES * 4096u)
 #define CLIENT_RING_MASK    (CLIENT_RING_BYTES - 1u)
+#define PAGEMAPGLOBAL       0x40000000UL
+#define PCI_CMD_INTX_DISABLE 0x0400u
+#define VIOSND_MAX_LOCKS    64u
+
+extern u32 __cdecl vmm_LinPageLock(u32 linPage, u32 nPages, u32 flags);
+extern u32 __cdecl vmm_LinPageUnLock(u32 linPage, u32 nPages, u32 flags);
 
 static void k_memset(void *dst, u8 val, u32 len) {
     u8 *p = (u8 *)dst;
@@ -69,14 +75,20 @@ static void irq_restore(u32 eflags);
     "popfd" \
     parm [eax] modify exact [];
 
-/* PCI Type 1 Config Access */
+/* PCI Type 1 Config Access (CLI + 0xCF8 save/restore so timers/ISRs never corrupt PCI config!) */
 static u32 pci_cfg_addr(u8 bus, u8 dev, u8 func, u8 reg) {
     return 0x80000000UL | ((u32)bus << 16) | ((u32)(dev & 0x1Fu) << 11)
          | ((u32)(func & 0x07u) << 8) | ((u32)reg & 0xFCu);
 }
 static u32 pci_read32(u8 bus, u8 dev, u8 func, u8 reg) {
+    u32 fl = irq_save_disable();
+    u32 saved = io_inl(0x0CF8u);
+    u32 v;
     io_outl(0x0CF8u, pci_cfg_addr(bus, dev, func, reg));
-    return io_inl(0x0CFCu);
+    v = io_inl(0x0CFCu);
+    io_outl(0x0CF8u, saved);
+    irq_restore(fl);
+    return v;
 }
 static u16 pci_read16(u8 bus, u8 dev, u8 func, u8 reg) {
     u32 v = pci_read32(bus, dev, func, reg & 0xFCu);
@@ -87,16 +99,27 @@ static u8 pci_read8(u8 bus, u8 dev, u8 func, u8 reg) {
     return (u8)((v >> ((reg & 3u) * 8u)) & 0xFFu);
 }
 static void pci_write32(u8 bus, u8 dev, u8 func, u8 reg, u32 val) {
+    u32 fl = irq_save_disable();
+    u32 saved = io_inl(0x0CF8u);
     io_outl(0x0CF8u, pci_cfg_addr(bus, dev, func, reg & 0xFCu));
     io_outl(0x0CFCu, val);
+    io_outl(0x0CF8u, saved);
+    irq_restore(fl);
 }
 static void pci_write16(u8 bus, u8 dev, u8 func, u8 reg, u16 val) {
+    u32 fl = irq_save_disable();
+    u32 saved = io_inl(0x0CF8u);
     u32 shift = (u32)(reg & 2u) * 8u;
-    u32 cur = pci_read32(bus, dev, func, reg & 0xFCu);
+    u32 addr = pci_cfg_addr(bus, dev, func, reg & 0xFCu);
+    u32 cur;
+    io_outl(0x0CF8u, addr);
+    cur = io_inl(0x0CFCu);
     cur &= ~(0xFFFFUL << shift);
     cur |= ((u32)val << shift);
-    io_outl(0x0CF8u, pci_cfg_addr(bus, dev, func, reg & 0xFCu));
+    io_outl(0x0CF8u, addr);
     io_outl(0x0CFCu, cur);
+    io_outl(0x0CF8u, saved);
+    irq_restore(fl);
 }
 
 typedef struct vio_vq {
@@ -138,6 +161,15 @@ typedef struct tx_slot_meta {
     virtio_snd_pcm_xfer_t   xfer[NUM_TX_SLOTS];
     virtio_snd_pcm_status_t status[NUM_TX_SLOTS];
 } tx_slot_meta_t;
+
+typedef struct locked_buf {
+    u8  in_use;
+    u8  pending_unlock;
+    u8  owner_slot;
+    u8  pad;
+    u32 global_lin;
+    u32 npages;
+} locked_buf_t;
 
 typedef struct viosnd_dev {
     u8  initialized;
@@ -200,9 +232,63 @@ typedef struct viosnd_dev {
     u32 ivshm_bar2_raw;
     u32 ivshm_phys;
     viosnd_shm_page_t *shm_audio;
+
+    /* Global-arena PAGEMAPGLOBAL aliases for async/looping WAVEHDR buffers */
+    locked_buf_t locks[VIOSND_MAX_LOCKS];
+    u32 lock_log_cnt;
 } viosnd_dev_t;
 
 static viosnd_dev_t g_snd;
+
+/* Verify every 4 KB page of [lin, lin+len) is currently mapped & present (IRQ-safe) */
+static int is_range_present(u32 lin, u32 len) {
+    u32 pg, end_pg;
+    if (lin < 0x10000UL || len == 0u) return 0;
+    if (lin + len < lin) return 0;
+    pg = lin >> 12;
+    end_pg = (lin + len - 1u) >> 12;
+    while (pg <= end_pg) {
+        u32 pte = 0;
+        vmm_CopyPageTable(pg, 1, &pte, 0);
+        if (!(pte & 1u)) return 0;
+        pg++;
+    }
+    return 1;
+}
+
+/* Task-time only (IF=1): unlock any PAGEMAPGLOBAL buffers retired at timer/IRQ time */
+static void viosnd_flush_unlocks(void) {
+    u32 i;
+    for (i = 0; i < VIOSND_MAX_LOCKS; i++) {
+        u32 glin = 0, np = 0;
+        u32 fl = irq_save_disable();
+        if (g_snd.locks[i].in_use && g_snd.locks[i].pending_unlock) {
+            glin = g_snd.locks[i].global_lin;
+            np   = g_snd.locks[i].npages;
+            g_snd.locks[i].in_use = 0;
+            g_snd.locks[i].pending_unlock = 0;
+            g_snd.locks[i].global_lin = 0;
+            g_snd.locks[i].npages = 0;
+        }
+        irq_restore(fl);
+        if (glin && np) {
+            vmm_LinPageUnLock(glin >> 12, np, PAGEMAPGLOBAL);
+        }
+    }
+}
+
+/* Task-time only (IF=1): unlock every PAGEMAPGLOBAL buffer owned by a client slot */
+static void viosnd_unlock_client(u8 slot) {
+    u32 i;
+    u32 fl = irq_save_disable();
+    for (i = 0; i < VIOSND_MAX_LOCKS; i++) {
+        if (g_snd.locks[i].in_use && (slot == 0xFFu || g_snd.locks[i].owner_slot == slot)) {
+            g_snd.locks[i].pending_unlock = 1u;
+        }
+    }
+    irq_restore(fl);
+    viosnd_flush_unlocks();
+}
 
 static u32 lin_to_phys(u32 lin) {
     u32 pte = 0;
@@ -270,7 +356,7 @@ static int parse_virtio_caps(void) {
     int guard = 64;
 
     cmd = pci_read16(g_snd.pci_bus, g_snd.pci_dev, g_snd.pci_func, PCI_REG_COMMAND);
-    cmd |= (PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER);
+    cmd |= (PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_INTX_DISABLE);
     pci_write16(g_snd.pci_bus, g_snd.pci_dev, g_snd.pci_func, PCI_REG_COMMAND, cmd);
 
     status = pci_read16(g_snd.pci_bus, g_snd.pci_dev, g_snd.pci_func, PCI_REG_STATUS);
@@ -499,10 +585,21 @@ static void probe_ivshm_audio(void) {
     }
 }
 
+/* IRQ/CLI-safe pure-memory check (zero PCI I/O, zero VMM calls) */
+static int ivshm_audio_ready_fast(void) {
+    u32 sc;
+    if (!g_snd.shm_audio) return 0;
+    if (g_snd.shm_audio->magic != VIOSND_SHM_MAGIC ||
+        g_snd.shm_audio->version != VIOSND_SHM_VERSION) return 0;
+    sc = g_snd.shm_audio->sink_count;
+    return (sc >= 1u && sc <= VIOSND_MAX_HOST_SINKS) ? 1 : 0;
+}
+
+/* Task-time check (IF=1): lazily maps IVSHMEM and only touches PCI config if PnP disabled BAR2 */
 static int ivshm_audio_ready(void) {
     if (!g_snd.ivshm_found) probe_ivshm_audio();
     if (!g_snd.shm_audio) return 0;
-    {
+    if (g_snd.shm_audio->magic != VIOSND_SHM_MAGIC) {
         u16 cmd = pci_read16(g_snd.ivshm_bus, g_snd.ivshm_dev, g_snd.ivshm_func, PCI_REG_COMMAND);
         if (!(cmd & PCI_CMD_MEM_SPACE)) {
             u32 cur = pci_read32(g_snd.ivshm_bus, g_snd.ivshm_dev, g_snd.ivshm_func, 0x18u);
@@ -516,10 +613,7 @@ static int ivshm_audio_ready(void) {
                         (u16)(cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER));
         }
     }
-    return (g_snd.shm_audio->magic == VIOSND_SHM_MAGIC &&
-            g_snd.shm_audio->version == VIOSND_SHM_VERSION &&
-            g_snd.shm_audio->sink_count >= 1u &&
-            g_snd.shm_audio->sink_count <= VIOSND_MAX_HOST_SINKS) ? 1 : 0;
+    return ivshm_audio_ready_fast();
 }
 
 static void ivshm_push_cmd(u32 cmd, u32 sink_idx, u16 vol_l, u16 vol_r, u16 mute) {
@@ -546,7 +640,7 @@ static int mix_one_period(u32 slot) {
     u32 gw_l = g_snd.wave_mute ? 0u : (u32)g_snd.wave_vol_l;
     u32 gw_r = g_snd.wave_mute ? 0u : (u32)g_snd.wave_vol_r;
     /* Only apply software master gain when host PipeWire IVSHMEM sync is absent (avoid double attenuation!) */
-    if (!ivshm_audio_ready()) {
+    if (!ivshm_audio_ready_fast()) {
         if (g_snd.fb_master_mute) {
             gw_l = 0u; gw_r = 0u;
         } else {
@@ -674,7 +768,10 @@ static void submit_tx_slot(u32 slot) {
 }
 
 static void ensure_pci_enabled(void) {
-    u16 cmd = pci_read16(g_snd.pci_bus, g_snd.pci_dev, g_snd.pci_func, PCI_REG_COMMAND);
+    u16 cmd;
+    /* Fast path: skip PCI config I/O unless MMIO actually reads 0xFF (PnP cleared MEM/BAR) */
+    if (g_snd.common_cfg && g_snd.common_cfg->device_status != 0xFFu) return;
+    cmd = pci_read16(g_snd.pci_bus, g_snd.pci_dev, g_snd.pci_func, PCI_REG_COMMAND);
     if ((cmd & (PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER)) != (PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER)) {
         u8 b;
         for (b = 0; b < 6; b++) {
@@ -689,7 +786,7 @@ static void ensure_pci_enabled(void) {
             }
         }
         pci_write16(g_snd.pci_bus, g_snd.pci_dev, g_snd.pci_func, PCI_REG_COMMAND,
-                    (u16)(cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER));
+                    (u16)(cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_INTX_DISABLE));
         dbg_str("[viosnd9] Re-enabled PCI MEM+BM after PnP!\r\n");
     }
 }
@@ -757,7 +854,10 @@ static int init_virtio_snd(void) {
     /* Setup all 4 virtqueues (controlq=0, eventq=1, txq=2, rxq=3) */
     if (!setup_vq(&g_snd.ctrlq, VIRTIO_SND_VQ_CONTROL, 16u)) { dbg_str("[viosnd9] VQ0 failed\r\n"); return 0; }
     setup_vq(&g_snd.evtq, VIRTIO_SND_VQ_EVENT, 8u);
-    if (!setup_vq(&g_snd.txq,   VIRTIO_SND_VQ_TX,      64u)) { dbg_str("[viosnd9] VQ2 failed\r\n"); return 0; }
+    if (!setup_vq(&g_snd.txq,   VIRTIO_SND_VQ_TX,      64u) || g_snd.txq.size < NUM_TX_SLOTS * 3u) {
+        dbg_str("[viosnd9] VQ2 failed or too small\r\n");
+        return 0;
+    }
     setup_vq(&g_snd.rxq,  VIRTIO_SND_VQ_RX,    8u);
 
     /* Allocate DMA pages: control page + tx meta page + 8 * 4 KB PCM period pages */
@@ -843,6 +943,7 @@ static int init_virtio_snd(void) {
 
 static void shutdown_virtio_snd(void) {
     if (!g_snd.initialized) return;
+    viosnd_unlock_client(0xFFu);
     if (g_snd.stream_started) {
         virtio_snd_pcm_hdr_t ph;
         ph.hdr.code  = VIRTIO_SND_R_PCM_STOP;
@@ -898,19 +999,25 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
         break;
 
     case VIOSND_API_OPEN: {
-        u32 slot, c;
+        u32 slot, c, fl;
         if (!g_snd.initialized) { crs->Client_EAX = 1u; break; }
+        viosnd_flush_unlocks();
+        ensure_pci_enabled();
+        fl = irq_save_disable();
         slot = VIOSND9_MAX_CLIENTS;
         for (c = 0; c < VIOSND9_MAX_CLIENTS; c++) {
             if (!g_snd.clients[c].in_use) { slot = c; break; }
         }
-        if (slot >= VIOSND9_MAX_CLIENTS) { crs->Client_EAX = 2u; break; }
+        if (slot >= VIOSND9_MAX_CLIENTS) {
+            irq_restore(fl);
+            crs->Client_EAX = 2u;
+            break;
+        }
         {
             snd_client_t *cl = &g_snd.clients[slot];
             u32 rate = bx ? (u32)bx : OUT_RATE;
             u8 ch    = (cx == 1u) ? 1u : 2u;
             u8 bits  = (dx == 8u) ? 8u : 16u;
-            cl->in_use          = 1;
             cl->paused          = 0;
             cl->channels        = ch;
             cl->bits            = bits;
@@ -924,6 +1031,8 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
             cl->bytes_played    = 0;
             cl->vol_l           = 0xFFFFu;
             cl->vol_r           = 0xFFFFu;
+            cl->in_use          = 1;
+            irq_restore(fl);
             crs->Client_EAX = 0u;
             crs->Client_EBX = slot;
             crs->Client_EDX = slot;
@@ -935,10 +1044,11 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
         if (bx < VIOSND9_MAX_CLIENTS) {
             u32 s;
             u32 fl = irq_save_disable();
-            for (s = 0; s < NUM_TX_SLOTS; s++) g_snd.slot_client_bytes[s][bx] = 0;
             g_snd.clients[bx].in_use = 0;
+            for (s = 0; s < NUM_TX_SLOTS; s++) g_snd.slot_client_bytes[s][bx] = 0;
             g_snd.clients[bx].r_pos = g_snd.clients[bx].w_pos = 0;
             irq_restore(fl);
+            viosnd_unlock_client((u8)bx);
         }
         crs->Client_EAX = 0u;
         break;
@@ -952,26 +1062,150 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
             snd_client_t *cl = &g_snd.clients[bx];
             u32 lin_src = ((u32)cx << 16) | (u32)dx;
             u32 want = (u32)si;
+            u32 fl = irq_save_disable();
             u32 used = cl->w_pos - cl->r_pos;
+            u32 w_start = cl->w_pos;
             u32 space = (used < CLIENT_RING_BYTES) ? (CLIENT_RING_BYTES - used) : 0u;
-            /* Keep frame alignment */
             if (cl->frame_bytes > 1u) space -= (space % cl->frame_bytes);
             if (want > space) want = space;
-            if (want > 0u && lin_src != 0u) {
+            irq_restore(fl);
+
+            if (want > 0u && is_range_present(lin_src, want)) {
                 const u8 *src = (const u8 *)lin_src;
-                u32 woff = cl->w_pos & CLIENT_RING_MASK;
+                u32 woff = w_start & CLIENT_RING_MASK;
                 u32 first = CLIENT_RING_BYTES - woff;
                 if (first > want) first = want;
                 k_memcpy(cl->ring + woff, src, first);
                 if (want > first) {
                     k_memcpy(cl->ring, src + first, want - first);
                 }
-                cl->w_pos += want;
-                cl->bytes_submitted += want;
+                fl = irq_save_disable();
+                if (cl->in_use && cl->w_pos == w_start) {
+                    cl->w_pos += want;
+                    cl->bytes_submitted += want;
+                } else {
+                    want = 0u;
+                }
+                irq_restore(fl);
+            } else {
+                want = 0u;
             }
             viosnd_pump();
             crs->Client_EAX = want;
         }
+        break;
+    }
+
+    case VIOSND_API_WRITE_SYNC: {
+        if (!g_snd.initialized || bx >= VIOSND9_MAX_CLIENTS || !g_snd.clients[bx].in_use) {
+            crs->Client_EAX = 0u;
+            break;
+        }
+        viosnd_flush_unlocks();
+        {
+            snd_client_t *cl = &g_snd.clients[bx];
+            u32 lin_src = ((u32)cx << 16) | (u32)dx;
+            u32 want = (u32)si;
+            u32 fl = irq_save_disable();
+            u32 used = cl->w_pos - cl->r_pos;
+            u32 w_start = cl->w_pos;
+            u32 space = (used < CLIENT_RING_BYTES) ? (CLIENT_RING_BYTES - used) : 0u;
+            if (cl->frame_bytes > 1u) space -= (space % cl->frame_bytes);
+            if (want > space) want = space;
+            irq_restore(fl);
+
+            if (want > 0u && lin_src >= 0x10000UL && (lin_src + want) > lin_src) {
+                u32 first_pg = lin_src >> 12;
+                u32 npages = ((lin_src + want - 1u) >> 12) - first_pg + 1u;
+                if (vmm_LinPageLock(first_pg, npages, 0)) {
+                    const u8 *src = (const u8 *)lin_src;
+                    u32 woff = w_start & CLIENT_RING_MASK;
+                    u32 first = CLIENT_RING_BYTES - woff;
+                    if (first > want) first = want;
+                    k_memcpy(cl->ring + woff, src, first);
+                    if (want > first) {
+                        k_memcpy(cl->ring, src + first, want - first);
+                    }
+                    vmm_LinPageUnLock(first_pg, npages, 0);
+                    fl = irq_save_disable();
+                    if (cl->in_use && cl->w_pos == w_start) {
+                        cl->w_pos += want;
+                        cl->bytes_submitted += want;
+                    } else {
+                        want = 0u;
+                    }
+                    irq_restore(fl);
+                } else {
+                    want = 0u;
+                }
+            } else {
+                want = 0u;
+            }
+            viosnd_pump();
+            crs->Client_EAX = want;
+        }
+        break;
+    }
+
+    case VIOSND_API_LOCK_BUF: {
+        u32 user_lin = ((u32)cx << 16) | (u32)dx;
+        u32 npages = (u32)si;
+        u32 global_lin = 0;
+        viosnd_flush_unlocks();
+        if (g_snd.initialized && bx < VIOSND9_MAX_CLIENTS &&
+            user_lin >= 0x10000UL && npages >= 1u && npages <= 4096u) {
+            u32 first_pg = user_lin >> 12;
+            u32 off = user_lin & 0xFFFu;
+            u32 gbase = vmm_LinPageLock(first_pg, npages, PAGEMAPGLOBAL);
+            if (gbase) {
+                u32 i, placed = 0;
+                u32 fl = irq_save_disable();
+                for (i = 0; i < VIOSND_MAX_LOCKS; i++) {
+                    if (!g_snd.locks[i].in_use) {
+                        g_snd.locks[i].in_use = 1u;
+                        g_snd.locks[i].pending_unlock = 0u;
+                        g_snd.locks[i].owner_slot = (u8)bx;
+                        g_snd.locks[i].global_lin = gbase + off;
+                        g_snd.locks[i].npages = npages;
+                        placed = 1u;
+                        break;
+                    }
+                }
+                irq_restore(fl);
+                if (placed) {
+                    global_lin = gbase + off;
+                    if (g_snd.lock_log_cnt < 4u) {
+                        g_snd.lock_log_cnt++;
+                        dbg_str("[viosnd9] PAGEMAPGLOBAL lock user="); dbg_hex(user_lin);
+                        dbg_str(" -> global="); dbg_hex(global_lin);
+                        dbg_str(" pages="); dbg_dec(npages); dbg_str("\r\n");
+                    }
+                } else {
+                    vmm_LinPageUnLock(gbase >> 12, npages, PAGEMAPGLOBAL);
+                }
+            }
+        }
+        crs->Client_EAX = global_lin & 0xFFFFu;
+        crs->Client_EDX = (global_lin >> 16) & 0xFFFFu;
+        break;
+    }
+
+    case VIOSND_API_DEFER_UNLOCK: {
+        u32 glin = ((u32)cx << 16) | (u32)dx;
+        u32 npages = (u32)si;
+        u32 i;
+        u32 fl = irq_save_disable();
+        for (i = 0; i < VIOSND_MAX_LOCKS; i++) {
+            if (g_snd.locks[i].in_use && !g_snd.locks[i].pending_unlock &&
+                g_snd.locks[i].owner_slot == (u8)bx &&
+                g_snd.locks[i].global_lin == glin &&
+                g_snd.locks[i].npages == npages) {
+                g_snd.locks[i].pending_unlock = 1u;
+                break;
+            }
+        }
+        irq_restore(fl);
+        crs->Client_EAX = 0u;
         break;
     }
 
@@ -999,6 +1233,7 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
             cl->paused = 0;
             played = cl->bytes_played;
             irq_restore(fl);
+            viosnd_unlock_client((u8)bx);
         }
         crs->Client_EAX = played & 0xFFFFu;
         crs->Client_EDX = (played >> 16) & 0xFFFFu;
@@ -1059,12 +1294,16 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
         const char *src = is_long ? fb_long : fb_short;
         u32 i = 0;
 
-        if (ivshm_audio_ready() && sidx < g_snd.shm_audio->sink_count) {
-            const char *sn = is_long ? g_snd.shm_audio->sinks[sidx].long_name
-                                     : g_snd.shm_audio->sinks[sidx].name;
-            if (sn[0]) src = sn;
+        if (ivshm_audio_ready()) {
+            u32 sc = g_snd.shm_audio->sink_count;
+            if (sc > VIOSND_MAX_HOST_SINKS) sc = VIOSND_MAX_HOST_SINKS;
+            if (sidx < sc) {
+                const char *sn = is_long ? g_snd.shm_audio->sinks[sidx].long_name
+                                         : g_snd.shm_audio->sinks[sidx].name;
+                if (sn[0]) src = sn;
+            }
         }
-        if (lin_dst && max_len > 0u) {
+        if (lin_dst && max_len > 0u && is_range_present(lin_dst, max_len)) {
             char *dst = (char *)lin_dst;
             while (i + 1u < max_len && src[i]) {
                 dst[i] = src[i];
@@ -1081,9 +1320,11 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
         u32 ctrl = (u32)((bx >> 8) & 0xFFu);
         u16 vl = 0xFFFFu, vr = 0xFFFFu;
         int shm_ok = ivshm_audio_ready();
+        u32 sc = shm_ok ? g_snd.shm_audio->sink_count : 0u;
+        if (sc > VIOSND_MAX_HOST_SINKS) sc = VIOSND_MAX_HOST_SINKS;
 
         if (ctrl == VIOSND_CTRL_MASTER_VOL) {
-            if (shm_ok && sidx < g_snd.shm_audio->sink_count) {
+            if (shm_ok && sidx < sc) {
                 vl = g_snd.shm_audio->sinks[sidx].vol_l;
                 vr = g_snd.shm_audio->sinks[sidx].vol_r;
             } else {
@@ -1091,7 +1332,7 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
                 vr = g_snd.fb_master_vol_r;
             }
         } else if (ctrl == VIOSND_CTRL_MASTER_MUTE) {
-            if (shm_ok && sidx < g_snd.shm_audio->sink_count) {
+            if (shm_ok && sidx < sc) {
                 vl = (g_snd.shm_audio->sinks[sidx].flags & VIOSND_SINK_F_MUTED) ? 1u : 0u;
             } else {
                 vl = g_snd.fb_master_mute ? 1u : 0u;
@@ -1129,11 +1370,13 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
         u32 sidx = (u32)(bx & 0xFFu);
         u32 ctrl = (u32)((bx >> 8) & 0xFFu);
         int shm_ok = ivshm_audio_ready();
+        u32 sc = shm_ok ? g_snd.shm_audio->sink_count : 0u;
+        if (sc > VIOSND_MAX_HOST_SINKS) sc = VIOSND_MAX_HOST_SINKS;
 
         if (ctrl == VIOSND_CTRL_MASTER_VOL) {
             g_snd.fb_master_vol_l = cx;
             g_snd.fb_master_vol_r = dx;
-            if (shm_ok && sidx < g_snd.shm_audio->sink_count) {
+            if (shm_ok && sidx < sc) {
                 u16 muted = (g_snd.shm_audio->sinks[sidx].flags & VIOSND_SINK_F_MUTED) ? 1u : 0u;
                 g_snd.shm_audio->sinks[sidx].vol_l = cx;
                 g_snd.shm_audio->sinks[sidx].vol_r = dx;
@@ -1142,7 +1385,7 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
         } else if (ctrl == VIOSND_CTRL_MASTER_MUTE) {
             u16 m = cx ? 1u : 0u;
             g_snd.fb_master_mute = (u8)m;
-            if (shm_ok && sidx < g_snd.shm_audio->sink_count) {
+            if (shm_ok && sidx < sc) {
                 u16 vl = g_snd.shm_audio->sinks[sidx].vol_l;
                 u16 vr = g_snd.shm_audio->sinks[sidx].vol_r;
                 if (m) g_snd.shm_audio->sinks[sidx].flags |= VIOSND_SINK_F_MUTED;
@@ -1178,8 +1421,10 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
     }
 
     case VIOSND_API_SET_DEFAULT_SINK:
-        if (ivshm_audio_ready() && (u32)bx < g_snd.shm_audio->sink_count) {
-            if (g_snd.shm_audio->default_sink != (u32)bx) {
+        if (ivshm_audio_ready()) {
+            u32 sc = g_snd.shm_audio->sink_count;
+            if (sc > VIOSND_MAX_HOST_SINKS) sc = VIOSND_MAX_HOST_SINKS;
+            if ((u32)bx < sc && g_snd.shm_audio->default_sink != (u32)bx) {
                 g_snd.shm_audio->default_sink = (u32)bx;
                 ivshm_push_cmd(VIOSND_CMD_SET_DEFAULT, (u32)bx, 0u, 0u, 0u);
             }

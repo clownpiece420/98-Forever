@@ -229,6 +229,17 @@ typedef struct viofs_dos_srch {
     u32  buf_off;
 } viofs_dos_srch_t;
 
+typedef struct viofs_scratch {
+    char sname[VIOFS_MAX_NAME_UTF8];
+    char dname[VIOFS_MAX_NAME_UTF8];
+    char exist[VIOFS_MAX_NAME_UTF8];
+    char walk_name[VIOFS_MAX_NAME_UTF8];
+    char find_ename[VIOFS_MAX_NAME_UTF8];
+    u16  res_win16[VIOFS_MAX_NAME_WCH];
+    u16  find_win16[VIOFS_MAX_NAME_WCH];
+    u16  find_upper[VIOFS_MAX_NAME_WCH];
+} viofs_scratch_t;
+
 typedef struct viofs_dev {
     u8  hw_ready;
     u8  p9_ready;
@@ -266,6 +277,9 @@ typedef struct viofs_dev {
     viofs_res_t *active_res;
 
     u32 ops_count;
+
+    /* Scratch name buffers (allocated dynamically outside OBJ2; serialized under FS_LOCK()) */
+    viofs_scratch_t *scr;
 } viofs_dev_t;
 
 static viofs_dev_t g_fs;
@@ -679,7 +693,8 @@ static u32 p9_read(u32 fid, u64 offset, u8 *dst, u32 count, u32 *out_read) {
     o = 7;
     got = get_u32(g_fs.rx_buf, &o);
     if (got > count) got = count;
-    if (got > rlen - 11u) got = rlen - 11u;
+    if (rlen <= 11u) got = 0;
+    else if (got > rlen - 11u) got = rlen - 11u;
     if (got) k_memcpy(dst, g_fs.rx_buf + 11u, got);
     *out_read = got;
     return 0;
@@ -713,7 +728,8 @@ static u32 p9_readdir(u32 fid, u64 offset, u8 *dst, u32 max_bytes, u32 *out_byte
     o = 7;
     got = get_u32(g_fs.rx_buf, &o);
     if (got > max_bytes) got = max_bytes;
-    if (got > rlen - 11u) got = rlen - 11u;
+    if (rlen <= 11u) got = 0;
+    else if (got > rlen - 11u) got = rlen - 11u;
     if (got) k_memcpy(dst, g_fs.rx_buf + 11u, got);
     *out_bytes = got;
     return 0;
@@ -827,11 +843,12 @@ static int init_virtio_9p_hw(void) {
         return 0;
     }
 
-    /* Allocate 32 KB TX + 32 KB RX page-locked buffers (individual PTEs gathered into SG) */
+    /* Allocate 32 KB TX + 32 KB RX page-locked buffers + 8 KB scratch (outside static OBJ2) */
     g_fs.tx_buf = (u8 *)vmm_PageAllocate(VIOFS_DMA_PAGES, PG_SYS, 0, 0, 0, 0, 0, PAGEZEROINIT | PAGEFIXED);
     g_fs.rx_buf = (u8 *)vmm_PageAllocate(VIOFS_DMA_PAGES, PG_SYS, 0, 0, 0, 0, 0, PAGEZEROINIT | PAGEFIXED);
-    if (!g_fs.tx_buf || !g_fs.rx_buf) {
-        dbg_str("[viofs9] DMA buffer alloc failed\r\n");
+    g_fs.scr    = (viofs_scratch_t *)vmm_PageAllocate(2u, PG_SYS, 0, 0, 0, 0, 0, PAGEZEROINIT | PAGEFIXED);
+    if (!g_fs.tx_buf || !g_fs.rx_buf || !g_fs.scr) {
+        dbg_str("[viofs9] DMA/scratch buffer alloc failed\r\n");
         return 0;
     }
     for (p = 0; p < VIOFS_DMA_PAGES; p++) {
@@ -1265,7 +1282,7 @@ static u32 resolve_in_dir(u32 dir_fid, int is_root, const u16 *pwc, u32 cwc,
             u64 next_off;
             u16 nlen;
             const char *ename;
-            u16 win16[VIOFS_MAX_NAME_WCH];
+            u16 *win16 = g_fs.scr->res_win16;
             u32 wlen;
 
             off += 13u; /* qid */
@@ -1323,7 +1340,7 @@ static u32 walk_ppath(const ifs_ppath_t *pp, u32 skip_last, u32 *out_fid, int *o
     const u8 *end = (const u8 *)pp + pp->pp_totalLength;
     const ifs_pe_t *pe;
     u32 count = 0, i, cur_fid, err;
-    char real_name[VIOFS_MAX_NAME_UTF8];
+    char *real_name = g_fs.scr->walk_name;
     u16 real_len = 0;
 
     for (pe = pp->pp_elements; (const u8 *)pe < end && pe->pe_length > 2u; pe = IFS_NEXT_PE(pe))
@@ -1338,7 +1355,7 @@ static u32 walk_ppath(const ifs_ppath_t *pp, u32 skip_last, u32 *out_fid, int *o
         u32 next_fid = P9_NOFID;
         u32 cwc = IFS_PE_CWC(pe);
         err = resolve_in_dir(cur_fid, (i == 0), pe->pe_unichars, cwc,
-                             real_name, sizeof(real_name), &real_len);
+                             real_name, VIOFS_MAX_NAME_UTF8, &real_len);
         if (err) {
             p9_clunk(cur_fid);
             /* Missing intermediate directory -> ENOTDIR (PATH_NOT_FOUND) if not final */
@@ -1372,15 +1389,20 @@ static u32 build_new_utf8_name(const ifs_ppath_t *pp, u32 attr_flags, const u16 
 
 /* =========================================================================
  * User Buffer Page-Lock Helpers (Prevents Page-Fault Reentrancy Deadlock)
+ * Returns 1 on success (*out_npages = locked page count, 0 if lock not needed),
+ * or 0 if locking the user buffer failed (caller MUST abort before memcpy!).
  * ========================================================================= */
-static u32 lock_io_buf(const ifs_ioreq_t *pir) {
+static int lock_io_buf(const ifs_ioreq_t *pir, u32 *out_npages) {
     u32 addr = (u32)pir->ir_data, first, npages;
-    if (!pir->ir_length || !addr || (pir->ir_options & (R0_SWAPPER_CALL | R0_MM_READ_WRITE)))
-        return 0;
+    *out_npages = 0;
+    if (!pir->ir_length) return 1;
+    if (!addr || (addr + pir->ir_length) < addr) return 0;
+    if (pir->ir_options & (R0_SWAPPER_CALL | R0_MM_READ_WRITE)) return 1;
     first = addr >> 12;
     npages = ((addr + pir->ir_length - 1u) >> 12) - first + 1u;
     if (!vmm_LinPageLock(first, npages, 0)) return 0;
-    return npages;
+    *out_npages = npages;
+    return 1;
 }
 
 static void unlock_io_buf(const ifs_ioreq_t *pir, u32 npages) {
@@ -1739,7 +1761,7 @@ static int query_83_or_long_path(ifs_ioreq_t *pir, int want_short) {
     u8 *op = (u8 *)out_pp->pp_elements;
     u16 last_off = 4u;
     u32 cur_fid = P9_NOFID, err, depth = 0;
-    char real_name[VIOFS_MAX_NAME_UTF8];
+    char *real_name = g_fs.scr->walk_name;
     u16 real_len = 0;
 
     err = p9_walk_clone(P9_ROOT_FID, &cur_fid);
@@ -1747,12 +1769,12 @@ static int query_83_or_long_path(ifs_ioreq_t *pir, int want_short) {
 
     for (pe = in_pp->pp_elements; (const u8 *)pe < end && pe->pe_length > 2u; pe = IFS_NEXT_PE(pe), depth++) {
         u32 next_fid = P9_NOFID;
-        u16 win16[VIOFS_MAX_NAME_WCH];
+        u16 *win16 = g_fs.scr->find_win16;
         u32 wlen, out_wlen, k;
         char s83[13];
 
         err = resolve_in_dir(cur_fid, (depth == 0), pe->pe_unichars, IFS_PE_CWC(pe),
-                             real_name, sizeof(real_name), &real_len);
+                             real_name, VIOFS_MAX_NAME_UTF8, &real_len);
         if (err) { p9_clunk(cur_fid); return IFS_ERR_PATH_NOT_FOUND; }
         err = p9_walk_one(cur_fid, real_name, real_len, &next_fid);
         p9_clunk(cur_fid);
@@ -1912,7 +1934,9 @@ static int __cdecl fs_rename(ifs_ioreq_t *pir) {
     const ifs_ppath_t *pp_dst = (const ifs_ppath_t *)pir->ir_aux1;
     u32 spfid = P9_NOFID, dpfid = P9_NOFID, err;
     int s_root = 0, d_root = 0;
-    char sname[VIOFS_MAX_NAME_UTF8], dname[VIOFS_MAX_NAME_UTF8], exist[VIOFS_MAX_NAME_UTF8];
+    char *sname = g_fs.scr->sname;
+    char *dname = g_fs.scr->dname;
+    char *exist = g_fs.scr->exist;
     u16 slen = 0, dlen = 0, elen = 0;
 
     if ((pir->ir_length & FILE_FLAG_WILDCARDS) || (pir->ir_pos & FILE_FLAG_WILDCARDS)) {
@@ -1928,17 +1952,17 @@ static int __cdecl fs_rename(ifs_ioreq_t *pir) {
     err = walk_ppath(pp_src, 1u, &spfid, &s_root);
     if (!err) {
         err = resolve_in_dir(spfid, s_root, IFS_LAST_PE(pp_src)->pe_unichars,
-                             IFS_PE_CWC(IFS_LAST_PE(pp_src)), sname, sizeof(sname), &slen);
+                             IFS_PE_CWC(IFS_LAST_PE(pp_src)), sname, VIOFS_MAX_NAME_UTF8, &slen);
     }
     if (!err) {
         err = walk_ppath(pp_dst, 1u, &dpfid, &d_root);
     }
     if (!err) {
-        dlen = (u16)build_new_utf8_name(pp_dst, pir->ir_pos, (const u16 *)pir->ir_aux2, dname, sizeof(dname));
+        dlen = (u16)build_new_utf8_name(pp_dst, pir->ir_pos, (const u16 *)pir->ir_aux2, dname, VIOFS_MAX_NAME_UTF8);
         if (dlen == 0 || (d_root && is_blocked_root_name(dname, dlen))) {
             err = LINUX_EACCES;
         } else if (resolve_in_dir(dpfid, d_root, IFS_LAST_PE(pp_dst)->pe_unichars,
-                                  IFS_PE_CWC(IFS_LAST_PE(pp_dst)), exist, sizeof(exist), &elen) == 0) {
+                                  IFS_PE_CWC(IFS_LAST_PE(pp_dst)), exist, VIOFS_MAX_NAME_UTF8, &elen) == 0) {
             /* Allow in-place case-only rename of the exact same entry */
             if (!(s_root == d_root && elen == slen && k_streq(exist, sname)))
                 err = LINUX_EEXIST;
@@ -1961,13 +1985,14 @@ static int __cdecl fs_open(ifs_ioreq_t *pir) {
     u32 act = pir->ir_options & ACTION_MASK;
     u32 pfid = P9_NOFID, ffid = P9_NOFID, err;
     int is_root = 0, existed = 0;
-    char name[VIOFS_MAX_NAME_UTF8];
+    char *name = g_fs.scr->sname;
     u16 nlen = 0;
     u32 open_flags;
     p9_attr_t attr;
     viofs_file_t *vf;
     ifs_hfunc_t *hf;
-    u16 ret_act;
+    u16 ret_act = ACTION_OPENED;
+    u8 dos_attr = 0;
 
     if (!pir->ir_ppath || IFS_IS_ROOT(pir->ir_ppath) || (pir->ir_length & FA_LABEL)) {
         pir->ir_error = IFS_ERR_ACCESS_DENIED;
@@ -1992,7 +2017,7 @@ static int __cdecl fs_open(ifs_ioreq_t *pir) {
     if (!err) {
         /* Resolve existing entry first (supports lossless ~uXXXXXXXX round-trip edits!) */
         if (resolve_in_dir(pfid, is_root, IFS_LAST_PE(pir->ir_ppath)->pe_unichars,
-                           IFS_PE_CWC(IFS_LAST_PE(pir->ir_ppath)), name, sizeof(name), &nlen) == 0) {
+                           IFS_PE_CWC(IFS_LAST_PE(pir->ir_ppath)), name, VIOFS_MAX_NAME_UTF8, &nlen) == 0) {
             existed = 1;
         } else {
             existed = 0;
@@ -2023,7 +2048,7 @@ static int __cdecl fs_open(ifs_ioreq_t *pir) {
                 err = LINUX_ENOENT;
             } else {
                 nlen = (u16)build_new_utf8_name(pir->ir_ppath, pir->ir_length,
-                                                (const u16 *)pir->ir_aux2, name, sizeof(name));
+                                                (const u16 *)pir->ir_aux2, name, VIOFS_MAX_NAME_UTF8);
                 if (nlen == 0 || (is_root && is_blocked_root_name(name, nlen))) {
                     err = LINUX_EACCES;
                 } else {
@@ -2041,6 +2066,7 @@ static int __cdecl fs_open(ifs_ioreq_t *pir) {
         }
     }
     if (pfid != P9_NOFID) p9_clunk(pfid);
+    if (!err) dos_attr = mode_to_dos_attr(attr.mode, name);
     if (err && ffid != P9_NOFID) { p9_clunk(ffid); ffid = P9_NOFID; }
     FS_UNLOCK();
 
@@ -2062,7 +2088,7 @@ static int __cdecl fs_open(ifs_ioreq_t *pir) {
     hf->hf_misc     = &g_file_misc;
     pir->ir_options = ret_act;
     pir->ir_pos     = (u32)attr.size; /* ir_size */
-    pir->ir_length  = mode_to_dos_attr(attr.mode, name);
+    pir->ir_length  = dos_attr;
     pir->ir_aux2    = unix_sec_to_dostime(attr.mtime_sec);
     pir->ir_error   = 0;
     return 0;
@@ -2071,8 +2097,12 @@ static int __cdecl fs_open(ifs_ioreq_t *pir) {
 static int __cdecl fh_read(ifs_ioreq_t *pir) {
     viofs_file_t *vf = (viofs_file_t *)pir->ir_fh;
     u8 *dst = pir->ir_data;
-    u32 left = pir->ir_length, done = 0, err = 0;
-    u32 lk = lock_io_buf(pir);
+    u32 left = pir->ir_length, done = 0, err = 0, lk = 0;
+    if (!lock_io_buf(pir, &lk)) {
+        pir->ir_length = 0;
+        pir->ir_error = IFS_ERR_ACCESS_DENIED;
+        return pir->ir_error;
+    }
 
     FS_LOCK();
     while (left > 0) {
@@ -2101,8 +2131,12 @@ static int __cdecl fh_read(ifs_ioreq_t *pir) {
 static int __cdecl fh_write(ifs_ioreq_t *pir) {
     viofs_file_t *vf = (viofs_file_t *)pir->ir_fh;
     const u8 *src = pir->ir_data;
-    u32 left = pir->ir_length, done = 0, err = 0;
-    u32 lk = lock_io_buf(pir);
+    u32 left = pir->ir_length, done = 0, err = 0, lk = 0;
+    if (!lock_io_buf(pir, &lk)) {
+        pir->ir_length = 0;
+        pir->ir_error = IFS_ERR_ACCESS_DENIED;
+        return pir->ir_error;
+    }
 
     FS_LOCK();
     if (left == 0) {
@@ -2380,7 +2414,7 @@ static viofs_dos2_t g_dos2[VIOFS_MAX_DOS_SEARCHES];
 static u32 g_dos2_next;
 
 static int win32_find_fill(viofs_find2_t *ff, ifs_find_data_t *fd) {
-    char ename[VIOFS_MAX_NAME_UTF8];
+    char *ename = g_fs.scr->find_ename;
     u16 nlen = 0;
     p9_attr_t attr;
 
@@ -2407,7 +2441,8 @@ static int win32_find_fill(viofs_find2_t *ff, ifs_find_data_t *fd) {
     while (dir_stream_next(ff->open_fid, ff->is_root, &ff->eof, &ff->cookie,
                            &ff->buf, &ff->buf_len, &ff->buf_off,
                            ename, &nlen)) {
-        u16 win16[VIOFS_MAX_NAME_WCH], upper[VIOFS_MAX_NAME_WCH];
+        u16 *win16 = g_fs.scr->find_win16;
+        u16 *upper = g_fs.scr->find_upper;
         char s83[13];
         u32 wlen, slen, i;
         int made83 = 0, matched = 0;
@@ -2576,14 +2611,14 @@ static void dos_srch_close(viofs_dos2_t *ds) {
 }
 
 static int dos_srch_fill(viofs_dos2_t *ds, ifs_srch_entry_t *out) {
-    char ename[VIOFS_MAX_NAME_UTF8];
+    char *ename = g_fs.scr->find_ename;
     u16 nlen = 0;
     p9_attr_t attr;
 
     while (dir_stream_next(ds->open_fid, ds->is_root, &ds->eof, &ds->cookie,
                            &ds->buf, &ds->buf_len, &ds->buf_off,
                            ename, &nlen)) {
-        u16 win16[VIOFS_MAX_NAME_WCH];
+        u16 *win16 = g_fs.scr->find_win16;
         char s83[13], fcb[11];
         u32 wlen, i, cfid = P9_NOFID, dt;
         u8 eattr;
@@ -2648,10 +2683,13 @@ static int __cdecl fs_search(ifs_ioreq_t *pir) {
             dos_srch_close(&g_dos2[slot]);
         }
         ds = &g_dos2[slot];
-        k_memset(ds, 0, sizeof(*ds));
-        ds->open_fid = P9_NOFID;
-        ds->walk_fid = P9_NOFID;
-        ds->gen++;
+        {
+            u8 next_gen = (u8)(ds->gen + 1u);
+            k_memset(ds, 0, sizeof(*ds));
+            ds->open_fid = P9_NOFID;
+            ds->walk_fid = P9_NOFID;
+            ds->gen = next_gen ? next_gen : 1u;
+        }
         ds->f_attr = fattr;
         to_fcb_name(pat, ds->fcb_pat);
 

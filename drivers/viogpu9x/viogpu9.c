@@ -980,8 +980,17 @@ static u8 s3d_pick_slot(void) {
 }
 
 static void viogpu_wait_inflight_3d(void) {
+    u32 ef;
     if (!g_gpu.initialized || !g_gpu.s3d_inflight) return;
+    if (!ctrl_sync_acquire()) return;
+    ef = irq_save_disable();
+    g_gpu.sync_waiting++;
+    irq_restore(ef);
     (void)viogpu_wait_async3d_locked(1u, 0u, 0u, 5000u);
+    ef = irq_save_disable();
+    if (g_gpu.sync_waiting > 0u) g_gpu.sync_waiting--;
+    irq_restore(ef);
+    ctrl_sync_release();
 }
 
 /* Populate ctrlq descriptors for an async SUBMIT_3D slot (fast straight-line path when contiguous!) */
@@ -3743,6 +3752,7 @@ static void viogpu_ensure_ivshm_enabled(void) {
  * and hooks VTD_Get_Real_Time so QueryPerformanceCounter() runs in ~11 ns
  * with ZERO 8254 PIT (0x43/0x40) VMEXITs.
  * ============================================================================ */
+#define VMM_UPDATE_SYS_CLK_SVC  0x000100C0UL
 #define VTD_UPDATE_SYS_CLK_SVC  0x00050001UL
 #define VTD_GET_REAL_TIME_SVC   0x00050007UL
 #define VIOTIME_SHM_OFFSET      0x00F04000UL
@@ -3787,6 +3797,8 @@ u32 g_vt_ms_mult         = 0u;
 u32 g_vt_ms_shift_m32    = 0u;
 u32 g_vt_in_usc          = 0u;
 u32 g_vt_usc_catchup_ms  = 0u;
+u32 g_prev_vmm_usc       = 0u;
+u32 g_vt_in_vmm_usc      = 0u;
 
 /*
  * Pure 32-bit fixed-point reciprocal: compute (mult, shift) such that
@@ -3917,14 +3929,20 @@ static void viogpu_init_tsc_timer(void) {
         g_prev_vtd_rt = prev;
     }
 
-    /* Also hook VTD_Update_System_Clock (coalesce + Invariant-TSC drift reconciliation) */
+    /* Also hook VMM!Update_System_Clock (reentrancy tracker for PIT IRQ 0) and VTD_Update_System_Clock */
     mhz = (hz_hi * 4295u) + (hz_lo / 1000000u);
     if (mhz >= 100u) {
-        u32 prev_usc = vmm_HookDeviceService(VTD_UPDATE_SYS_CLK_SVC, (u32)viotime_usc_hook);
-        if (prev_usc && !g_prev_vtd_usc) {
-            g_prev_vtd_usc = prev_usc;
+        u32 prev_vmm_usc = vmm_HookDeviceService(VMM_UPDATE_SYS_CLK_SVC, (u32)viotime_vmm_usc_hook);
+        if (prev_vmm_usc && !g_prev_vmm_usc) {
+            g_prev_vmm_usc = prev_vmm_usc;
         }
-        if (g_prev_vtd_usc != 0u) {
+        {
+            u32 prev_usc = vmm_HookDeviceService(VTD_UPDATE_SYS_CLK_SVC, (u32)viotime_usc_hook);
+            if (prev_usc && !g_prev_vtd_usc) {
+                g_prev_vtd_usc = prev_usc;
+            }
+        }
+        if (g_prev_vtd_usc != 0u && g_prev_vmm_usc != 0u) {
             if (!viotime_calc_ms_scale(hz_lo, hz_hi, &ms_mult, &ms_shift_m32)) {
                 ms_mult = 0u;
                 ms_shift_m32 = 0u;
@@ -3932,11 +3950,12 @@ static void viogpu_init_tsc_timer(void) {
         }
     }
 
-    /* Refresh VMM_System_Time once before seeding atomic baseline */
+    /* Refresh VMM_System_Time & pre-snap Get_VMM_Reenter_Count once at task time */
     (void)vmm_GetSystemTime();
+    (void)vmm_GetVmmReenterCount();
 
     ef = irq_save_disable();
-    /* Pre-snap VMM int 20h dynamic links (0x000100CF & 0x000100C0) BEFORE hook activates! */
+    /* Pre-snap VMM int 20h dynamic links (0x000100CF, 0x00010001 & 0x000100C0) BEFORE hook activates! */
     (void)vmm_GetLastUpdatedSystemTime();
     if (ms_mult != 0u) {
         vmm_UpdateSystemClock(0u);
@@ -3946,6 +3965,7 @@ static void viogpu_init_tsc_timer(void) {
     g_vt_ms_mult        = ms_mult;
     g_vt_ms_shift_m32   = ms_shift_m32;
     g_vt_in_usc         = 0u;
+    g_vt_in_vmm_usc     = 0u;
     g_vt_usc_catchup_ms = 0u;
     g_vt_usc_last_lo    = 0u;
     g_vt_usc_last_hi    = 0u;
@@ -4358,9 +4378,14 @@ static void viogpu_reap_owner(u32 close_tag, u32 close_hdev, u8 last_proc_handle
             }
             irq_restore(ef);
             if (rid != 0u) {
-                if (hb) (void)gpu_resource_detach_backing(rid);
-                (void)gpu_resource_unref(rid);
-                if (lin != 0u) free_shared_pages(lin);
+                u32 drc = VIRTIO_GPU_RESP_OK_NODATA;
+                u32 urc;
+                if (hb) drc = gpu_resource_detach_backing(rid);
+                urc = gpu_resource_unref(rid);
+                /* Only free physical backing pages if host confirmed detach/unref (avoid DMA UAF!) */
+                if (lin != 0u && drc == VIRTIO_GPU_RESP_OK_NODATA && urc == VIRTIO_GPU_RESP_OK_NODATA) {
+                    free_shared_pages(lin);
+                }
                 reaped_res++;
             }
         }
@@ -4466,8 +4491,10 @@ static void set_bytes_ret(dioc_params_t *dp, u32 n) {
 }
 
 static u32 viogpu_ioctl(dioc_params_t *dp) {
-    u32 code = dp->dwIoControlCode;
+    u32 code;
     u32 rtype;
+    if (!dp) return WIN32_ERROR_INVALID_PARAM;
+    code = dp->dwIoControlCode;
 
     if (code == DIOC_OPEN) {
         g_gpu.open_count++;
@@ -4666,15 +4693,17 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
     case IOCTL_VIOGPU_CTX_CREATE: {
         viogpu_ctx_create_t *in;
         virtio_gpu_ctx_create_t *req;
-        u32 cid, nlen, ef;
+        u32 req_cid, cid, nlen, ef;
         if (!(g_gpu.flags & VIOGPU_FLAG_VIRGL)) return WIN32_ERROR_NOT_SUPPORTED;
         if (!dp->lpvInBuffer || dp->cbInBuffer < sizeof(*in))
             return WIN32_ERROR_INVALID_PARAM;
 
         in = (viogpu_ctx_create_t *)dp->lpvInBuffer;
+        req_cid = in->ctx_id;
+        nlen = k_strnlen(in->name, 64u);
         ef = irq_save_disable();
-        if (in->ctx_id != 0u) {
-            cid = in->ctx_id;
+        if (req_cid != 0u) {
+            cid = req_cid;
             if (cid >= g_gpu.next_ctx_id && cid < 0xFFFFFFFFUL) {
                 g_gpu.next_ctx_id = cid + 1u;
             }
@@ -4683,7 +4712,6 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
             if (g_gpu.next_ctx_id == 0u) g_gpu.next_ctx_id = 1u;
         }
         irq_restore(ef);
-        nlen = k_strnlen(in->name, 64u);
 
         if (!ctrl_sync_acquire()) return WIN32_ERROR_GEN_FAILURE;
         req = (virtio_gpu_ctx_create_t *)g_gpu.cmd_buf;
@@ -4814,13 +4842,18 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
                 g_gpu.active_scanout_y   = 0u;
                 g_gpu.active_scanout_w   = 0u;
                 g_gpu.active_scanout_h   = 0u;
+                g_gpu.s3d_pend_flush     = 0u;
                 irq_restore(ef);
             }
         }
         if (res_take_slot(rid, &lin, &hb)) {
-            if (hb) gpu_resource_detach_backing(rid);
-            gpu_resource_unref(rid);
-            if (lin) free_shared_pages(lin);
+            u32 drc = VIRTIO_GPU_RESP_OK_NODATA;
+            u32 urc;
+            if (hb) drc = gpu_resource_detach_backing(rid);
+            urc = gpu_resource_unref(rid);
+            if (lin && drc == VIRTIO_GPU_RESP_OK_NODATA && urc == VIRTIO_GPU_RESP_OK_NODATA) {
+                free_shared_pages(lin);
+            }
         } else {
             gpu_resource_unref(rid);
         }
@@ -4943,32 +4976,32 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
     }
 
     case IOCTL_VIOGPU_SET_SCANOUT_RES: {
-        viogpu_scanout_req_t *in;
+        viogpu_scanout_req_t req_in;
         u32 target_res, ef;
-        if (!dp->lpvInBuffer || dp->cbInBuffer < sizeof(*in))
+        if (!dp->lpvInBuffer || dp->cbInBuffer < sizeof(req_in))
             return WIN32_ERROR_INVALID_PARAM;
-        in = (viogpu_scanout_req_t *)dp->lpvInBuffer;
-        if (in->scanout_id >= VIRTIO_GPU_MAX_SCANOUTS)
+        k_memcpy(&req_in, (const void *)dp->lpvInBuffer, sizeof(req_in));
+        if (req_in.scanout_id >= VIRTIO_GPU_MAX_SCANOUTS)
             return WIN32_ERROR_INVALID_PARAM;
-        target_res = (in->res_id != 0u) ? in->res_id : g_gpu.fb_res_id;
+        target_res = (req_in.res_id != 0u) ? req_in.res_id : g_gpu.fb_res_id;
 
         ef = irq_save_disable();
         g_gpu.sync_waiting++;
         irq_restore(ef);
 
         viogpu_wait_inflight_2d();
-        if (target_res != 0u && target_res == g_gpu.fb_res_id && in->scanout_id == 0u) {
+        if (target_res != 0u && target_res == g_gpu.fb_res_id && req_in.scanout_id == 0u) {
             rtype = viogpu_restore_fb_scanout();
         } else {
-            rtype = gpu_set_scanout(in->scanout_id, target_res, in->x, in->y, in->width, in->height);
-            if (rtype == VIRTIO_GPU_RESP_OK_NODATA && in->scanout_id == 0u) {
+            rtype = gpu_set_scanout(req_in.scanout_id, target_res, req_in.x, req_in.y, req_in.width, req_in.height);
+            if (rtype == VIRTIO_GPU_RESP_OK_NODATA && req_in.scanout_id == 0u) {
                 u32 now_ms = vmm_GetSystemTime();
                 ef = irq_save_disable();
                 g_gpu.active_scanout_res = target_res;
-                g_gpu.active_scanout_x   = in->x;
-                g_gpu.active_scanout_y   = in->y;
-                g_gpu.active_scanout_w   = in->width;
-                g_gpu.active_scanout_h   = in->height;
+                g_gpu.active_scanout_x   = req_in.x;
+                g_gpu.active_scanout_y   = req_in.y;
+                g_gpu.active_scanout_w   = req_in.width;
+                g_gpu.active_scanout_h   = req_in.height;
                 if (target_res != g_gpu.fb_res_id) {
                     g_gpu.pend_valid = 0u;
                     g_gpu.s3d_last_present_ms = now_ms;
@@ -4994,24 +5027,24 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
     }
 
     case IOCTL_VIOGPU_PRESENT_3D: {
-        viogpu_scanout_req_t *in;
+        viogpu_scanout_req_t req_in;
         u32 ef;
         int need_bind;
-        if (!dp->lpvInBuffer || dp->cbInBuffer < sizeof(*in))
+        if (!dp->lpvInBuffer || dp->cbInBuffer < sizeof(req_in))
             return WIN32_ERROR_INVALID_PARAM;
-        in = (viogpu_scanout_req_t *)dp->lpvInBuffer;
-        if (in->res_id == 0u || in->scanout_id >= VIRTIO_GPU_MAX_SCANOUTS)
+        k_memcpy(&req_in, (const void *)dp->lpvInBuffer, sizeof(req_in));
+        if (req_in.res_id == 0u || req_in.scanout_id >= VIRTIO_GPU_MAX_SCANOUTS)
             return WIN32_ERROR_INVALID_PARAM;
-        if (in->scanout_id == 0u && in->res_id != g_gpu.fb_res_id) {
+        if (req_in.scanout_id == 0u && req_in.res_id != g_gpu.fb_res_id) {
             g_gpu.s3d_last_present_ms = vmm_GetSystemTime();
         }
 
-        need_bind = (in->scanout_id != 0u) ||
-                    (g_gpu.active_scanout_res != in->res_id) ||
-                    (g_gpu.active_scanout_x != in->x) ||
-                    (g_gpu.active_scanout_y != in->y) ||
-                    (g_gpu.active_scanout_w != in->width) ||
-                    (g_gpu.active_scanout_h != in->height);
+        need_bind = (req_in.scanout_id != 0u) ||
+                    (g_gpu.active_scanout_res != req_in.res_id) ||
+                    (g_gpu.active_scanout_x != req_in.x) ||
+                    (g_gpu.active_scanout_y != req_in.y) ||
+                    (g_gpu.active_scanout_w != req_in.width) ||
+                    (g_gpu.active_scanout_h != req_in.height);
 
         if (need_bind) {
             ef = irq_save_disable();
@@ -5019,16 +5052,16 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
             irq_restore(ef);
 
             viogpu_wait_inflight_2d();
-            rtype = gpu_set_scanout(in->scanout_id, in->res_id,
-                                    in->x, in->y, in->width, in->height);
+            rtype = gpu_set_scanout(req_in.scanout_id, req_in.res_id,
+                                    req_in.x, req_in.y, req_in.width, req_in.height);
             ef = irq_save_disable();
-            if (rtype == VIRTIO_GPU_RESP_OK_NODATA && in->scanout_id == 0u) {
-                g_gpu.active_scanout_res = in->res_id;
-                g_gpu.active_scanout_x   = in->x;
-                g_gpu.active_scanout_y   = in->y;
-                g_gpu.active_scanout_w   = in->width;
-                g_gpu.active_scanout_h   = in->height;
-                if (in->res_id != g_gpu.fb_res_id) {
+            if (rtype == VIRTIO_GPU_RESP_OK_NODATA && req_in.scanout_id == 0u) {
+                g_gpu.active_scanout_res = req_in.res_id;
+                g_gpu.active_scanout_x   = req_in.x;
+                g_gpu.active_scanout_y   = req_in.y;
+                g_gpu.active_scanout_w   = req_in.width;
+                g_gpu.active_scanout_h   = req_in.height;
+                if (req_in.res_id != g_gpu.fb_res_id) {
                     g_gpu.pend_valid = 0u;
                 }
             }
@@ -5038,47 +5071,47 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
             if (rtype != VIRTIO_GPU_RESP_OK_NODATA) return WIN32_ERROR_GEN_FAILURE;
         }
         if (g_gpu.s3d_enabled) {
-            return gpu_present_3d_async(in->res_id, in->x, in->y, in->width, in->height);
+            return gpu_present_3d_async(req_in.res_id, req_in.x, req_in.y, req_in.width, req_in.height);
         }
-        rtype = gpu_resource_flush(in->res_id, in->x, in->y, in->width, in->height);
+        rtype = gpu_resource_flush(req_in.res_id, req_in.x, req_in.y, req_in.width, req_in.height);
         return (rtype == VIRTIO_GPU_RESP_OK_NODATA) ? WIN32_NO_ERROR : WIN32_ERROR_GEN_FAILURE;
     }
 
     case IOCTL_VIOGPU_SUBMIT_AND_PRESENT_3D: {
-        viogpu_submit_present_3d_t *in;
+        viogpu_submit_present_3d_t req_in;
         u32 sz, cid, max_sz, ef;
         int sync_flag, need_bind;
-        if (!dp->lpvInBuffer || dp->cbInBuffer < sizeof(*in))
+        if (!dp->lpvInBuffer || dp->cbInBuffer < sizeof(req_in))
             return WIN32_ERROR_INVALID_PARAM;
-        in = (viogpu_submit_present_3d_t *)dp->lpvInBuffer;
-        if (in->res_id == 0u || in->scanout_id >= VIRTIO_GPU_MAX_SCANOUTS)
+        k_memcpy(&req_in, (const void *)dp->lpvInBuffer, sizeof(req_in));
+        if (req_in.res_id == 0u || req_in.scanout_id >= VIRTIO_GPU_MAX_SCANOUTS)
             return WIN32_ERROR_INVALID_PARAM;
-        if (in->scanout_id == 0u && in->res_id != g_gpu.fb_res_id) {
+        if (req_in.scanout_id == 0u && req_in.res_id != g_gpu.fb_res_id) {
             g_gpu.s3d_last_present_ms = vmm_GetSystemTime();
         }
 
-        sz = in->size;
-        sync_flag = (in->ctx_id & VIOGPU_SUBMIT_F_SYNC) != 0u;
-        cid = in->ctx_id & ~VIOGPU_SUBMIT_F_SYNC;
+        sz = req_in.size;
+        sync_flag = (req_in.ctx_id & VIOGPU_SUBMIT_F_SYNC) != 0u;
+        cid = req_in.ctx_id & ~VIOGPU_SUBMIT_F_SYNC;
         if (sz > 0u) {
             if (!(g_gpu.flags & VIOGPU_FLAG_VIRGL)) return WIN32_ERROR_NOT_SUPPORTED;
             max_sz = (g_gpu.s3d_enabled ? g_gpu.s3d_buf_bytes : DMA_CMD_MAX) - sizeof(virtio_gpu_cmd_submit_t);
-            if ((sz & 3u) != 0u || sz > dp->cbInBuffer - sizeof(*in) || sz > max_sz) {
+            if ((sz & 3u) != 0u || sz > dp->cbInBuffer - sizeof(req_in) || sz > max_sz) {
                 return WIN32_ERROR_INVALID_PARAM;
             }
         }
 
-        need_bind = (in->scanout_id != 0u) ||
-                    (g_gpu.active_scanout_res != in->res_id) ||
-                    (g_gpu.active_scanout_x != in->x) ||
-                    (g_gpu.active_scanout_y != in->y) ||
-                    (g_gpu.active_scanout_w != in->width) ||
-                    (g_gpu.active_scanout_h != in->height);
+        need_bind = (req_in.scanout_id != 0u) ||
+                    (g_gpu.active_scanout_res != req_in.res_id) ||
+                    (g_gpu.active_scanout_x != req_in.x) ||
+                    (g_gpu.active_scanout_y != req_in.y) ||
+                    (g_gpu.active_scanout_w != req_in.width) ||
+                    (g_gpu.active_scanout_h != req_in.height);
 
         /* Ultra-fast 1-kick path (steady-state fullscreen frames): SUBMIT_3D + RESOURCE_FLUSH in 1 doorbell! */
         if (!need_bind && g_gpu.s3d_enabled) {
-            u32 rc = gpu_submit_and_present_3d_async(cid, (const u8 *)dp->lpvInBuffer + sizeof(*in), sz,
-                                                     in->res_id, in->x, in->y, in->width, in->height);
+            u32 rc = gpu_submit_and_present_3d_async(cid, (const u8 *)dp->lpvInBuffer + sizeof(req_in), sz,
+                                                     req_in.res_id, req_in.x, req_in.y, req_in.width, req_in.height);
             if (rc == WIN32_NO_ERROR && sync_flag) {
                 viogpu_wait_inflight_3d();
             }
@@ -5089,7 +5122,7 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
          * Submit VirGL commands FIRST (contains bb -> pres copy), then bind scanout, then flush! */
         if (sz > 0u) {
             if (g_gpu.s3d_enabled) {
-                u32 rc = gpu_submit_3d_async(cid, (const u8 *)dp->lpvInBuffer + sizeof(*in), sz);
+                u32 rc = gpu_submit_3d_async(cid, (const u8 *)dp->lpvInBuffer + sizeof(req_in), sz);
                 if (rc != WIN32_NO_ERROR) return rc;
             } else {
                 virtio_gpu_cmd_submit_t *req;
@@ -5102,7 +5135,7 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
                 req->hdr.ctx_id   = cid;
                 req->size         = sz;
                 k_memcpy(g_gpu.cmd_buf + sizeof(*req),
-                         (const u8 *)dp->lpvInBuffer + sizeof(*in), sz);
+                         (const u8 *)dp->lpvInBuffer + sizeof(req_in), sz);
                 rtype = gpu_ctrl_cmd_locked(sizeof(*req) + sz, sizeof(virtio_gpu_ctrl_hdr_t), 5000u);
                 ctrl_sync_release();
                 if (rtype != VIRTIO_GPU_RESP_OK_NODATA) return WIN32_ERROR_GEN_FAILURE;
@@ -5115,16 +5148,16 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
             irq_restore(ef);
 
             viogpu_wait_inflight_2d();
-            rtype = gpu_set_scanout(in->scanout_id, in->res_id,
-                                    in->x, in->y, in->width, in->height);
+            rtype = gpu_set_scanout(req_in.scanout_id, req_in.res_id,
+                                    req_in.x, req_in.y, req_in.width, req_in.height);
             ef = irq_save_disable();
-            if (rtype == VIRTIO_GPU_RESP_OK_NODATA && in->scanout_id == 0u) {
-                g_gpu.active_scanout_res = in->res_id;
-                g_gpu.active_scanout_x   = in->x;
-                g_gpu.active_scanout_y   = in->y;
-                g_gpu.active_scanout_w   = in->width;
-                g_gpu.active_scanout_h   = in->height;
-                if (in->res_id != g_gpu.fb_res_id) {
+            if (rtype == VIRTIO_GPU_RESP_OK_NODATA && req_in.scanout_id == 0u) {
+                g_gpu.active_scanout_res = req_in.res_id;
+                g_gpu.active_scanout_x   = req_in.x;
+                g_gpu.active_scanout_y   = req_in.y;
+                g_gpu.active_scanout_w   = req_in.width;
+                g_gpu.active_scanout_h   = req_in.height;
+                if (req_in.res_id != g_gpu.fb_res_id) {
                     g_gpu.pend_valid = 0u;
                 }
             }
@@ -5135,13 +5168,13 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
         }
 
         if (g_gpu.s3d_enabled) {
-            u32 rc = gpu_present_3d_async(in->res_id, in->x, in->y, in->width, in->height);
+            u32 rc = gpu_present_3d_async(req_in.res_id, req_in.x, req_in.y, req_in.width, req_in.height);
             if (rc == WIN32_NO_ERROR && sync_flag) {
                 viogpu_wait_inflight_3d();
             }
             return rc;
         }
-        rtype = gpu_resource_flush(in->res_id, in->x, in->y, in->width, in->height);
+        rtype = gpu_resource_flush(req_in.res_id, req_in.x, req_in.y, req_in.width, req_in.height);
         return (rtype == VIRTIO_GPU_RESP_OK_NODATA) ? WIN32_NO_ERROR : WIN32_ERROR_GEN_FAILURE;
     }
 
@@ -5160,22 +5193,28 @@ static u32 viogpu_ioctl(dioc_params_t *dp) {
         viogpu_ensure_ivshm_enabled();
 
         if (!g_gpu.ivshm_lin) {
-            u32 npages = g_gpu.ivshm_size >> 12;
-            u32 lin = vmm_PageReserve(PR_SHARED, npages, 0);
-            if (!lin || lin == 0xFFFFFFFFUL) {
-                dbg_str("[viogpu9] IVSHMEM _PageReserve failed\r\n");
-                return WIN32_ERROR_OUTOFMEMORY;
+            if (!ctrl_sync_acquire()) return WIN32_ERROR_GEN_FAILURE;
+            if (!g_gpu.ivshm_lin) {
+                u32 npages = g_gpu.ivshm_size >> 12;
+                u32 lin = vmm_PageReserve(PR_SHARED, npages, 0);
+                if (!lin || lin == 0xFFFFFFFFUL) {
+                    ctrl_sync_release();
+                    dbg_str("[viogpu9] IVSHMEM _PageReserve failed\r\n");
+                    return WIN32_ERROR_OUTOFMEMORY;
+                }
+                if (!vmm_PageCommitPhys(lin >> 12, npages, g_gpu.ivshm_phys >> 12,
+                                        PC_INCR | PC_WRITEABLE | PC_USER)) {
+                    vmm_PageFree(lin, 0);
+                    ctrl_sync_release();
+                    dbg_str("[viogpu9] IVSHMEM _PageCommitPhys failed\r\n");
+                    return WIN32_ERROR_GEN_FAILURE;
+                }
+                g_gpu.ivshm_lin = lin;
+                dbg_str("[viogpu9] Mapped IVSHMEM 1AF4:1110 BAR2 phys=");
+                dbg_hex(g_gpu.ivshm_phys); dbg_str(" -> PR_SHARED lin=");
+                dbg_hex(lin); dbg_str(" sz="); dbg_hex(g_gpu.ivshm_size); dbg_str("\r\n");
             }
-            if (!vmm_PageCommitPhys(lin >> 12, npages, g_gpu.ivshm_phys >> 12,
-                                    PC_INCR | PC_WRITEABLE | PC_USER)) {
-                vmm_PageFree(lin, 0);
-                dbg_str("[viogpu9] IVSHMEM _PageCommitPhys failed\r\n");
-                return WIN32_ERROR_GEN_FAILURE;
-            }
-            g_gpu.ivshm_lin = lin;
-            dbg_str("[viogpu9] Mapped IVSHMEM 1AF4:1110 BAR2 phys=");
-            dbg_hex(g_gpu.ivshm_phys); dbg_str(" -> PR_SHARED lin=");
-            dbg_hex(lin); dbg_str(" sz="); dbg_hex(g_gpu.ivshm_size); dbg_str("\r\n");
+            ctrl_sync_release();
         }
 
         out = (viogpu_portal_shm_t *)dp->lpvOutBuffer;

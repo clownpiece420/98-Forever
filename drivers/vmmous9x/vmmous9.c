@@ -111,6 +111,8 @@ static u32 g_sys_vm      = 0;
 static u32 g_has_vmmouse = 0;
 static u32 g_hooked_post = 0;
 static u32 g_r0_event    = 0;
+static u32 g_daemon_tag  = 0;
+static u32 g_daemon_hdev = 0;
 static u32 g_last_pmi    = 0;
 
 /* Ring buffer of queued absolute/button/wheel events for vmmous9d.exe */
@@ -144,7 +146,7 @@ static void vmmouse_drain_queue(void) {
         u32 avail = st & VMWARE_STATUS_DATA_MASK;
         if ((st & VMWARE_STATUS_ERR_MASK) == VMWARE_STATUS_ERR_MASK) break;
         if (avail == 0u) break;
-        while (avail-- > 0 && guard > 0) {
+        while (avail-- > 0 && guard-- > 0) {
             (void)vmw_backdoor_eax(VMWARE_CMD_ABSPOINTER_DATA, 1u);
         }
     }
@@ -224,22 +226,26 @@ static int vmmouse_enable_abs(void) {
 }
 
 static void vmmouse_disable_abs(void) {
+    u32 fl = irq_cli_save();
     if (g_vmmouse_enabled) {
         vmw_backdoor_eax(VMWARE_CMD_ABSPOINTER_COMMAND, VMWARE_ABS_REQ_RELATIVE);
         vmw_backdoor_eax(VMWARE_CMD_ABSPOINTER_COMMAND, VMWARE_ABS_DISABLE);
         g_vmmouse_enabled = 0;
         g_have_last = 0;
     }
+    irq_restore(fl);
 }
 
 /* Push event into lock-free IRQ->R3 ring buffer, coalescing consecutive pure moves */
 static void ring_push_irq(u32 ax, u32 ay, u32 btn, s32 wz) {
+    u32 fl = irq_cli_save();
     u32 cnt = (g_ring_tail - g_ring_head) & (VMMOUS_RING_MAX - 1u);
     if (cnt > 0u && wz == 0) {
         u32 prev_idx = (g_ring_tail - 1u) & (VMMOUS_RING_MAX - 1u);
         if (g_ring[prev_idx].btn == btn && g_ring[prev_idx].wz == 0) {
             g_ring[prev_idx].ax = ax;
             g_ring[prev_idx].ay = ay;
+            irq_restore(fl);
             return;
         }
     }
@@ -252,6 +258,7 @@ static void ring_push_irq(u32 ax, u32 ay, u32 btn, s32 wz) {
     g_ring[g_ring_tail].btn = btn;
     g_ring[g_ring_tail].wz  = wz;
     g_ring_tail = (g_ring_tail + 1u) & (VMMOUS_RING_MAX - 1u);
+    irq_restore(fl);
 }
 
 /* Called from _vmmous_pm_api_hook whenever MOUSE.DRV registers/unregisters USER callback */
@@ -357,14 +364,19 @@ static u32 vmmous_ioctl(dioc_params_t *dp) {
         return WIN32_NO_ERROR;
     }
     if (code == DIOC_CLOSEHANDLE) {
-        u32 fl = irq_cli_save();
-        g_r0_event = 0u;
-        g_ring_head = 0u;
-        g_ring_tail = 0u;
-        g_last_drained_btn = 0u;
-        g_have_last = 0u;
-        irq_restore(fl);
-        dbg_puts("[vmmous9] Daemon disconnected (fallback relative active)\r\n");
+        if (g_r0_event != 0u &&
+            dp->tagProcess == g_daemon_tag && dp->hDevice == g_daemon_hdev) {
+            u32 fl = irq_cli_save();
+            g_r0_event = 0u;
+            g_daemon_tag = 0u;
+            g_daemon_hdev = 0u;
+            g_ring_head = 0u;
+            g_ring_tail = 0u;
+            g_last_drained_btn = 0u;
+            g_have_last = 0u;
+            irq_restore(fl);
+            dbg_puts("[vmmous9] Daemon disconnected (fallback relative active)\r\n");
+        }
         return WIN32_NO_ERROR;
     }
 
@@ -376,29 +388,38 @@ static u32 vmmous_ioctl(dioc_params_t *dp) {
         ev = *(const u32 *)dp->lpvInBuffer;
         fl = irq_cli_save();
         g_r0_event = ev;
+        g_daemon_tag = dp->tagProcess;
+        g_daemon_hdev = dp->hDevice;
         g_ring_head = 0u;
         g_ring_tail = 0u;
         g_last_drained_btn = 0u;
         irq_restore(fl);
         dbg_puts("[vmmous9] Seamless daemon registered (r0_ev="); dbg_hex(ev); dbg_puts(")\r\n");
+        /* Pre-snap _VWIN32_SetWin32Event (0x002A000E) at task time (IF=1) before IRQ 12 fires! */
+        if (ev != 0u) vwin32_set_event(ev);
         if (dp->lpcbBytesReturned) *(u32 *)dp->lpcbBytesReturned = 0u;
         return WIN32_NO_ERROR;
     }
 
     case IOCTL_VMMOUS_DRAIN: {
+        static vmmous_evt_t s_drain_tmp[VMMOUS_RING_MAX];
         vmmous_drain_out_t *out;
-        u32 n = 0, fl;
+        u32 n = 0, i, fl;
         if (!dp->lpvOutBuffer || dp->cbOutBuffer < sizeof(vmmous_drain_out_t))
             return WIN32_ERROR_INVALID_PARAM;
         out = (vmmous_drain_out_t *)dp->lpvOutBuffer;
+        /* Drain into locked Ring-0 buffer under CLI; NEVER touch pageable Ring-3 memory with IF=0! */
         fl = irq_cli_save();
         while (g_ring_head != g_ring_tail && n < VMMOUS_RING_MAX) {
-            out->evts[n] = g_ring[g_ring_head];
-            g_last_drained_btn = out->evts[n].btn;
+            s_drain_tmp[n] = g_ring[g_ring_head];
+            g_last_drained_btn = s_drain_tmp[n].btn;
             n++;
             g_ring_head = (g_ring_head + 1u) & (VMMOUS_RING_MAX - 1u);
         }
         irq_restore(fl);
+        for (i = 0; i < n; i++) {
+            out->evts[i] = s_drain_tmp[i];
+        }
         out->count = n;
         out->is_sys_vm = (vmd_get_mouse_owner() == g_sys_vm) ? 1u : 0u;
         if (dp->lpcbBytesReturned) *(u32 *)dp->lpcbBytesReturned = sizeof(vmmous_drain_out_t);
@@ -407,12 +428,20 @@ static u32 vmmous_ioctl(dioc_params_t *dp) {
 
     case IOCTL_VMMOUS_POST_REL: {
         const vmmous_rel_in_t *in;
+        s32 dx, dy, wheel;
+        u32 btn, pmi;
         if (!dp->lpvInBuffer || dp->cbInBuffer < sizeof(vmmous_rel_in_t))
             return WIN32_ERROR_INVALID_PARAM;
         if (!g_prev_post)
             return WIN32_ERROR_NOT_SUPPORTED;
-        in = (const vmmous_rel_in_t *)dp->lpvInBuffer;
-        vmmous_call_prev_post(in->dx, in->dy, in->btn, in->wheel, g_last_pmi);
+        /* NOTE: On Win98SE, MSMOUSE.VXD legitimately passes EDX (pMI) = 0 for the primary PS/2 mouse! */
+        pmi   = g_last_pmi;
+        in    = (const vmmous_rel_in_t *)dp->lpvInBuffer;
+        dx    = in->dx;
+        dy    = in->dy;
+        btn   = in->btn;
+        wheel = in->wheel;
+        vmmous_call_prev_post(dx, dy, btn, wheel, pmi);
         if (dp->lpcbBytesReturned) *(u32 *)dp->lpcbBytesReturned = 0u;
         return WIN32_NO_ERROR;
     }

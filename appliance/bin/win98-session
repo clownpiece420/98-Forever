@@ -1051,6 +1051,20 @@ fi
 NICE_CMD=""
 nice -n -5 true 2>/dev/null && NICE_CMD="nice -n -5"
 
+# Preserve non-empty logs from the previous VM boot (essential for post-mortem on guest-reset/crash)
+rotate_prev_logs() {
+  local f
+  for f in debugcon.log compositor.log qemu-stage3.log xorg-kiosk.log \
+           portal-hostd.log portal-trayd.log win98-fuse.log qmp-watcher.log; do
+    if [[ -s "${WIN98_LOG_DIR}/${f}" ]]; then
+      mv -f "${WIN98_LOG_DIR}/${f}" "${WIN98_LOG_DIR}/${f%.log}.prev.log" 2>/dev/null || true
+    fi
+  done
+}
+if [[ "${WIN98_DRY_RUN}" != "1" ]]; then
+  rotate_prev_logs
+fi
+
 # Start private D-Bus session daemon for QEMU `-display dbus,gl=on` when Stage-3 is active
 if [[ "${WIN98_DRY_RUN}" != "1" && "${USE_STAGE3}" == "1" ]]; then
   pkill -f "address=unix:path=${QEMU_DBUS_SOCK}" 2>/dev/null || true
@@ -1364,13 +1378,20 @@ build_qemu_args() {
       ;;
   esac
 
+  local reboot_args=(-no-reboot)
+  if command -v python3 >/dev/null 2>&1; then
+    # Zero-overhead Ring-0 crash black-box: pause vCPU on guest-reset/shutdown so our QMP
+    # watcher snapshots exact CPU registers/stack on unexpected triple-faults, then quits.
+    reboot_args=(-action reboot=shutdown -action shutdown=pause)
+  fi
+
   QEMU_ARGS+=(
     -cpu "${CPU_MODEL}"
     "${KVM_ARGS[@]}"
     -rtc base=localtime
     -boot "${boot_order}"
     "${flp_boot_args[@]}"
-    -no-reboot
+    "${reboot_args[@]}"
     -chardev "file,id=dbg,path=${WIN98_LOG_DIR}/debugcon.log"
     -device isa-debugcon,iobase=0xe9,chardev=dbg
     -monitor "unix:${RUN_DIR}/monitor.sock,server,nowait"
@@ -1669,15 +1690,16 @@ if [[ -x /usr/local/bin/win98-setup-ctl ]]; then
   SETUP_CTL_PID=$!
 fi
 
-# Dedicated QMP lifecycle listener (distinguishes Win98 Restart vs Shut Down without blocking qmp.sock)
+# Dedicated QMP lifecycle listener + zero-overhead Ring-0 triple-fault black-box recorder
 start_qmp_event_watcher() {
   [[ -n "${QMP_WATCH_PID}" ]] && kill "${QMP_WATCH_PID}" 2>/dev/null || true
   QMP_WATCH_PID=""
   rm -f "${RUN_DIR}/qemu-exit-reason" "${RUN_DIR}/qmp-events.sock"
   command -v python3 >/dev/null 2>&1 || return 0
-  python3 - "${RUN_DIR}/qmp-events.sock" "${RUN_DIR}/qemu-exit-reason" <<'PYQMP' >/dev/null 2>&1 &
-import json, os, socket, sys, time
-sock_path, out_path = sys.argv[1], sys.argv[2]
+  python3 - "${RUN_DIR}/qmp-events.sock" "${RUN_DIR}/qemu-exit-reason" "${WIN98_LOG_DIR}" "${RUN_DIR}/qmp.sock" <<'PYQMP' >"${WIN98_LOG_DIR}/qmp-watcher.log" 2>&1 &
+import glob, json, os, re, socket, sys, time
+sock_path, out_path, log_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+fallback_sock = sys.argv[4] if len(sys.argv) > 4 else ""
 s = None
 for _ in range(400):
     if os.path.exists(sock_path):
@@ -1692,10 +1714,165 @@ for _ in range(400):
     time.sleep(0.05)
 if s is None:
     raise SystemExit(0)
+
+def qmp_cmd(f, obj, max_lines=32):
+    req = json.dumps(obj) + "\n"
+    f.write(req.encode("utf-8"))
+    for _ in range(max_lines):
+        ln = f.readline()
+        if not ln:
+            return None
+        try:
+            m = json.loads(ln.decode("utf-8", "ignore"))
+        except Exception:
+            continue
+        if "return" in m or "error" in m:
+            return m
+    return None
+
+def hmp(f, cmd):
+    try:
+        m = qmp_cmd(f, {"execute": "human-monitor-command", "arguments": {"command-line": cmd}})
+        if m is None:
+            return ""
+        if "return" in m:
+            return str(m["return"])
+        if "error" in m:
+            return "ERR: " + str(m["error"])
+    except Exception as e:
+        return f"ERR: {e}\n"
+    return ""
+
+def send_quit(f, s):
+    try:
+        s.settimeout(3.0)
+        res = qmp_cmd(f, {"execute": "quit"})
+        if res is None or "return" in res:
+            return True
+    except Exception as e:
+        print(f"[qmp-watcher] quit on primary sock failed: {e}", flush=True)
+    if fallback_sock and os.path.exists(fallback_sock):
+        s2 = None
+        try:
+            s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s2.settimeout(3.0)
+            s2.connect(fallback_sock)
+            f2 = s2.makefile("rwb", buffering=0)
+            f2.readline()
+            qmp_cmd(f2, {"execute": "qmp_capabilities"})
+            qmp_cmd(f2, {"execute": "quit"})
+            return True
+        except Exception as e:
+            print(f"[qmp-watcher] quit on fallback sock failed: {e}", flush=True)
+        finally:
+            if s2 is not None:
+                try: s2.close()
+                except Exception: pass
+    return False
+
+def read_debugcon_tail(path, max_lines=80):
+    try:
+        with open(path, "rb") as df:
+            df.seek(0, os.SEEK_END)
+            sz = df.tell()
+            df.seek(max(0, sz - 16384))
+            raw = df.read().decode("utf-8", "ignore").replace("\r", "")
+        lines = raw.splitlines()
+        return lines[-max_lines:]
+    except Exception:
+        return []
+
+def capture_crash(f, reason):
+    dbg_lines = read_debugcon_tail(os.path.join(log_dir, "debugcon.log"), 80)
+    tail_txt = "\n".join(dbg_lines[-32:])
+    clean_markers = (
+        "[vioscsi9] STATS(shutdown)",
+        "[vionet9] MiniportShutdown",
+        "[viogpu9.drv] Disable DONE",
+        "[viosnd9] Shutdown:",
+    )
+    if reason == "guest-reset" and any(mk in tail_txt for mk in clean_markers):
+        return
+
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    crash_path = os.path.join(log_dir, f"crash-{ts}.log")
+    last_path = os.path.join(log_dir, "last-crash.log")
+
+    st = hmp(f, "info status").strip()
+    regs = hmp(f, "info registers")
+
+    def parse_hex(pat, default=0):
+        m = re.search(pat, regs)
+        return int(m.group(1), 16) if m else default
+
+    eip = parse_hex(r"\bEIP=([0-9a-fA-F]+)")
+    esp = parse_hex(r"\bESP=([0-9a-fA-F]+)")
+    ebp = parse_hex(r"\bEBP=([0-9a-fA-F]+)")
+    cr2 = parse_hex(r"\bCR2=([0-9a-fA-F]+)")
+    cs_base = parse_hex(r"\bCS\s*=[0-9a-fA-F]+\s+([0-9a-fA-F]+)")
+    ss_base = parse_hex(r"\bSS\s*=[0-9a-fA-F]+\s+([0-9a-fA-F]+)")
+    lin_eip = (cs_base + eip) & 0xFFFFFFFF
+    lin_esp = (ss_base + esp) & 0xFFFFFFFF
+    lin_ebp = (ss_base + ebp) & 0xFFFFFFFF
+
+    pre_eip = max(0, lin_eip - 16)
+    dis_pre = hmp(f, f"x/12i 0x{pre_eip:08x}")
+    dis_cur = hmp(f, f"x/16i 0x{lin_eip:08x}")
+    stk_esp = hmp(f, f"x/32wx 0x{lin_esp:08x}")
+    stk_ebp = hmp(f, f"x/16wx 0x{lin_ebp:08x}") if lin_ebp else ""
+
+    report = [
+        f"=== WIN98 RING-0 CRASH CAPTURE ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===",
+        f"QMP SHUTDOWN reason: {reason}",
+        f"VM status: {st}",
+        f"Resolved linear: EIP=0x{lin_eip:08X} CR2=0x{cr2:08X} ESP=0x{lin_esp:08X} EBP=0x{lin_ebp:08X}",
+        "",
+        "=== info registers ===",
+        regs.rstrip(),
+        "",
+        f"=== x/12i 0x{pre_eip:08X} (before EIP) ===",
+        dis_pre.rstrip(),
+        "",
+        f"=== x/16i 0x{lin_eip:08X} (at EIP) ===",
+        dis_cur.rstrip(),
+        "",
+        f"=== x/32wx 0x{lin_esp:08X} (Ring-0 stack @ ESP) ===",
+        stk_esp.rstrip(),
+    ]
+    if stk_ebp:
+        report += ["", f"=== x/16wx 0x{lin_ebp:08X} (Frame @ EBP) ===", stk_ebp.rstrip()]
+    report += ["", "=== debugcon.log tail (last 80 lines) ===", "\n".join(dbg_lines), ""]
+    body = "\n".join(report)
+
+    for dst in (crash_path, last_path):
+        try:
+            with open(dst, "w", encoding="utf-8") as cf:
+                cf.write(body)
+        except Exception:
+            pass
+    # Keep at most 20 timestamped crash dumps
+    try:
+        old = sorted(glob.glob(os.path.join(log_dir, "crash-*.log")))
+        for p in old[:-20]:
+            try: os.unlink(p)
+            except Exception: pass
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(log_dir, "session.log"), "a", encoding="utf-8") as sf:
+            sf.write(
+                f"[win98-session] {time.strftime('%H:%M:%S')} CRASH CAPTURED ({reason}): "
+                f"EIP=0x{lin_eip:08X} CR2=0x{cr2:08X} ESP=0x{lin_esp:08X} -> {crash_path}\n"
+            )
+    except Exception:
+        pass
+
 try:
     f = s.makefile("rwb", buffering=0)
+    s.settimeout(5.0)
     f.readline()
-    f.write(b'{"execute":"qmp_capabilities"}\n')
+    qmp_cmd(f, {"execute": "qmp_capabilities"})
+    s.settimeout(None)
     while True:
         line = f.readline()
         if not line:
@@ -1707,12 +1884,26 @@ try:
         ev = msg.get("event")
         if ev == "SHUTDOWN":
             reason = (msg.get("data") or {}).get("reason") or "guest-shutdown"
-            with open(out_path, "w") as out:
+            tmp_out = out_path + ".tmp"
+            with open(tmp_out, "w") as out:
                 out.write(reason + "\n")
+                out.flush()
+            os.replace(tmp_out, out_path)
+            s.settimeout(3.0)
+            if reason in ("guest-reset", "guest-panic"):
+                try:
+                    capture_crash(f, reason)
+                except Exception as e:
+                    print(f"[qmp-watcher] capture_crash error: {e}", flush=True)
+            if reason not in ("host-qmp-quit", "host-signal"):
+                send_quit(f, s)
             break
         elif ev == "RESET" and (msg.get("data") or {}).get("guest"):
-            with open(out_path, "w") as out:
+            tmp_out = out_path + ".tmp"
+            with open(tmp_out, "w") as out:
                 out.write("guest-reset\n")
+                out.flush()
+            os.replace(tmp_out, out_path)
 finally:
     try: s.close()
     except Exception: pass

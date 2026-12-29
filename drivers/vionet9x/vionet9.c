@@ -230,7 +230,7 @@ static int mem_eq(const void *a, const void *b, uint32_t len)
 
 static inline void mb(void)
 {
-    __asm__ volatile("" ::: "memory");
+    __asm__ volatile("lock; addl $0, (%%esp)" ::: "memory", "cc");
 }
 
 /* Direct x86 Ring-0 I/O port helpers (zero HAL.dll dependency) */
@@ -603,8 +603,8 @@ static VOID NTAPI MiniportHandleInterrupt(NDIS_HANDLE MiniportAdapterContext)
         return;
     }
 
-    isr = ad->pending_isr;
-    ad->pending_isr = 0;
+    isr = 0;
+    __asm__ volatile("xchgb %0, %1" : "+q"(isr), "+m"(ad->pending_isr) :: "memory");
 
     /* 1. Handle configuration / link status change interrupt (bit 1) */
     if ((isr & 0x02) && (ad->guest_features & VIRTIO_NET_F_STATUS)) {
@@ -1119,7 +1119,12 @@ static BOOLEAN NTAPI MiniportCheckForHang(NDIS_HANDLE MiniportAdapterContext)
 {
     vionet_adapter_t *ad = (vionet_adapter_t *)MiniportAdapterContext;
     if (ad && ad->hw_ready) {
-        reclaim_tx_completions(ad);
+        if (reclaim_tx_completions(ad) > 0 && ad->tx_stalled) {
+            ad->tx_stalled = FALSE;
+            ad->vq[VIRTIO_NET_VQ_TX].avail->flags = VRING_AVAIL_F_NO_INTERRUPT;
+            mb();
+            NdisMSendResourcesAvailable(ad->adapter_handle);
+        }
     }
     return FALSE;
 }
