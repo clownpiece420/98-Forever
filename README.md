@@ -1,4 +1,4 @@
-# 98-Forever
+# 98-Forever, High-performance 3D Accelerated Virtualization for Windows 98
 
 Boot directly into **Windows 98 SE (`4.10.2222A`)** on modern bare-metal x86_64 hardware — powered by a **100% custom Pure-VirtIO 1.0 Windows 98 driver suite** (Storage, Network, Audio, 9P Filesystem, Mouse, and **2D + DirectX 1–9.0c + 3dfx Glide 2.x/3.x + OpenGL 1.5** hardware 3D), a **zero-WM/DE Linux Wayland/GLES3 Stage-3 GPU compositor** that runs modern Linux apps (Steam/Proton, Chromium, Discord, Minecraft) natively inside the Windows 98 desktop, and **CIRNO-9 (`⑨-BIOS`)** early-boot setup & snapshot management.
 
