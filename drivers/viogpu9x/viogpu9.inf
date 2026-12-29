@@ -18,6 +18,7 @@ VioGpu.Copy=11
 viogpu9.drv=1
 viogpu9.vxd=1
 viogpudd.dll=1
+viogpugl.dll=1
 glide2x.dll=1
 glide3x.dll=1
 
@@ -40,6 +41,7 @@ system.ini,386Enh,,"device=viogpu9.vxd"
 viogpu9.drv,,,0x00000004
 viogpu9.vxd,,,0x00000004
 viogpudd.dll,,,0x00000004
+viogpugl.dll,,,0x00000004
 glide2x.dll,,,0x00000004
 glide3x.dll,,,0x00000004
 
@@ -59,6 +61,8 @@ HKR,DEFAULT,vdd,,"*vdd"
 HKR,DEFAULT,RefreshRate,,-1
 HKR,DEFAULT,DDC,,1
 HKR,DEFAULT,ExtModeSwitch,,0
+
+HKLM,"Software\Microsoft\Windows\CurrentVersion\OpenGLDrivers","VIOGPU",,"viogpugl.dll"
 
 HKR,"MODES\4\640,480",drv,,vga.drv
 HKR,"MODES\4\640,480",vdd,,*vdd

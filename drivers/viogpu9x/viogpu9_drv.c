@@ -236,6 +236,13 @@ typedef struct _DIB_BRUSH32 {
  * ============================================================================ */
 #define QUERYESCSUPPORT         8u
 #define DCICOMMAND              3075u
+#define OPENGL_GETINFO          0x1101u
+
+typedef struct _OPENGL_ICD_INFO_16 {
+    DWORD dwVersion;        /* MUST be 2 on Win98 SE OPENGL32.DLL */
+    DWORD dwDriverVersion;  /* Passed to DrvValidateVersion() */
+    char  szRegName[262];   /* ANSI registry value under HKLM\...\OpenGLDrivers */
+} OPENGL_ICD_INFO_16;
 #define DD_HAL_VERSION          0x0100u
 #define DD_VERSION              0x0200UL
 #define DD_RUNTIME_VERSION      0x0700UL
@@ -1967,13 +1974,24 @@ WORD FAR PASCAL LOADDS BitBlt(LPVOID lpDestDev, SHORT wDestX, SHORT wDestY,
                       wXext, wYext, dwRop3, lpPBrush, lpDrawMode);
 }
 
-/* @3 Control (Win98 GDI Escape / DirectDraw DCICOMMAND HAL Handshake) */
+/* @3 Control (Win98 GDI Escape / DirectDraw DCICOMMAND + OpenGL ICD Handshake) */
 LONG FAR PASCAL LOADDS Control(LPVOID lpDevice, WORD wFunc, LPVOID lpIn, LPVOID lpOut) {
     if (wFunc == QUERYESCSUPPORT && lpIn != 0) {
         WORD q = *(LPWORD)lpIn;
         if (q == DCICOMMAND) {
             return (LONG)DD_HAL_VERSION;
         }
+        if (q == OPENGL_GETINFO) {
+            return 1L;
+        }
+    } else if (wFunc == OPENGL_GETINFO && lpOut != 0) {
+        OPENGL_ICD_INFO_16 FAR *ogl = (OPENGL_ICD_INFO_16 FAR *)lpOut;
+        far_zero(ogl, sizeof(OPENGL_ICD_INFO_16));
+        ogl->dwVersion       = 2UL;          /* Win98 SE OPENGL32.DLL requires ulVersion == 2 */
+        ogl->dwDriverVersion = 0x00010000UL; /* Matched by viogpugl.dll DrvValidateVersion() */
+        far_strcpy(ogl->szRegName, "VIOGPU");
+        dbg_str("[viogpu9.drv] OPENGL_GETINFO -> VIOGPU (viogpugl.dll)\r\n");
+        return 1L;
     } else if (wFunc == DCICOMMAND && lpIn != 0) {
         DCICMD_16 FAR *cmd = (DCICMD_16 FAR *)lpIn;
         if (cmd->dwVersion != DD_VERSION) {

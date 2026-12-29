@@ -16,7 +16,7 @@ WCC16_FLAGS  := -3 -bd -ms -zu -s -zl -zld -os -wx -zq -bt=windows -zp1
 
 .PHONY: all clean inspect
 
-all: viogpu9.vxd viogpu9.drv viogpudd.dll glide2x.dll glide3x.dll hostgpu.exe ddtest.exe shakedwn.exe shaked3d.exe shakedb.exe shakec.exe shaked8.exe viogputest.exe virgltest.exe
+all: viogpu9.vxd viogpu9.drv viogpudd.dll glide2x.dll glide3x.dll viogpugl.dll hostgpu.exe ddtest.exe shakedwn.exe shaked3d.exe shakedb.exe shakec.exe shaked8.exe viogputest.exe virgltest.exe
 
 vxdentry.obj: vxdentry.asm
 	$(WASM) -3r -mf -zq -fo=$@ $<
@@ -92,6 +92,25 @@ glide2x.dll: $(GLIDE_CORE_OBJS) glide2x.o glide2x.def
 
 glide3x.dll: $(GLIDE_CORE_OBJS) glide3x.o glide3x.def
 	$(MINGW) -shared -nostdlib -e _DllMain@12 -Wl,--disable-dynamicbase,--disable-nxcompat,--major-os-version,4,--minor-os-version,0,--major-subsystem-version,4,--minor-subsystem-version,0,--subsystem,windows,--image-base,0x68980000 -o $@ $(GLIDE_CORE_OBJS) glide3x.o glide3x.def -lkernel32 -luser32 -lgdi32 -lgcc
+
+OGL_CFLAGS := -O2 -msse2 -mfpmath=sse -mpreferred-stack-boundary=2 -fno-builtin -fno-stack-protector -mno-stack-arg-probe -Wall -Wextra -Wstack-usage=2000
+OGL_HDRS   := viogpu_gl.h viogpu_ioctl.h virtio_gpu.h virtio_modern.h virgl_gl.h
+OGL_OBJS   := viogpu_gl_icd.o viogpu_gl_virgl.o viogpu_gl_tex.o viogpu_gl_state.o
+
+viogpu_gl_icd.o: viogpu_gl_icd.c $(OGL_HDRS)
+	$(MINGW) $(OGL_CFLAGS) -c -o $@ $<
+
+viogpu_gl_virgl.o: viogpu_gl_virgl.c $(OGL_HDRS)
+	$(MINGW) $(OGL_CFLAGS) -c -o $@ $<
+
+viogpu_gl_tex.o: viogpu_gl_tex.c $(OGL_HDRS)
+	$(MINGW) $(OGL_CFLAGS) -c -o $@ $<
+
+viogpu_gl_state.o: viogpu_gl_state.c $(OGL_HDRS)
+	$(MINGW) $(OGL_CFLAGS) -c -o $@ $<
+
+viogpugl.dll: $(OGL_OBJS) viogpugl.def
+	$(MINGW) -shared -nostdlib -e _DllMain@12 -Wl,--disable-dynamicbase,--disable-nxcompat,--major-os-version,4,--minor-os-version,0,--major-subsystem-version,4,--minor-subsystem-version,0,--subsystem,windows,--image-base,0x68800000 -o $@ $(OGL_OBJS) viogpugl.def -lkernel32 -luser32 -lgdi32 -lgcc
 
 hostgpu.exe: hostgpu.c
 	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ hostgpu.c -lkernel32 -ladvapi32
