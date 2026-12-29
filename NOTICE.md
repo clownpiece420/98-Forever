@@ -9,7 +9,7 @@ Public builds and this repository intentionally exclude all proprietary and
 third-party redistributable binaries. Users supply their own copies when
 installing Windows 98 SE:
 - **Microsoft Windows 98 Second Edition (4.10.2222A)** retail installation media
-- **Microsoft DirectX 9.0c (Dec 2006, Win98/Me)** runtime (`d3d8.dll`, etc.)
+- **Microsoft DirectX 9.0c (Dec 2006, Win98/Me)** runtime (`d3d8.dll`, `d3d9.dll`, etc.)
 - **JHRobotics/patcher9x** (MIT License, https://github.com/JHRobotics/patcher9x — CPU speed/TLB & integrated open-source `PATCHMEM` / `vmm4gfix` >512 MB RAM patch; optionally fetched & SHA-256 verified by `scripts/fetch-patcher9x.sh` or `build-deb.sh --with-patcher9x`, not checked into git)
 - **NUSB 3.6** (optional Windows 98 SE USB 2.0 mass-storage drivers)
 - **QEMouse** (`qemouse.drv`, GPL-2.0, optional legacy Win16 mouse fallback;

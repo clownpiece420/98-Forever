@@ -29,8 +29,8 @@ sudo apt-get install -y --no-install-recommends \
 # Build ALL Windows 98 SE guest drivers & agents (MinGW + Open Watcom)
 make guest-drivers
 
-# Build ALL 5 Debian 13 Linux host binaries (win98-compositor, portal-hostd,
-# win98-fuse, libwin98_nv550_sync.so, libVkLayer_win98_nv550_sync.so)
+# Build ALL Debian 13 Linux host binaries (win98-compositor, portal-hostd,
+# win98-fuse, cirno-bios, libwin98_nv550_sync.so, libVkLayer_win98_nv550_sync.so)
 make host-daemons
 
 # Build guest drivers and pack open-source images/deploy.iso
@@ -70,5 +70,5 @@ sudo ./appliance/build-live-iso.sh \
 
 ## 4. Third-Party Win98 SE Setup Tools
 - **`JHRobotics/patcher9x` (MIT License)** — fixes modern CPU/KVM TLB crashes, >2.1 GHz CPU speed limits, and integrates open-source `PATCHMEM` + `vmm4gfix` (>512 MB → 3 GB RAM). Automatically fetchable & SHA-256 verified via `./scripts/fetch-patcher9x.sh`, `build-deb.sh --with-patcher9x`, or inside the Debian Installer ISO.
-- **DirectX 9.0c (December 2006 — `directx_dec2006_redist.exe`)** — optional Microsoft redistributable providing `d3d8.dll` for 3D games on `viogpudd.dll` (not bundled; bring your own copy or stage via `L:\shared\`).
+- **DirectX 9.0c (December 2006 — `directx_dec2006_redist.exe`)** — optional Microsoft redistributable providing `d3d8.dll` and `d3d9.dll` for 3D games on `viogpudd.dll` (not bundled; bring your own copy or stage via `L:\shared\`). Stock Win98 SE `opengl32.dll` loads `viogpugl.dll` automatically with no extra runtime needed.
 - **NUSB 3.6** — optional (not bundled and generally unnecessary since Linux mounts USB drives natively and shares files via `L:\`, while USB HID/gamepads work with stock Win98SE).

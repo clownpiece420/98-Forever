@@ -1,26 +1,28 @@
 # Windows 98 SE Pure-VirtIO Debian 13 Micro-Host Appliance
 
-A minimal, hardware-agnostic **Debian 13 (`trixie`) Stable** micro-host that boots directly into **Windows 98 SE** in the foreground with **100% Pure VirtIO** guest drivers and a custom **Stage-3 Direct-Flip GLES3/Wayland GPU Compositor** (zero Linux WM/DE).
+A minimal, hardware-agnostic **Debian 13 (`trixie`) Stable** micro-host that boots directly into **Windows 98 SE** in the foreground with **100% Pure VirtIO** guest drivers, a custom **Stage-3 Direct-Flip GLES3/Wayland GPU Compositor** (zero Linux WM/DE), and **CIRNO-9 (`⑨-BIOS`)** early-boot setup & snapshot management.
 
 ## Architecture
 
 | Subsystem | Guest Driver / Agent (Win98SE) | Host Layer (Debian 13 Stable) |
 |---|---|---|
-| **Storage (155+ GiB)** | `vioscsi9.mpd` (VirtIO-SCSI) | QEMU `virtio-scsi-pci` → any NVMe / SATA / USB SSD |
+| **Storage (HDD + CD-ROM)** | `vioscsi9.mpd` (VirtIO-SCSI, 155+ GiB & ATAPI CD) | QEMU `virtio-scsi-pci` → any NVMe / SATA / USB SSD + live ISO/CD |
 | **Network** | `vionet9.sys` (NDIS 4.0) | QEMU `virtio-net-pci` → any Linux NIC / Wi-Fi |
-| **2D + DX1–DX8.1 3D** | `viogpu9.vxd` + `viogpu9.drv` + `viogpudd.dll` | QEMU `virtio-vga-gl` + VirGL 3D → AMD / Intel / NVIDIA |
+| **2D + DX1–DX9.0c 3D** | `viogpu9.vxd` + `viogpu9.drv` + `viogpudd.dll` | QEMU `virtio-vga-gl` + VirGL 3D → AMD / Intel / NVIDIA |
+| **3dfx Glide 2.x / 3.x** | `glide2x.dll` + `glide3x.dll` | `\\.\VIOGPU9` VirGL 3D + IVSHMEM `VBL9` VSync |
+| **OpenGL 1.5 ICD** | `viogpugl.dll` (via stock `OPENGL32.DLL`) | `\\.\VIOGPU9` VirGL 3D + GPU gamma LUT + `VBL9` VSync |
 | **Audio + Mixer** | `viosnd9.vxd` + `viosnd9.drv` (VirtIO-Sound) | PipeWire / WirePlumber + `win98-audio-sync` IVSHMEM |
 | **Native 9P + FUSE3** | `viofs9.vxd` (`L:\`) + `win98bridge.exe` | QEMU `virtio-9p-pci` + `win98-fuse` (`/mnt/win98/C`) |
 | **Mouse** | `vmmous9.vxd` + `vmmous9d.exe` | XInput2 `XI_RawMotion` + IVSHMEM 360° FPS mouselook |
-| **Modern Linux Apps** | `portal98.exe` + `tray98.exe` + `portal_open.exe` | `win98-compositor` + `portal-hostd` + `portal-trayd` + `portal-appsync` |
-| **Display Host** | Fullscreen Win98SE on `tty1` | Bare Xorg Direct-Flip `win98-compositor` (or headless VNC/noVNC) |
+| **Modern Linux Apps** | `portal98.exe` + `tray98.exe` + `sysmon98.exe` + `portal_open.exe` | `win98-compositor` + `portal-hostd` + `portal-trayd` + `portal-appsync` |
+| **Display & Early Boot** | Fullscreen Win98SE on `tty1` | `cirno-bios` (initramfs POST/Setup/Backups) → Bare Xorg Direct-Flip `win98-compositor` |
 
 ## Option 1 (Primary): Official Debian 13 Installer ISO (`d-i`)
 
 Uses the genuine **Debian 13 (`trixie`) Installer** (Graphical & Text, full partitioning, LUKS/LVM, UEFI/BIOS, Wi-Fi, and locale/user setup) with a native `debconf` Win98 Appliance section for **guest disk size**, **Win98SE media** (auto-scanning attached USB/drives and physical CD/DVD drives — **original, unmodified Microsoft Windows 98 SE Full Retail or bootable OEM CDs/ISOs are supported**; custom/slipstreamed/Upgrade/FE ISOs are out of scope), **guest RAM**, **auto-detected NVIDIA driver**, **kiosk/headless mode**, and **MIT `patcher9x`**.
 
 ```bash
-# 1. Build the Debian 13 ABI-matched .deb package (includes Stage-3 stack + deploy.iso + MIT patcher9x):
+# 1. Build the Debian 13 ABI-matched .deb package (includes Stage-3 stack + CIRNO-9 BIOS + deploy.iso + MIT patcher9x):
 sudo ./appliance/build-deb.sh --deploy-iso ./images/deploy.iso --with-patcher9x
 
 # 2. Repack the official Debian 13 netinst ISO (~760 MB, hybrid BIOS + UEFI, Ventoy/Rufus/dd ready):
