@@ -508,8 +508,11 @@ typedef struct portal_term_scroll {
 
 typedef struct portal_term_ctxmenu {
     uint8_t  has_selection;     /* 1 = enable Copy, 0 = gray out Copy */
-    uint8_t  pad[3];
-} portal_term_ctxmenu_t;        /* 4 bytes */
+    uint8_t  has_xy;            /* 1 = use client-relative (x, y) below instead of GetCursorPos */
+    int16_t  x;                 /* Client-area X in VTE where right-click occurred */
+    int16_t  y;                 /* Client-area Y in VTE where right-click occurred */
+    uint16_t pad;
+} portal_term_ctxmenu_t;        /* 8 bytes */
 
 #pragma pack(pop)
 

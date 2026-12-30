@@ -4581,6 +4581,9 @@ static void setup_child_env_common(const session_t *s) {
      * "BASH_XTRACEFD: 9: invalid value for trace file descriptor" after fd close!) */
     unsetenv("BASH_XTRACEFD");
     unsetenv("PS4");
+    unsetenv("SSH_CONNECTION");
+    unsetenv("SSH_CLIENT");
+    unsetenv("SSH_TTY");
     /* Start interactive Linux apps/terminals in $HOME rather than systemd's '/' */
     {
         char cwd[64];
@@ -6059,13 +6062,22 @@ static void drain_term_events(session_t *s) {
         if (n <= 0) break;
         buf[n] = '\0';
         int32_t mn = 0, mx = 0, pg = 1, cur = 0;
-        int has_sel = 0;
+        int has_sel = 0, cx = 0, cy = 0;
         if (sscanf(buf, "SCROLL\t%d\t%d\t%d\t%d", &mn, &mx, &pg, &cur) == 4) {
             latest_sc.min_row   = mn;
             latest_sc.max_row   = mx;
             latest_sc.page_rows = (pg >= 1) ? pg : 1;
             latest_sc.cur_row   = cur;
             have_scroll = 1;
+        } else if (sscanf(buf, "CTXMENU\t%d\t%d\t%d", &has_sel, &cx, &cy) == 3) {
+            portal_term_ctxmenu_t cm;
+            memset(&cm, 0, sizeof(cm));
+            cm.has_selection = has_sel ? 1u : 0u;
+            cm.has_xy        = 1u;
+            cm.x             = (int16_t)cx;
+            cm.y             = (int16_t)cy;
+            wbuf_append_msg(&s->wb, PMSG_TERM_CTXMENU, &cm, sizeof(cm));
+            queued = 1;
         } else if (sscanf(buf, "CTXMENU\t%d", &has_sel) == 1) {
             portal_term_ctxmenu_t cm;
             memset(&cm, 0, sizeof(cm));

@@ -2375,7 +2375,9 @@ static DWORD WINAPI net_thread_proc(LPVOID param) {
             case PMSG_TERM_CTXMENU: {
                 if (hdr.len >= sizeof(portal_term_ctxmenu_t) && g_hwnd) {
                     const portal_term_ctxmenu_t *cm = (const portal_term_ctxmenu_t *)rx_ptr;
-                    PostMessageA(g_hwnd, WM_APP_TERM_CTXMENU, (WPARAM)(cm->has_selection ? 1u : 0u), 0);
+                    WPARAM flg = (cm->has_selection ? 1u : 0u) | (cm->has_xy ? 2u : 0u);
+                    LPARAM xy  = MAKELPARAM((uint16_t)cm->x, (uint16_t)cm->y);
+                    PostMessageA(g_hwnd, WM_APP_TERM_CTXMENU, flg, xy);
                 }
                 break;
             }
@@ -3759,7 +3761,7 @@ static void handle_term_vscroll(HWND hwnd, portal_win_t *pw, WPARAM wp) {
     }
 }
 
-static void show_term_context_menu(int has_sel) {
+static void show_term_context_menu(int has_sel, int has_xy, int16_t cx, int16_t cy) {
     portal_win_t *tw = NULL;
     HWND fg = GetForegroundWindow();
     uint16_t start = g_uniform_wins ? 1u : 0u;
@@ -3781,7 +3783,14 @@ static void show_term_context_menu(int has_sel) {
     AppendMenuA(hpop, MF_STRING, IDM_TERM_NEW_WIN, "&New Window");
 
     POINT pt;
-    GetCursorPos(&pt);
+    if (has_xy) {
+        pt.x = (LONG)cx;
+        pt.y = (LONG)cy;
+        ClientToScreen(tw->hwnd, &pt);
+        SetCursorPos(pt.x, pt.y);
+    } else {
+        GetCursorPos(&pt);
+    }
     SetForegroundWindow(tw->hwnd);
     tw->in_menu_loop = 1;
     refresh_all_shm_rects();
@@ -5375,7 +5384,8 @@ static LRESULT CALLBACK portal_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     }
 
     case WM_APP_TERM_CTXMENU:
-        show_term_context_menu(wp ? 1 : 0);
+        show_term_context_menu((wp & 1u) ? 1 : 0, (wp & 2u) ? 1 : 0,
+                               (int16_t)(SHORT)LOWORD(lp), (int16_t)(SHORT)HIWORD(lp));
         return 0;
 
     case WM_NCLBUTTONDOWN:

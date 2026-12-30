@@ -538,7 +538,9 @@ class PortalVteApp:
             if ev_p.contents.button == 3 and self._rbtn_ctx_pending:
                 self._rbtn_ctx_pending = False
                 has_sel = 1 if self.vte.vte_terminal_get_has_selection(self.vte_w) else 0
-                self._emit_evt(f"CTXMENU\t{has_sel}\n")
+                cx = int(round(ev_p.contents.x))
+                cy = int(round(ev_p.contents.y))
+                self._emit_evt(f"CTXMENU\t{has_sel}\t{cx}\t{cy}\n")
                 return 1
             return 0
 

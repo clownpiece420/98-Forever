@@ -22,7 +22,7 @@ WIN98_RUNTIME_PKGS=(
   xterm libvte-2.91-0 chromium adwaita-icon-theme
   fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
   samba socat novnc websockify python3 fuse3 xdg-utils librsvg2-2 libcairo2 usbutils
-  dosfstools mtools xorriso cabextract
+  gnome-keyring dosfstools mtools xorriso cabextract
 )
 
 WIN98_BUILD_PKGS=(

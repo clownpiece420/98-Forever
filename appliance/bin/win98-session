@@ -1008,6 +1008,7 @@ FUSE_PID=""
 APPSYNC_PID=""
 OPENURI_PID=""
 TRAYD_PID=""
+KEYRING_PID=""
 PORTAL_DBUS_PID=""
 NOVNC_PID=""
 AUDIO_BRIDGE_PID=""
@@ -1019,7 +1020,7 @@ PW_PIDS=()
 
 cleanup() {
   local p
-  for p in "${PORTAL_PID}" "${AUDIO_SYNC_PID}" "${APPSYNC_PID}" "${TRAYD_PID}" "${OPENURI_PID}" \
+  for p in "${PORTAL_PID}" "${AUDIO_SYNC_PID}" "${APPSYNC_PID}" "${TRAYD_PID}" "${KEYRING_PID}" "${OPENURI_PID}" \
            "${PORTAL_DBUS_PID}" "${FUSE_PID}" "${NOVNC_PID}" "${AUDIO_BRIDGE_PID}" "${DBUS_DISPLAY_PID}" "${SETUP_CTL_PID}" "${QMP_WATCH_PID}" "${CPU_PIN_PID}"; do
     [[ -n "${p}" ]] && kill "${p}" 2>/dev/null || true
   done
@@ -1042,6 +1043,7 @@ cleanup() {
   rm -f "${AUDIO_FIFO}" "${PORTAL_SHM}" "${QEMU_DBUS_SOCK}" "${PORTAL_DBUS_SOCK}" \
         "${BRIDGE_CTRL_SOCK}" "${COMPOSITOR_CTRL_SOCK}" "${RUN_DIR}/portal-tray.sock" \
         "${RUN_DIR}"/portal-slot-*.sock "${RUN_DIR}"/portal-slot-*.info \
+        "${RUN_DIR}"/portal-term-*.sock \
         "${RUN_DIR}/qmp.sock" "${RUN_DIR}/qmp-events.sock" "${RUN_DIR}/qemu-exit-reason" \
         "${RUN_DIR}/monitor.sock" "${RUN_DIR}/state.env" "${RUN_DIR}/xinitrc"
 }
@@ -1273,6 +1275,32 @@ if [[ "${WIN98_DRY_RUN}" != "1" ]] && command -v dbus-daemon >/dev/null 2>&1 && 
       /usr/local/bin/portal-xdg-openuri >"${WIN98_LOG_DIR}/portal-openuri.log" 2>&1 &
     OPENURI_PID=$!
     log "Started Portal OpenURI D-Bus daemon on ${PORTAL_DBUS_SOCK} (pid=${OPENURI_PID})"
+
+    # Start auto-unlocked org.freedesktop.secrets keyring on portal-dbus.sock so Linux apps
+    # (AGY CLI, VS Code, Electron, Chromium, gh) persist logins across restarts/reboots!
+    if command -v gnome-keyring-daemon >/dev/null 2>&1; then
+      mkdir -p "${WIN98_DATA_DIR}/.local/share/keyrings" 2>/dev/null || true
+      chmod 700 "${WIN98_DATA_DIR}/.local/share/keyrings" 2>/dev/null || true
+      if [[ ! -f "${WIN98_DATA_DIR}/.local/share/keyrings/default" ]]; then
+        printf 'Default_keyring' > "${WIN98_DATA_DIR}/.local/share/keyrings/default"
+        chmod 600 "${WIN98_DATA_DIR}/.local/share/keyrings/default" 2>/dev/null || true
+      fi
+      if [[ ! -f "${WIN98_DATA_DIR}/.local/share/keyrings/Default_keyring.keyring" ]]; then
+        cat > "${WIN98_DATA_DIR}/.local/share/keyrings/Default_keyring.keyring" <<'KREOF'
+[keyring]
+display-name=Default keyring
+ctime=0
+mtime=0
+lock-on-idle=false
+lock-after=false
+KREOF
+        chmod 600 "${WIN98_DATA_DIR}/.local/share/keyrings/Default_keyring.keyring" 2>/dev/null || true
+      fi
+      DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" \
+        gnome-keyring-daemon --foreground --components=secrets >"${WIN98_LOG_DIR}/keyring.log" 2>&1 &
+      KEYRING_PID=$!
+      log "Started org.freedesktop.secrets keyring daemon on ${PORTAL_DBUS_SOCK} (pid=${KEYRING_PID})"
+    fi
 
     # Start System Tray, Wi-Fi Picker, Notifications & Host SysMon daemon (#27, #29, #32)
     if [[ -x /usr/local/bin/portal-trayd ]]; then
