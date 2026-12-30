@@ -79,6 +79,14 @@ Usage: win98-ctl <command> [args]
   usb-list               List host USB devices available for passthrough
   usb-attach <vid:pid>   Hot-plug a host USB device into Win98SE EHCI via QMP
   sync-apps              Discover Linux .desktop apps and refresh Win98 Start Menu/Desktop icons
+  check-update [--prerelease] [--json]
+                         Check GitHub Releases for newer 98-Forever updates
+  update [--yes] [--version vX.Y.Z] [--prerelease] [--no-restart] [--dry-run]
+                         Download SHA-256 verified update, auto-snapshot QCOW2 & stage Win98 drivers
+  rollback [--list | <snapshot>]
+                         Restore an automatic pre-update QCOW2 snapshot & cached host package
+  bugreport [--upload] [--qr] [--open]
+                         Collect privacy-scrubbed crash bundle (.zip), optional upload & GitHub QR
   logs                   Tail live Ring-0 Port 0xE9 debugcon & session logs
 EOF
 }
@@ -89,8 +97,15 @@ shift || true
 case "${cmd}" in
   status)
     echo "=== Win98SE Pure-VirtIO Debian Micro-Host ==="
+    if [[ -r /usr/share/win98-appliance/VERSION ]]; then
+      echo " Version:      v$(tr -d ' \r\n' < /usr/share/win98-appliance/VERSION)"
+    fi
     systemctl is-active --quiet win98-appliance.service 2>/dev/null && st="ACTIVE" || st="INACTIVE"
     echo " Service:      ${st}"
+    if [[ -r /var/cache/win98-appliance/updates/status.json ]]; then
+      UPD_LINE="$(python3 -c 'import json; d=json.load(open("/var/cache/win98-appliance/updates/status.json")); print(f"v{d.get(\"latest\")} available (run: win98-ctl update)" if d.get("update_available") else f"Up to date (checked {d.get(\"checked_at\",\"\")})")' 2>/dev/null || true)"
+      [[ -n "${UPD_LINE}" ]] && echo " Updates:      ${UPD_LINE}"
+    fi
     if [[ -f "${RUN_DIR}/state.env" ]]; then
       source "${RUN_DIR}/state.env"
       echo " Boot Mode:    $( [[ "${LIVE_BOOT:-0}" == "1" ]] && echo "LIVE ISO (RAM COW)" || echo "INSTALLED (${DISK_MODE})" )"
@@ -446,6 +461,68 @@ PY
       sudo -u "${SVC_USER}" WIN98_DATA_DIR="${SYNC_DATA_DIR}" WIN98_C_MOUNT="${SYNC_C_MNT}" \
       WIN98_STEAM_CEF_GPU="${SYNC_CEF_GPU}" WIN98_ICON_PRIORITY="${SYNC_ICON_PRIO}" \
         /usr/local/bin/portal-appsync "$@"
+    fi
+    ;;
+
+  check-update)
+    [[ -x /usr/local/bin/win98-updater ]] || { echo "ERROR: /usr/local/bin/win98-updater is not installed." >&2; exit 1; }
+    exec /usr/local/bin/win98-updater check "$@"
+    ;;
+
+  update)
+    [[ -x /usr/local/bin/win98-updater ]] || { echo "ERROR: /usr/local/bin/win98-updater is not installed." >&2; exit 1; }
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo "$0" update "$@"; fi
+    # If invoked from inside win98-appliance.service (e.g. via portal-trayd), escape into a
+    # transient systemd unit so 'systemctl stop win98-appliance.service' never kills the updater!
+    if grep -q "win98-appliance\.service" /proc/self/cgroup 2>/dev/null \
+       && command -v systemd-run >/dev/null 2>&1 \
+       && [[ " $* " != *" --dry-run "* && " $* " != *" --no-restart "* ]]; then
+      exec systemd-run --unit="win98-appliance-update-$$" --collect --wait --pipe \
+        --description="98-Forever Appliance Update" \
+        /usr/local/bin/win98-updater apply "$@"
+    fi
+    exec /usr/local/bin/win98-updater apply "$@"
+    ;;
+
+  rollback)
+    [[ -x /usr/local/bin/win98-updater ]] || { echo "ERROR: /usr/local/bin/win98-updater is not installed." >&2; exit 1; }
+    if [[ "${1:-}" == "--list" ]]; then
+      exec /usr/local/bin/win98-updater rollback --list
+    fi
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo "$0" rollback "$@"; fi
+    if [[ -n "${1:-}" && "${1}" != --* ]]; then
+      snap="$1"; shift
+      exec /usr/local/bin/win98-updater rollback --snapshot "${snap}" "$@"
+    fi
+    exec /usr/local/bin/win98-updater rollback "$@"
+    ;;
+
+  bugreport)
+    [[ -x /usr/local/bin/win98-crash-report ]] || { echo "ERROR: /usr/local/bin/win98-crash-report is not installed." >&2; exit 1; }
+    DO_UPLOAD=0
+    DO_QR=0
+    DO_OPEN=0
+    EXTRA_ARGS=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --upload) DO_UPLOAD=1; shift ;;
+        --qr)     DO_QR=1; DO_UPLOAD=1; shift ;;
+        --open)   DO_OPEN=1; shift ;;
+        *)        EXTRA_ARGS+=("$1"); shift ;;
+      esac
+    done
+    if [[ "${DO_OPEN}" == "1" ]]; then
+      UP_FLAG=(); [[ "${DO_UPLOAD}" == "1" ]] && UP_FLAG=(--upload)
+      exec /usr/local/bin/win98-crash-report open "${UP_FLAG[@]}" --log-dir "${LOG_DIR}" "${EXTRA_ARGS[@]}"
+    elif [[ "${DO_UPLOAD}" == "1" ]]; then
+      QR_FLAG=(); [[ "${DO_QR}" == "1" ]] && QR_FLAG=(--qr)
+      exec /usr/local/bin/win98-crash-report upload --fresh "${QR_FLAG[@]}" --log-dir "${LOG_DIR}" "${EXTRA_ARGS[@]}"
+    else
+      /usr/local/bin/win98-crash-report collect --reason manual --log-dir "${LOG_DIR}" "${EXTRA_ARGS[@]}"
+      echo ""
+      echo "Next steps:"
+      echo "  - Open GitHub Issue in browser:  win98-ctl bugreport --open"
+      echo "  - Upload & show phone QR code:   win98-ctl bugreport --upload --qr"
     fi
     ;;
 

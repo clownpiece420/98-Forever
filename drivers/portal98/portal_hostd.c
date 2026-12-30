@@ -4661,7 +4661,8 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
             setenv("QTWEBENGINE_CHROMIUM_FLAGS",
                    "--no-sandbox --enable-gpu --ignore-gpu-blocklist --enable-zero-copy --disable-dev-shm-usage", 1);
             /* Enable hardware NVDEC VA-API decode (#16) for Steam Remote Play, Chromium & browsers */
-            if (access("/usr/lib/x86_64-linux-gnu/dri/nvidia_drv_video.so", R_OK) == 0) {
+            if (access("/sys/module/nvidia_drm", F_OK) == 0 &&
+                access("/usr/lib/x86_64-linux-gnu/dri/nvidia_drv_video.so", R_OK) == 0) {
                 setenv("LIBVA_DRIVER_NAME", "nvidia", 0);
                 setenv("NVD_BACKEND", "direct", 0);
                 setenv("MOZ_DISABLE_RDD_SANDBOX", "1", 0);

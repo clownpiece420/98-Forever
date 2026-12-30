@@ -183,7 +183,7 @@ CHROOT_EOF
 fi
 
 echo "=== [2/3] Staging Appliance Scripts, Configs, Pure-VirtIO deploy.iso & Maintainer Hooks ==="
-win98_install_host_scripts "${LAB_ROOT}" "${PKG_ROOT}" 0
+WIN98_APPLIANCE_VERSION="${VERSION}" win98_install_host_scripts "${LAB_ROOT}" "${PKG_ROOT}" 0
 win98_install_host_tuning "${PKG_ROOT}"
 
 if [[ -n "${DEPLOY_ISO}" ]]; then
@@ -219,7 +219,7 @@ Architecture: amd64
 Maintainer: Win98 Pure-VirtIO Appliance Maintainers <noreply@localhost>
 Installed-Size: ${INSTALLED_KB}
 Depends: ${DEPS_CSV}, sudo, pciutils, ca-certificates
-Recommends: avahi-daemon, libnss-mdns, iwd, rfkill
+Recommends: avahi-daemon, libnss-mdns, iwd, rfkill, firmware-amd-graphics, firmware-intel-graphics, firmware-misc-nonfree
 Description: Windows 98 SE Pure-VirtIO Debian 13 Micro-Host Appliance
  Runs Windows 98 SE over 100% Pure-VirtIO (storage, network, 2D/VirGL 3D GPU,
  PipeWire sound, VirtIO-9P, and seamless/raw FPS mouse) with a custom Stage-3
@@ -263,10 +263,17 @@ case "$1" in
              "${SVC_HOME}/Desktop" \
              /var/lib/win98-disks/isos \
              /mnt/win98 \
-             /var/log/win98-appliance \
+             /var/log/win98-appliance/crashes \
+             /var/cache/win98-appliance/updates \
              /run/win98-appliance \
              /usr/share/win98-appliance
-    chown -R "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/shared" /var/lib/win98-disks /var/log/win98-appliance
+    chown -R "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/shared" /var/lib/win98-disks /var/log/win98-appliance /var/cache/win98-appliance
+    # On package upgrade (dpkg passes previous version in $2), flag deferred Win98 guest driver sync
+    if [ -n "${2:-}" ] && [ -f /usr/share/win98-appliance/deploy.iso ]; then
+      printf '{"target_version": "%s"}\n' "$(cat /usr/share/win98-appliance/VERSION 2>/dev/null || echo 1.0.0)" \
+        > /var/cache/win98-appliance/updates/pending-guest-sync.json
+      chown "${SVC_USER}:${SVC_USER}" /var/cache/win98-appliance/updates/pending-guest-sync.json || true
+    fi
     chown "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/Downloads" "${SVC_HOME}/Documents" "${SVC_HOME}/Pictures" "${SVC_HOME}/Desktop" 2>/dev/null || true
     if [ "${SVC_USER}" = "win98" ]; then
       chown -R win98:win98 /var/lib/win98
@@ -298,6 +305,8 @@ ${SVC_USER} ALL=(root) NOPASSWD: \\
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \\
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \\
   /usr/local/bin/win98-ctl apply-bios-conf, \\
+  /usr/local/bin/win98-ctl update --yes, \\
+  /usr/local/bin/win98-ctl update --yes --no-restart, \\
   /bin/systemctl poweroff, \\
   /bin/systemctl reboot, \\
   /bin/systemctl restart win98-appliance.service, \\

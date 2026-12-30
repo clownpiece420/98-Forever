@@ -1477,6 +1477,138 @@ static void test_dirty_clears_when_reverted_to_baseline(void) {
     rmdir(dir);
 }
 
+/* ==================== 27. Crash Log Tab, Upload Confirm -> QR Screen & VGA Blit ==================== */
+static int mock_upload_crash_ok(const char *log_dir, bios_qr_result_t *out) {
+    (void)log_dir;
+    memset(out, 0, sizeof(*out));
+    out->ok = true;
+    snprintf(out->provider, sizeof(out->provider), "dpaste.org");
+    snprintf(out->paste_url, sizeof(out->paste_url), "https://dpaste.org/AbCdE");
+    snprintf(out->issue_url, sizeof(out->issue_url),
+             "https://github.com/clownpiece420/98-Forever/issues/new?title=Crash");
+    snprintf(out->zip_path, sizeof(out->zip_path), "/var/log/win98-appliance/crashes/crash-1.zip");
+    snprintf(out->signature, sizeof(out->signature), "win98-guest-reset EIP=0xC0031234");
+    out->qr_size = 29;
+    for (int r = 0; r < 29; r++) {
+        for (int c = 0; c < 29; c++) {
+            out->qr_bits[r][c] = (uint8_t)((r + c) & 1);
+        }
+    }
+    return 0;
+}
+
+static int mock_upload_crash_fail(const char *log_dir, bios_qr_result_t *out) {
+    (void)log_dir;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->error_msg, sizeof(out->error_msg), "Network unreachable");
+    return -EHOSTUNREACH;
+}
+
+static int mock_check_update_avail(char *msg, size_t sz, bool *avail, char *lat, size_t lsz) {
+    snprintf(msg, sz, "Update v1.2.0 available! Press [I] to install.");
+    if (avail) *avail = true;
+    if (lat) snprintf(lat, lsz, "1.2.0");
+    return 0;
+}
+
+static int mock_apply_update_ok(char *msg, size_t sz) {
+    snprintf(msg, sz, "Update installed & QCOW2 snapshotted!");
+    return 0;
+}
+
+static void test_crash_qr_and_updater_ui(void) {
+    char dir[128], cpath[256];
+    make_temp_dir(dir, sizeof(dir));
+    snprintf(cpath, sizeof(cpath), "%s/last-crash.log", dir);
+    write_text(cpath, "=== WIN98 RING-0 CRASH CAPTURE ===\nResolved linear: EIP=0xC0031234\n");
+
+    bios_config_t cfg;
+    bios_config_init_defaults(&cfg);
+    CHECK(bios_find_item_by_key("WIN98_AUTO_UPDATE_CHECK") >= 0);
+    CHECK(bios_find_item_by_key("WIN98_UPDATE_CHANNEL") >= 0);
+
+    bios_sysinfo_t sys;
+    memset(&sys, 0, sizeof(sys));
+    snprintf(sys.appliance_ver, sizeof(sys.appliance_ver), "1.0.0");
+    sys.has_crash_log = true;
+
+    bios_runtime_ctx_t rt = {
+        .log_dir      = dir,
+        .upload_crash = mock_upload_crash_ok,
+        .check_update = mock_check_update_avail,
+        .apply_update = mock_apply_update_ok,
+    };
+    bios_state_t st;
+    bios_ui_init(&st, &cfg, &sys, false);
+    bios_ui_set_runtime(&st, &rt);
+
+    /* 5th Log Viewer tab opens last-crash.log cleanly */
+    bios_ui_open_logview(&st, 0);
+    CHECK(bios_ui_handle_key(&st, BKEY_5) == BACT_NONE);
+    CHECK(st.log_tab == 4 && st.log_buf.file_found && st.log_buf.count == 2);
+    CHECK(strstr(st.log_buf.lines[1], "EIP=0xC0031234") != NULL);
+
+    /* [U] -> BSCR_CONFIRM_UPLOAD -> [N] cancels back to BSCR_LOGVIEW */
+    CHECK(bios_ui_handle_key(&st, BKEY_U) == BACT_NONE);
+    CHECK(st.screen == BSCR_CONFIRM_UPLOAD);
+    CHECK(bios_ui_handle_key(&st, BKEY_N) == BACT_NONE);
+    CHECK(st.screen == BSCR_LOGVIEW);
+
+    /* [U] -> [Y] -> BSCR_CRASH_QR with VGA pixel QR overlay */
+    CHECK(bios_ui_handle_key(&st, BKEY_U) == BACT_NONE);
+    CHECK(bios_ui_handle_key(&st, BKEY_Y) == BACT_NONE);
+    CHECK(st.screen == BSCR_CRASH_QR && st.crash_qr.ok && st.crash_qr.qr_size == 29);
+
+    bios_grid_t grid;
+    bios_ui_render(&st, &grid);
+    CHECK(grid.draw_qr && grid.qr_size == 29);
+    bios_vga_fb_t *vga = calloc(1, sizeof(*vga));
+    CHECK(vga != NULL);
+    if (vga) {
+        bios_vga_rasterize(&grid, vga);
+        /* Verify both pure white quiet zone and pure black QR modules were blitted in right pane */
+        int white_px = 0, black_px = 0;
+        for (int y = 60; y < 330; y++) {
+            for (int x = 400; x < 700; x++) {
+                uint32_t p = vga->pixels[y * BIOS_VGA_W + x];
+                if (p == 0xFFFFFFu) white_px++;
+                else if (p == 0x000000u) black_px++;
+            }
+        }
+        CHECK(white_px > 5000 && black_px > 5000);
+        free(vga);
+    }
+
+    CHECK(bios_ui_handle_key(&st, BKEY_ESC) == BACT_NONE);
+    CHECK(st.screen == BSCR_LOGVIEW);
+
+    /* Offline upload error shows BSCR_MESSAGE modal safely */
+    st.rt.upload_crash = mock_upload_crash_fail;
+    CHECK(bios_ui_handle_key(&st, BKEY_U) == BACT_NONE);
+    CHECK(bios_ui_handle_key(&st, BKEY_Y) == BACT_NONE);
+    CHECK(st.screen == BSCR_MESSAGE && st.msg_is_error);
+    CHECK(bios_ui_handle_key(&st, BKEY_ENTER) == BACT_NONE);
+    CHECK(st.screen == BSCR_LOGVIEW);
+
+    /* Network screen [U] check update -> [I] confirm -> [Y] apply update */
+    st.screen = BSCR_NETWORK;
+    CHECK(bios_ui_handle_key(&st, BKEY_U) == BACT_NONE);
+    CHECK(st.sys.update_available && strcmp(st.sys.update_latest, "1.2.0") == 0);
+    CHECK(bios_ui_handle_key(&st, BKEY_I) == BACT_NONE);
+    CHECK(st.screen == BSCR_CONFIRM_UPDATE);
+    CHECK(bios_ui_handle_key(&st, BKEY_Y) == BACT_NONE);
+    CHECK(st.screen == BSCR_NETWORK && !st.sys.update_available);
+    CHECK(strcmp(st.sys.appliance_ver, "1.2.0") == 0);
+
+    /* Extended key parser check for 5, U, I */
+    CHECK(bios_io_parse_seq((const uint8_t *)"5", 1) == BKEY_5);
+    CHECK(bios_io_parse_seq((const uint8_t *)"u", 1) == BKEY_U);
+    CHECK(bios_io_parse_seq((const uint8_t *)"I", 1) == BKEY_I);
+
+    unlink(cpath);
+    rmdir(dir);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--qemu-img-e2e") == 0) {
         return run_qemu_img_e2e(argv[2]);
@@ -1509,6 +1641,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_io_extended_keys);
     RUN_TEST(test_early_boot_post_hold_and_entering_setup);
     RUN_TEST(test_dirty_clears_when_reverted_to_baseline);
+    RUN_TEST(test_crash_qr_and_updater_ui);
     printf("Result: %d/%d tests passed\n", g_tests_run - g_tests_failed, g_tests_run);
     return g_tests_failed == 0 ? 0 : 1;
 }

@@ -64,6 +64,11 @@ enum {
 #define CP437_UR     0xBFu  /* ┐ */
 #define CP437_LL     0xC0u  /* └ */
 #define CP437_LR     0xD9u  /* ┘ */
+#define CP437_FULL   0xDBu  /* █ */
+#define CP437_LOWER  0xDCu  /* ▄ */
+#define CP437_UPPER  0xDFu  /* ▀ */
+
+#define BIOS_QR_MAX_SIZE 73
 
 typedef struct {
     uint8_t ch;
@@ -74,6 +79,9 @@ typedef struct {
 typedef struct {
     bios_cell_t cells[BIOS_ROWS][BIOS_COLS];
     bool        draw_post_sprites; /* True on BSCR_POST -> VGA renderer blits emblem + EPA badge */
+    bool        draw_qr;           /* True on BSCR_CRASH_QR -> VGA renderer blits pixel-sharp QR */
+    uint8_t     qr_size;
+    uint8_t     qr_bits[BIOS_QR_MAX_SIZE][BIOS_QR_MAX_SIZE];
 } bios_grid_t;
 
 typedef enum {
@@ -109,10 +117,13 @@ typedef enum {
     BKEY_G,
     BKEY_K,
     BKEY_L,
+    BKEY_U,
+    BKEY_I,
     BKEY_1,
     BKEY_2,
     BKEY_3,
     BKEY_4,
+    BKEY_5,
     BKEY_OTHER,
 } bios_key_t;
 
@@ -125,6 +136,7 @@ typedef enum {
     BSCR_HEALTH,
     BSCR_LOGVIEW,
     BSCR_NETWORK,
+    BSCR_CRASH_QR,
     BSCR_CONFIRM_SAVE,
     BSCR_CONFIRM_DISCARD,
     BSCR_CONFIRM_OPTIMIZED,
@@ -132,8 +144,22 @@ typedef enum {
     BSCR_CONFIRM_SNAP_APPLY,
     BSCR_CONFIRM_SNAP_DEL,
     BSCR_CONFIRM_GOLDEN,
+    BSCR_CONFIRM_UPLOAD,
+    BSCR_CONFIRM_UPDATE,
     BSCR_MESSAGE,
 } bios_screen_t;
+
+typedef struct {
+    bool    ok;
+    char    paste_url[96];
+    char    provider[32];
+    char    issue_url[384];
+    char    zip_path[160];
+    char    signature[64];
+    char    error_msg[128];
+    uint8_t qr_size;
+    uint8_t qr_bits[BIOS_QR_MAX_SIZE][BIOS_QR_MAX_SIZE];
+} bios_qr_result_t;
 
 typedef enum {
     BACT_NONE = 0,
@@ -153,6 +179,10 @@ typedef struct {
     int (*log_load)(const char *log_dir, int tab, bios_log_buf_t *out);
     void (*refresh_sysinfo)(bios_sysinfo_t *sys, int guest_ram_mb,
                             const char *disk_path, const char *golden_path);
+    int (*upload_crash)(const char *log_dir, bios_qr_result_t *out);
+    int (*check_update)(char *msg_buf, size_t msg_sz, bool *avail_out,
+                        char *latest_out, size_t latest_sz);
+    int (*apply_update)(char *msg_buf, size_t msg_sz);
 } bios_runtime_ctx_t;
 
 typedef struct {
@@ -194,10 +224,15 @@ typedef struct {
     char               backup_status[80];
     bool               backup_status_err;
 
-    /* Built-in 4-Tab Log Viewer (BSCR_LOGVIEW) */
+    /* Built-in 5-Tab Log Viewer (BSCR_LOGVIEW) & Crash QR Screen (BSCR_CRASH_QR) */
     int                log_tab;
     int                log_scroll;
     bios_log_buf_t     log_buf;
+    bios_qr_result_t   crash_qr;
+
+    /* Network / Update status line on BSCR_NETWORK */
+    char               net_status[80];
+    bool               net_status_err;
 
     /* Modal status/error message */
     char               msg_title[48];

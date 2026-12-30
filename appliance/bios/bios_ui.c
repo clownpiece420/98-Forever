@@ -1,13 +1,17 @@
 /*
  * bios_ui.c - Pure Award v4.51PG POST & CMOS Setup state machine + 80x25 renderer
  */
+#define _POSIX_C_SOURCE 200809L
 #include "bios_ui.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* Left-column entries on the 2-column Award Main Menu */
 enum {
@@ -77,6 +81,8 @@ static void grid_clear(bios_grid_t *g, uint8_t fg, uint8_t bg) {
         }
     }
     g->draw_post_sprites = false;
+    g->draw_qr = false;
+    g->qr_size = 0;
 }
 
 static void grid_put_ch(bios_grid_t *g, int r, int c, uint8_t ch, uint8_t fg, uint8_t bg) {
@@ -680,6 +686,200 @@ static bios_action_t handle_key_backup(bios_state_t *st, bios_key_t key) {
     return BACT_NONE;
 }
 
+static int run_helper_capture(char *const argv[], char *out, size_t out_sz) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -errno;
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(pfd[0]);
+        close(pfd[1]);
+        return -e;
+    }
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            if (dn > 2) close(dn);
+        }
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t pos = 0;
+    while (pos + 1 < out_sz) {
+        ssize_t r = read(pfd[0], out + pos, out_sz - 1 - pos);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        pos += (size_t)r;
+    }
+    out[pos] = '\0';
+    close(pfd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -errno;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 128;
+}
+
+static void ui_json_str(const char *json, const char *key, char *out, size_t out_sz) {
+    if (!json || !key || !out || out_sz == 0) return;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r') p++;
+    if (*p != '"') return;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < out_sz) {
+        if (*p == '\\' && p[1]) p++;
+        out[n++] = *p++;
+    }
+    out[n] = '\0';
+}
+
+static bool ui_json_bool(const char *json, const char *key) {
+    if (!json || !key) return false;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r') p++;
+    return strncmp(p, "true", 4) == 0;
+}
+
+static int default_upload_crash(const char *log_dir, bios_qr_result_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (access("/usr/local/bin/win98-crash-report", X_OK) != 0) {
+        snprintf(out->error_msg, sizeof(out->error_msg),
+                 "/usr/local/bin/win98-crash-report is not installed");
+        return -ENOENT;
+    }
+    char *argv[] = {
+        "/usr/local/bin/win98-crash-report", "upload", "--matrix",
+        "--log-dir", (char *)(log_dir && log_dir[0] ? log_dir : "/var/log/win98-appliance"),
+        NULL
+    };
+    char *buf = calloc(1, 16384);
+    if (!buf) {
+        snprintf(out->error_msg, sizeof(out->error_msg), "Out of memory");
+        return -ENOMEM;
+    }
+    int rc = run_helper_capture(argv, buf, 16384);
+    if (rc != 0) {
+        const char *last = buf;
+        for (char *p = buf; *p; p++) {
+            if (*p == '\n' && p[1]) last = p + 1;
+        }
+        snprintf(out->error_msg, sizeof(out->error_msg),
+                 "Upload failed (rc=%d): %.80s", rc, last);
+        free(buf);
+        return -EIO;
+    }
+    int qr_row = 0;
+    bool reading_qr = false;
+    char *savep = NULL;
+    for (char *ln = strtok_r(buf, "\r\n", &savep); ln; ln = strtok_r(NULL, "\r\n", &savep)) {
+        if (reading_qr && qr_row < (int)out->qr_size && qr_row < BIOS_QR_MAX_SIZE) {
+            for (int c = 0; c < (int)out->qr_size && ln[c]; c++) {
+                out->qr_bits[qr_row][c] = (ln[c] == '1') ? 1u : 0u;
+            }
+            qr_row++;
+        } else if (strncmp(ln, "PASTE_URL=", 10) == 0) {
+            snprintf(out->paste_url, sizeof(out->paste_url), "%.95s", ln + 10);
+        } else if (strncmp(ln, "PROVIDER=", 9) == 0) {
+            snprintf(out->provider, sizeof(out->provider), "%.31s", ln + 9);
+        } else if (strncmp(ln, "ISSUE_URL=", 10) == 0) {
+            snprintf(out->issue_url, sizeof(out->issue_url), "%.383s", ln + 10);
+        } else if (strncmp(ln, "ZIP_PATH=", 9) == 0) {
+            snprintf(out->zip_path, sizeof(out->zip_path), "%.159s", ln + 9);
+        } else if (strncmp(ln, "SIGNATURE=", 10) == 0) {
+            snprintf(out->signature, sizeof(out->signature), "%.63s", ln + 10);
+        } else if (strncmp(ln, "QR_SIZE=", 8) == 0) {
+            int sz = atoi(ln + 8);
+            if (sz >= 21 && sz <= BIOS_QR_MAX_SIZE) {
+                out->qr_size = (uint8_t)sz;
+                reading_qr = true;
+                qr_row = 0;
+            }
+        }
+    }
+    free(buf);
+    if (out->qr_size >= 21 && qr_row == (int)out->qr_size && out->issue_url[0]) {
+        out->ok = true;
+        return 0;
+    }
+    snprintf(out->error_msg, sizeof(out->error_msg), "Invalid QR payload from win98-crash-report");
+    return -EIO;
+}
+
+static int default_check_update(char *msg_buf, size_t msg_sz, bool *avail_out,
+                                char *latest_out, size_t latest_sz) {
+    if (avail_out) *avail_out = false;
+    if (latest_out && latest_sz > 0) latest_out[0] = '\0';
+    if (access("/usr/local/bin/win98-updater", X_OK) != 0) {
+        snprintf(msg_buf, msg_sz, "win98-updater is not installed.");
+        return -ENOENT;
+    }
+    char *argv[] = { "/usr/local/bin/win98-updater", "check", "--json", NULL };
+    char buf[4096];
+    int rc = run_helper_capture(argv, buf, sizeof(buf));
+    if (rc != 0 && buf[0] != '{') {
+        snprintf(msg_buf, msg_sz, "Update check failed (check network).");
+        return -EIO;
+    }
+    if (ui_json_bool(buf, "offline")) {
+        char err[64] = { 0 };
+        ui_json_str(buf, "error", err, sizeof(err));
+        snprintf(msg_buf, msg_sz, "Offline: %.60s", err[0] ? err : "cannot reach GitHub");
+        return -EHOSTUNREACH;
+    }
+    bool avail = ui_json_bool(buf, "update_available");
+    char inst[24] = { 0 }, lat[24] = { 0 };
+    ui_json_str(buf, "installed", inst, sizeof(inst));
+    ui_json_str(buf, "latest", lat, sizeof(lat));
+    if (avail_out) *avail_out = avail;
+    if (latest_out && latest_sz > 0) snprintf(latest_out, latest_sz, "%s", lat);
+    if (avail) {
+        snprintf(msg_buf, msg_sz, "Update v%s available! (installed v%s) Press [I] to install.",
+                 lat, inst[0] ? inst : "?");
+    } else {
+        snprintf(msg_buf, msg_sz, "Up to date: 98-Forever v%s is the latest release.",
+                 inst[0] ? inst : (lat[0] ? lat : "1.0.0"));
+    }
+    return 0;
+}
+
+static int default_apply_update(char *msg_buf, size_t msg_sz) {
+    char *argv[] = {
+        "/usr/bin/sudo", "-n", "/usr/local/bin/win98-ctl",
+        "update", "--yes", "--no-restart", NULL
+    };
+    char buf[8192];
+    int rc = run_helper_capture(argv, buf, sizeof(buf));
+    if (rc == 0) {
+        snprintf(msg_buf, msg_sz, "Update installed & QCOW2 snapshotted! Exit BIOS to boot.");
+        return 0;
+    }
+    const char *last = buf;
+    for (char *p = buf; *p; p++) {
+        if (*p == '\n' && p[1]) last = p + 1;
+    }
+    snprintf(msg_buf, msg_sz, "Update failed (rc=%d): %.50s", rc, last);
+    return -EIO;
+}
+
 static bios_action_t handle_key_logview(bios_state_t *st, bios_key_t key) {
     const int vis = 15;
     int max_scroll = (st->log_buf.count > vis) ? (st->log_buf.count - vis) : 0;
@@ -689,6 +889,7 @@ static bios_action_t handle_key_logview(bios_state_t *st, bios_key_t key) {
     case BKEY_2: load_log_tab(st, 1); return BACT_NONE;
     case BKEY_3: load_log_tab(st, 2); return BACT_NONE;
     case BKEY_4: load_log_tab(st, 3); return BACT_NONE;
+    case BKEY_5: load_log_tab(st, 4); return BACT_NONE;
     case BKEY_TAB:
     case BKEY_RIGHT:
         load_log_tab(st, (st->log_tab + 1) % BIOS_LOG_TAB_COUNT);
@@ -698,6 +899,10 @@ static bios_action_t handle_key_logview(bios_state_t *st, bios_key_t key) {
         return BACT_NONE;
     case BKEY_R:
         load_log_tab(st, st->log_tab);
+        return BACT_NONE;
+    case BKEY_U:
+        st->return_screen = BSCR_LOGVIEW;
+        st->screen        = BSCR_CONFIRM_UPLOAD;
         return BACT_NONE;
     case BKEY_UP:
         if (st->log_scroll > 0) st->log_scroll--;
@@ -746,12 +951,20 @@ bios_action_t bios_ui_handle_key(bios_state_t *st, bios_key_t key) {
     case BSCR_HEALTH:
         if (key == BKEY_L || key == BKEY_ENTER || key == BKEY_SPACE) {
             bios_ui_open_logview(st, 0);
+        } else if (key == BKEY_U) {
+            st->return_screen = BSCR_HEALTH;
+            st->screen        = BSCR_CONFIRM_UPLOAD;
         } else if (key == BKEY_ESC || key == BKEY_Q) {
             st->screen = BSCR_MAIN;
         }
         return BACT_NONE;
     case BSCR_LOGVIEW:
         return handle_key_logview(st, key);
+    case BSCR_CRASH_QR:
+        if (key == BKEY_ESC || key == BKEY_ENTER || key == BKEY_SPACE || key == BKEY_Q) {
+            st->screen = (st->return_screen == BSCR_LOGVIEW) ? BSCR_LOGVIEW : BSCR_HEALTH;
+        }
+        return BACT_NONE;
     case BSCR_NETWORK:
         if (key == BKEY_R) {
             int ram_idx = bios_find_item_by_key("WIN98_RAM_MB");
@@ -760,6 +973,30 @@ bios_action_t bios_ui_handle_key(bios_state_t *st, bios_key_t key) {
                 st->rt.refresh_sysinfo(&st->sys, rmb, get_disk_path(st), get_golden_path(st));
             } else {
                 bios_sysinfo_probe(&st->sys, rmb, get_disk_path(st), get_golden_path(st));
+            }
+            snprintf(st->net_status, sizeof(st->net_status), "Network status refreshed.");
+            st->net_status_err = false;
+        } else if (key == BKEY_U) {
+            char msg[128] = { 0 };
+            char lat[24]  = { 0 };
+            bool avail    = false;
+            int rc = st->rt.check_update
+                         ? st->rt.check_update(msg, sizeof(msg), &avail, lat, sizeof(lat))
+                         : default_check_update(msg, sizeof(msg), &avail, lat, sizeof(lat));
+            snprintf(st->net_status, sizeof(st->net_status), "%.79s", msg);
+            st->net_status_err = (rc != 0);
+            if (rc == 0) {
+                st->sys.update_available = avail;
+                if (lat[0]) snprintf(st->sys.update_latest, sizeof(st->sys.update_latest), "%.23s", lat);
+            }
+        } else if (key == BKEY_I) {
+            if (st->sys.update_available) {
+                st->return_screen = BSCR_NETWORK;
+                st->screen        = BSCR_CONFIRM_UPDATE;
+            } else {
+                snprintf(st->net_status, sizeof(st->net_status),
+                         "No pending update. Press [U] to check GitHub Releases first.");
+                st->net_status_err = false;
             }
         } else if (key == BKEY_ESC || key == BKEY_ENTER || key == BKEY_SPACE || key == BKEY_Q) {
             st->screen = BSCR_MAIN;
@@ -841,6 +1078,44 @@ bios_action_t bios_ui_handle_key(bios_state_t *st, bios_key_t key) {
             st->screen = BSCR_BACKUP;
         } else if (key == BKEY_N || key == BKEY_ESC) {
             st->screen = BSCR_BACKUP;
+        }
+        return BACT_NONE;
+    case BSCR_CONFIRM_UPLOAD:
+        if (key == BKEY_Y || key == BKEY_ENTER) {
+            const char *ldir = (st->rt.log_dir && st->rt.log_dir[0]) ? st->rt.log_dir : "/var/log/win98-appliance";
+            int rc = st->rt.upload_crash
+                         ? st->rt.upload_crash(ldir, &st->crash_qr)
+                         : default_upload_crash(ldir, &st->crash_qr);
+            if (rc == 0 && st->crash_qr.ok) {
+                st->screen = BSCR_CRASH_QR;
+            } else {
+                st->screen = st->return_screen;
+                bios_ui_show_message(st, "LOG UPLOAD FAILED",
+                                     st->crash_qr.error_msg[0] ? st->crash_qr.error_msg : "Check network connection.",
+                                     true);
+            }
+        } else if (key == BKEY_N || key == BKEY_ESC) {
+            st->screen = st->return_screen;
+        }
+        return BACT_NONE;
+    case BSCR_CONFIRM_UPDATE:
+        if (key == BKEY_Y || key == BKEY_ENTER) {
+            char msg[128] = { 0 };
+            int rc = st->rt.apply_update
+                         ? st->rt.apply_update(msg, sizeof(msg))
+                         : default_apply_update(msg, sizeof(msg));
+            snprintf(st->net_status, sizeof(st->net_status), "%.79s", msg);
+            st->net_status_err = (rc != 0);
+            if (rc == 0) {
+                st->sys.update_available = false;
+                if (st->sys.update_latest[0]) {
+                    snprintf(st->sys.appliance_ver, sizeof(st->sys.appliance_ver),
+                             "%.23s", st->sys.update_latest);
+                }
+            }
+            st->screen = BSCR_NETWORK;
+        } else if (key == BKEY_N || key == BKEY_ESC) {
+            st->screen = BSCR_NETWORK;
         }
         return BACT_NONE;
     case BSCR_MESSAGE:
@@ -1404,7 +1679,11 @@ static void render_health(const bios_state_t *st, bios_grid_t *g) {
     }
     grid_puts_n(g, 17, 3, 74, buf, VGA_LCYAN, VGA_BLUE);
 
-    grid_puts(g, 22, 3, "[L / Enter] Open Built-In Log Viewer   [ESC] Back to Main Menu", VGA_WHITE, VGA_BLUE);
+    snprintf(buf, sizeof(buf), "Crash Black-Box Log   : %s",
+             st->sys.has_crash_log ? "CAPTURED (Press [U] to Upload & Show QR)" : "None recorded");
+    grid_puts_n(g, 19, 3, 74, buf, st->sys.has_crash_log ? VGA_YELLOW : VGA_LGRAY, VGA_BLUE);
+
+    grid_puts(g, 22, 3, "[L/Enter] Log Viewer   [U] Upload Logs & QR   [ESC] Back to Main Menu", VGA_WHITE, VGA_BLUE);
 }
 
 static void render_logview(const bios_state_t *st, bios_grid_t *g) {
@@ -1418,8 +1697,8 @@ static void render_logview(const bios_state_t *st, bios_grid_t *g) {
     int col = 2;
     for (int t = 0; t < BIOS_LOG_TAB_COUNT; t++) {
         bool act = (t == st->log_tab);
-        char tb[24];
-        snprintf(tb, sizeof(tb), " %d:%s ", t + 1, bios_log_tab_name(t));
+        char tb[20];
+        snprintf(tb, sizeof(tb), " %d:%s ", t + 1, bios_log_tab_short_name(t));
         grid_puts_n(g, 2, col, 78 - col, tb, act ? VGA_WHITE : VGA_LGRAY, act ? VGA_RED : VGA_BLUE);
         col += (int)strlen(tb) + 1;
     }
@@ -1461,21 +1740,96 @@ static void render_logview(const bios_state_t *st, bios_grid_t *g) {
         }
     }
 
-    grid_puts(g, 22, 2, "[1-4/Tab] Switch Log  Up/Dn/PgUp/PgDn/Home/End: Scroll  [R] Reload", VGA_WHITE, VGA_BLUE);
-    grid_puts(g, 23, 2, "[ESC] Return to PC Health", VGA_LCYAN, VGA_BLUE);
+    grid_puts(g, 22, 2, "[1-5/Tab] Switch Log  Up/Dn/PgUp/PgDn/Home/End: Scroll  [R] Reload", VGA_WHITE, VGA_BLUE);
+    grid_puts(g, 23, 2, "[U] Upload Scrubbed Logs & Show GitHub Issue QR   [ESC] Return", VGA_LCYAN, VGA_BLUE);
+}
+
+static void render_crash_qr(const bios_state_t *st, bios_grid_t *g) {
+    grid_clear(g, VGA_YELLOW, VGA_BLUE);
+    grid_puts(g, 0, 14, "CIRNO-9 BIOS - Crash Report Uploaded (Scan QR)", VGA_WHITE, VGA_BLUE);
+    grid_draw_double_box(g, 1, 0, 24, 80, VGA_WHITE, VGA_BLUE);
+    grid_draw_hsep(g, 3, 0, 80, VGA_WHITE, VGA_BLUE);
+    grid_draw_hsep(g, 21, 0, 80, VGA_WHITE, VGA_BLUE);
+
+    grid_puts(g, 2, 2, "Scan QR code with your phone to file a pre-filled GitHub Issue!", VGA_LCYAN, VGA_BLUE);
+
+    /* Left pane (cols 2..42): scrubbed paste metadata */
+    char buf[96];
+    snprintf(buf, sizeof(buf), "Trigger: %.32s",
+             st->crash_qr.signature[0] ? st->crash_qr.signature : "crash");
+    grid_puts_n(g, 5, 2, 41, buf, VGA_WHITE, VGA_BLUE);
+
+    snprintf(buf, sizeof(buf), "Host   : %.32s",
+             st->crash_qr.provider[0] ? st->crash_qr.provider : "paste");
+    grid_puts_n(g, 6, 2, 41, buf, VGA_LGRAY, VGA_BLUE);
+
+    grid_puts(g, 8, 2, "Scrubbed Logs URL:", VGA_YELLOW, VGA_BLUE);
+    grid_puts_n(g, 9, 2, 40, st->crash_qr.paste_url, VGA_LGREEN, VGA_BLUE);
+    if (strlen(st->crash_qr.paste_url) > 40) {
+        grid_puts_n(g, 10, 2, 40, st->crash_qr.paste_url + 40, VGA_LGREEN, VGA_BLUE);
+    }
+
+    grid_puts(g, 12, 2, "Local Crash Bundle (.zip):", VGA_YELLOW, VGA_BLUE);
+    grid_puts_n(g, 13, 2, 40,
+                st->crash_qr.zip_path[0] ? st->crash_qr.zip_path : "(none)",
+                VGA_LCYAN, VGA_BLUE);
+    if (strlen(st->crash_qr.zip_path) > 40) {
+        grid_puts_n(g, 14, 2, 40, st->crash_qr.zip_path + 40, VGA_LCYAN, VGA_BLUE);
+    }
+
+    grid_puts(g, 16, 2, "Privacy: Passwords, tokens, keys,", VGA_LGRAY, VGA_BLUE);
+    grid_puts(g, 17, 2, "and LAN IPs were scrubbed locally.", VGA_LGRAY, VGA_BLUE);
+    grid_puts(g, 19, 2, "Point phone camera at right ->", VGA_WHITE, VGA_BLUE);
+
+    /* Right pane: VGA framebuffer blits pixel-exact QR; TUI draws CP437 half-blocks if <=33 mods */
+    if (st->crash_qr.qr_size >= 21 && st->crash_qr.qr_size <= BIOS_QR_MAX_SIZE) {
+        g->draw_qr = true;
+        g->qr_size = st->crash_qr.qr_size;
+        memcpy(g->qr_bits, st->crash_qr.qr_bits, sizeof(g->qr_bits));
+
+        int n = (int)st->crash_qr.qr_size;
+        if (n <= 33) {
+            int quiet = 1;
+            int tot = n + 2 * quiet;
+            int c0 = 44 + (34 - tot) / 2;
+            int r0 = 4 + (17 - (tot + 1) / 2) / 2;
+            for (int r = 0; r < tot; r += 2) {
+                for (int c = 0; c < tot; c++) {
+                    int mr0 = r - quiet, mr1 = r + 1 - quiet, mc = c - quiet;
+                    bool top = (mr0 >= 0 && mr0 < n && mc >= 0 && mc < n) ? (st->crash_qr.qr_bits[mr0][mc] != 0) : false;
+                    bool bot = (mr1 >= 0 && mr1 < n && mc >= 0 && mc < n) ? (st->crash_qr.qr_bits[mr1][mc] != 0) : false;
+                    uint8_t ch = ' ';
+                    if (top && bot) ch = CP437_FULL;
+                    else if (top)   ch = CP437_UPPER;
+                    else if (bot)   ch = CP437_LOWER;
+                    grid_put_ch(g, r0 + r / 2, c0 + c, ch, VGA_BLACK, VGA_WHITE);
+                }
+            }
+        } else {
+            /* VGA /dev/fb0 overwrites this box with pixel-perfect QR; SSH TUI sees clear hint */
+            grid_draw_double_box(g, 6, 45, 11, 32, VGA_WHITE, VGA_BLACK);
+            grid_puts(g, 8, 48, "VGA QR CODE ACTIVE ON /dev/fb0", VGA_LGREEN, VGA_BLACK);
+            grid_puts(g, 10, 48, "On SSH/TUI, run for tall QR:", VGA_LGRAY, VGA_BLACK);
+            grid_puts(g, 12, 47, "win98-ctl bugreport --qr", VGA_YELLOW, VGA_BLACK);
+            grid_puts(g, 14, 48, "Or open Paste URL at left.", VGA_LCYAN, VGA_BLACK);
+        }
+    }
+
+    grid_puts(g, 22, 2, "[Enter / ESC] Return to Diagnostics", VGA_WHITE, VGA_BLUE);
+    grid_puts(g, 23, 2, "Tip: No GitHub login needed on this host - scan with your phone!", VGA_LCYAN, VGA_BLUE);
 }
 
 static void render_network(const bios_state_t *st, bios_grid_t *g) {
     grid_clear(g, VGA_YELLOW, VGA_BLUE);
-    grid_puts(g, 0, 14, "CIRNO-9 BIOS - Network, Wi-Fi & SSH Status", VGA_WHITE, VGA_BLUE);
+    grid_puts(g, 0, 12, "CIRNO-9 BIOS - Network, SSH & 98-Forever Updates", VGA_WHITE, VGA_BLUE);
     grid_draw_double_box(g, 1, 0, 24, 80, VGA_WHITE, VGA_BLUE);
     grid_draw_hsep(g, 3, 0, 80, VGA_WHITE, VGA_BLUE);
-    grid_draw_hsep(g, 16, 0, 80, VGA_WHITE, VGA_BLUE);
+    grid_draw_hsep(g, 15, 0, 80, VGA_WHITE, VGA_BLUE);
     grid_draw_hsep(g, 21, 0, 80, VGA_WHITE, VGA_BLUE);
 
-    grid_puts(g, 2, 2, "Live Host Network Interfaces & Remote Access", VGA_LCYAN, VGA_BLUE);
+    grid_puts(g, 2, 2, "Live Host Network Interfaces & GitHub Releases Updates", VGA_LCYAN, VGA_BLUE);
 
-    char buf[96];
+    char buf[120];
     snprintf(buf, sizeof(buf), "Hostname        : %.44s", st->sys.hostname[0] ? st->sys.hostname : "win98host");
     grid_puts_n(g, 4, 3, 74, buf, VGA_WHITE, VGA_BLUE);
 
@@ -1492,7 +1846,7 @@ static void render_network(const bios_state_t *st, bios_grid_t *g) {
     if (st->sys.net_count == 0) {
         grid_puts(g, 10, 5, "(No non-loopback network interfaces detected)", VGA_LGRAY, VGA_BLUE);
     } else {
-        for (int i = 0; i < st->sys.net_count && i < 6; i++) {
+        for (int i = 0; i < st->sys.net_count && i < 5; i++) {
             const bios_net_iface_t *ni = &st->sys.net_ifaces[i];
             const char *kind = ni->is_wifi ? "Wi-Fi" : (ni->is_vpn ? "VPN" : "LAN");
             snprintf(buf, sizeof(buf), "%-20.20s %-8s %-7s %.24s",
@@ -1501,11 +1855,26 @@ static void render_network(const bios_state_t *st, bios_grid_t *g) {
         }
     }
 
-    grid_puts(g, 17, 3, "Remote Setup : ssh <user>@<LAN-IP>  then run 'win98-ctl bios'", VGA_WHITE, VGA_BLUE);
-    grid_puts(g, 18, 3, "Wi-Fi Setup  : Use 'Drop to Linux Shell' -> 'nmtui' or 'nmcli'", VGA_LCYAN, VGA_BLUE);
-    grid_puts(g, 19, 3, "Headless VNC : http://<LAN-IP>:6081/  (when Mode = Headless)", VGA_LGRAY, VGA_BLUE);
+    const char *ver = st->sys.appliance_ver[0] ? st->sys.appliance_ver : "1.0.0";
+    if (st->sys.update_available && st->sys.update_latest[0]) {
+        snprintf(buf, sizeof(buf), "98-Forever Ver  : v%.14s  [UPDATE v%.14s AVAILABLE - Press I]",
+                 ver, st->sys.update_latest);
+        grid_puts_n(g, 16, 3, 74, buf, VGA_LGREEN, VGA_BLUE);
+    } else {
+        snprintf(buf, sizeof(buf), "98-Forever Ver  : v%.14s  (GitHub Releases - Press [U] to check)",
+                 ver);
+        grid_puts_n(g, 16, 3, 74, buf, VGA_WHITE, VGA_BLUE);
+    }
 
-    grid_puts(g, 22, 3, "[R] Refresh Network Status   [ESC / Enter] Back to Main Menu", VGA_WHITE, VGA_BLUE);
+    if (st->net_status[0]) {
+        grid_puts_n(g, 18, 3, 74, st->net_status,
+                    st->net_status_err ? VGA_LRED : VGA_LGREEN, VGA_BLUE);
+    } else {
+        grid_puts(g, 18, 3, "Remote Setup    : ssh <user>@<LAN-IP>  then run 'win98-ctl bios'", VGA_LGRAY, VGA_BLUE);
+    }
+    grid_puts(g, 19, 3, "Wi-Fi Setup     : Drop to Linux Shell -> 'nmtui' or 'nmcli'", VGA_LCYAN, VGA_BLUE);
+
+    grid_puts(g, 22, 3, "[U] Check Updates   [I] Install Update   [R] Refresh   [ESC] Back", VGA_WHITE, VGA_BLUE);
 }
 
 static void render_modal_box(bios_grid_t *g, const char *title, const char *line1,
@@ -1544,6 +1913,7 @@ void bios_ui_render(const bios_state_t *st, bios_grid_t *grid) {
     case BSCR_HEALTH:   render_health(st, grid); return;
     case BSCR_LOGVIEW:  render_logview(st, grid); return;
     case BSCR_NETWORK:  render_network(st, grid); return;
+    case BSCR_CRASH_QR: render_crash_qr(st, grid); return;
     case BSCR_CONFIRM_SAVE:
     case BSCR_CONFIRM_DISCARD:
     case BSCR_CONFIRM_OPTIMIZED:
@@ -1551,6 +1921,8 @@ void bios_ui_render(const bios_state_t *st, bios_grid_t *grid) {
     case BSCR_CONFIRM_SNAP_APPLY:
     case BSCR_CONFIRM_SNAP_DEL:
     case BSCR_CONFIRM_GOLDEN:
+    case BSCR_CONFIRM_UPLOAD:
+    case BSCR_CONFIRM_UPDATE:
     case BSCR_MESSAGE:
         if (st->return_screen == BSCR_CATEGORY) {
             render_category(st, grid);
@@ -1558,6 +1930,10 @@ void bios_ui_render(const bios_state_t *st, bios_grid_t *grid) {
             render_backup(st, grid);
         } else if (st->return_screen == BSCR_HEALTH) {
             render_health(st, grid);
+        } else if (st->return_screen == BSCR_LOGVIEW) {
+            render_logview(st, grid);
+        } else if (st->return_screen == BSCR_NETWORK) {
+            render_network(st, grid);
         } else {
             render_main_menu(st, grid);
         }
@@ -1602,6 +1978,17 @@ void bios_ui_render(const bios_state_t *st, bios_grid_t *grid) {
         render_modal_box(grid, "RESTORE IMMUTABLE GOLDEN WIN98 (Y/N)?",
                          "Resets C:\\ to Golden & auto-resyncs Linux shims.",
                          "[Y / Enter] Restore   [N / Esc] Cancel", VGA_RED);
+    } else if (st->screen == BSCR_CONFIRM_UPLOAD) {
+        render_modal_box(grid, "UPLOAD SCRUBBED LOGS & SHOW QR (Y/N)?",
+                         "Passwords, keys & LAN IPs are redacted locally.",
+                         "[Y / Enter] Upload & Show QR   [N / Esc] Cancel", VGA_RED);
+    } else if (st->screen == BSCR_CONFIRM_UPDATE) {
+        char sub[52];
+        snprintf(sub, sizeof(sub), "Download v%.16s + Auto-Snapshot QCOW2?",
+                 st->sys.update_latest[0] ? st->sys.update_latest : "latest");
+        render_modal_box(grid, "INSTALL 98-FOREVER UPDATE (Y/N)?",
+                         sub,
+                         "[Y / Enter] Install   [N / Esc] Cancel", VGA_RED);
     } else if (st->screen == BSCR_MESSAGE) {
         render_modal_box(grid, st->msg_title, st->msg_body,
                          "Press Enter or ESC to continue",

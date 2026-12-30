@@ -222,8 +222,8 @@ else
     /etc/systemd/system/win98-appliance.service
   mkdir -p /var/lib/win98/shared/Downloads /var/lib/win98/Downloads /var/lib/win98/Documents \
            /var/lib/win98/Pictures /var/lib/win98/Desktop /var/lib/win98-disks/isos /mnt/win98/C \
-           /var/log/win98-appliance /run/win98-appliance
-  chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /mnt/win98/C /var/log/win98-appliance
+           /var/log/win98-appliance/crashes /var/cache/win98-appliance/updates /run/win98-appliance
+  chown -R win98:win98 /var/lib/win98 /var/lib/win98-disks /mnt/win98/C /var/log/win98-appliance /var/cache/win98-appliance
   chmod 750 /var/lib/win98-disks
   cat > /etc/sudoers.d/win98-appliance <<'SUDOEOF'
 # Strictly scoped privilege list for the unprivileged 'win98' service account
@@ -234,6 +234,8 @@ win98 ALL=(root) NOPASSWD: \
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \
   /usr/local/bin/win98-ctl apply-bios-conf, \
+  /usr/local/bin/win98-ctl update --yes, \
+  /usr/local/bin/win98-ctl update --yes --no-restart, \
   /bin/systemctl poweroff, \
   /bin/systemctl reboot, \
   /bin/systemctl restart win98-appliance.service, \

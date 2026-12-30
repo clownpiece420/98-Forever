@@ -489,6 +489,18 @@ SVG_CAMERA = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <circle cx="45" cy="27" r="2.2" fill="#ef4444"/>
 </svg>"""
 
+SVG_UPDATE_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="4" y="4" width="56" height="56" rx="10" fill="#1a5fb4" stroke="#0b2e59" stroke-width="3"/>
+  <polygon points="32,12 50,32 39,32 39,50 25,50 25,32 14,32" fill="#4ade80" stroke="#0d4a26" stroke-width="2.5" stroke-linejoin="round"/>
+</svg>"""
+
+SVG_CRASH_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="4" y="4" width="56" height="56" rx="10" fill="#7f1d1d" stroke="#450a0a" stroke-width="3"/>
+  <polygon points="32,11 54,50 10,50" fill="#facc15" stroke="#1f2937" stroke-width="3" stroke-linejoin="round"/>
+  <rect x="29.5" y="23" width="5" height="14" rx="2" fill="#1f2937"/>
+  <circle cx="32" cy="43" r="3" fill="#1f2937"/>
+</svg>"""
+
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
     crc = zlib.crc32(tag)
@@ -1781,11 +1793,22 @@ class PortalTrayDaemon:
         self.sni_items: dict[str, dict] = {}  # key="bus_name|obj_path" -> info
         self.next_linux_id = TRAY_ID_LINUX_BASE
 
-        # Notification click routing: nid -> app_name (and optional Win98 folder/file path)
+        # Notification click routing: nid -> app_name, Win98 path, or custom callback(action)
         self.notif_seq = 1
         self.notif_apps: dict[int, str] = {}
         self.notif_open_paths: dict[int, str] = {}
+        self.notif_callbacks: dict[int, object] = {}
         self.client_proto_ver = 1
+
+        # Appliance update & crash-report state
+        self.log_dir = os.environ.get("WIN98_LOG_DIR", "/var/log/win98-appliance")
+        self.data_dir = os.environ.get("WIN98_DATA_DIR") or os.path.expanduser("~")
+        self.c_mount = os.environ.get("WIN98_C_MOUNT", "/mnt/win98/C")
+        self.update_status_path = "/var/cache/win98-appliance/updates/status.json"
+        self.update_status: dict = {}
+        self._notified_update_ver = ""
+        self._post_connect_started = False
+        self._update_busy = False
 
         # Foreground window rect RPC waiters (TMSG_GET_FG_RECT -> TMSG_FG_RECT)
         self.fg_lock = threading.Lock()
@@ -2437,17 +2460,37 @@ class PortalTrayDaemon:
                 self.send_sysmon_data()
                 self.send_open_dialog(TDLG_SYSMON)
             else:
+                upd = self._load_update_status()
                 items = [
                     {"id": 1, "flags": 0, "label": "Open Host System Monitor..."},
                     {"id": 2, "flags": 0, "label": "Open Linux Terminal"},
                     {"id": 3, "flags": TMENU_SEP, "label": ""},
                     {"id": 4, "flags": 0, "label": "Sync Linux Apps & Icons"},
+                    {"id": 5, "flags": TMENU_SEP, "label": ""},
                 ]
-                self.host_menu_actions[icon_id] = {
+                acts = {
                     1: ("open_sysmon", None),
                     2: ("open_term", None),
                     4: ("sync_apps", None),
                 }
+                mid = 6
+                if upd.get("update_available") and upd.get("latest"):
+                    ver = str(upd.get("latest"))[:16]
+                    items.append({"id": mid, "flags": 0, "label": f"Install Update v{ver} (Snapshot + Reboot)"})
+                    acts[mid] = ("install_update", ver)
+                    mid += 1
+                items.append({"id": mid, "flags": 0, "label": "Check for 98-Forever Updates..."})
+                acts[mid] = ("check_update", None)
+                mid += 1
+                items.append({"id": mid, "flags": 0, "label": "Report a Bug / Collect Logs..."})
+                acts[mid] = ("bug_report", None)
+                mid += 1
+                crash_dir = os.path.join(self.data_dir, "CrashReports")
+                if os.path.isdir(crash_dir) and glob.glob(os.path.join(crash_dir, "*.zip")):
+                    items.append({"id": mid, "flags": 0, "label": "Open Crash Reports (L:\\CrashReports)"})
+                    acts[mid] = ("open_crashes", None)
+                    mid += 1
+                self.host_menu_actions[icon_id] = acts
                 self.send_menu(icon_id, x, y, items)
             return
 
@@ -2502,12 +2545,259 @@ class PortalTrayDaemon:
                 send_unix_cmd(BRIDGE_SOCK, "LAUNCH_PORTAL term\t\n")
             elif kind == "sync_apps":
                 subprocess.Popen(["/usr/local/bin/portal-appsync"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif kind == "check_update":
+                threading.Thread(target=self._run_update_check, args=(True,), daemon=True).start()
+            elif kind == "install_update":
+                threading.Thread(target=self._run_install_update, args=(str(arg or ""),), daemon=True).start()
+            elif kind == "bug_report":
+                threading.Thread(target=self._run_bug_report, daemon=True).start()
+            elif kind == "open_crashes":
+                send_unix_cmd(BRIDGE_SOCK, "SHELL_EXEC EXPLORER.EXE\tL:\\CrashReports\t\n")
             return
 
         for item in list(self.sni_items.values()):
             if item["icon_id"] == icon_id:
                 self._sni_menu_click(item, item_id)
                 return
+
+    # -------------------------------------------------------------------------
+    # Appliance Updates, Deferred Guest Driver Sync & Crash Reporting
+    # -------------------------------------------------------------------------
+    def _load_update_status(self) -> dict:
+        try:
+            if os.path.isfile(self.update_status_path):
+                with open(self.update_status_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self.update_status = data
+                    return data
+        except Exception:
+            pass
+        return self.update_status
+
+    def _register_notif_cb(self, nid: int, cb) -> None:
+        self.notif_callbacks[nid] = cb
+        if len(self.notif_callbacks) > 32:
+            self.notif_callbacks.pop(next(iter(self.notif_callbacks)))
+
+    def _open_url_portal(self, url: str) -> None:
+        if not url or not url.startswith(("https://", "http://")):
+            return
+        opener = "/usr/local/bin/portal-open" if os.path.isfile("/usr/local/bin/portal-open") else "xdg-open"
+        try:
+            subprocess.Popen([opener, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def _run_update_check(self, interactive: bool = False) -> None:
+        if not os.path.isfile("/usr/local/bin/win98-updater"):
+            if interactive:
+                self.send_notify("98-Forever Updates", "Updater not installed",
+                                 "/usr/local/bin/win98-updater is missing.")
+            return
+        ico = self.renderer.render_svg(SVG_UPDATE_ICON, 32)
+        if interactive:
+            self.send_notify("98-Forever Updates", "Checking GitHub Releases...",
+                             "Contacting github.com for the latest release.", bgra32=ico, timeout_ms=3500)
+        try:
+            p = subprocess.run(
+                ["/usr/local/bin/win98-updater", "check", "--json"],
+                capture_output=True, text=True, timeout=25,
+            )
+            data = json.loads(p.stdout) if p.stdout.strip().startswith("{") else {}
+        except Exception as e:
+            if interactive:
+                self.send_notify("98-Forever Updates", "Update check failed", str(e)[:180], bgra32=ico)
+            return
+        if not data:
+            if interactive:
+                self.send_notify("98-Forever Updates", "Update check failed",
+                                 "Could not parse response from win98-updater.", bgra32=ico)
+            return
+        if data.get("offline"):
+            if interactive:
+                self.send_notify("98-Forever Updates", "Cannot reach GitHub",
+                                 str(data.get("error") or "Host appears offline.")[:200], bgra32=ico)
+            return
+        self.update_status = data
+        inst = str(data.get("installed") or "unknown")
+        latest = str(data.get("latest") or inst)
+        rel_url = str(data.get("release_url") or "")
+        if data.get("update_available"):
+            if interactive or self._notified_update_ver != latest:
+                self._notified_update_ver = latest
+                nid = self.send_notify(
+                    "98-Forever Updates",
+                    f"98-Forever v{latest} is available!",
+                    f"Installed: v{inst}. Click to view release notes, or right-click System Monitor to update.",
+                    bgra32=ico, timeout_ms=9000,
+                )
+                if rel_url:
+                    self._register_notif_cb(nid, lambda act, u=rel_url: self._open_url_portal(u) if act == 0 else None)
+        elif interactive:
+            self.send_notify(
+                "98-Forever Updates",
+                f"98-Forever v{inst} is up to date",
+                "You are running the latest release on this channel.",
+                bgra32=ico, timeout_ms=4500,
+            )
+
+    def _run_install_update(self, target_ver: str) -> None:
+        if self._update_busy:
+            self.send_notify("98-Forever Updates", "Update already in progress",
+                             "Please wait while the update finishes.")
+            return
+        self._update_busy = True
+        ico = self.renderer.render_svg(SVG_UPDATE_ICON, 32)
+        try:
+            ver_label = f"v{target_ver}" if target_ver else "latest"
+            self.send_notify(
+                "98-Forever Updates",
+                f"Installing 98-Forever {ver_label}...",
+                "Downloading & SHA-256 verifying package, snapshotting disk, and staging Win98 drivers.",
+                bgra32=ico, timeout_ms=10000,
+            )
+            p = subprocess.run(
+                ["sudo", "-n", "/usr/local/bin/win98-ctl", "update", "--yes"],
+                capture_output=True, text=True, timeout=600,
+            )
+            if p.returncode != 0:
+                err_lines = [ln.strip() for ln in (p.stderr + "\n" + p.stdout).splitlines() if ln.strip()]
+                tail = err_lines[-1] if err_lines else f"exit code {p.returncode}"
+                self.send_notify(
+                    "98-Forever Updates",
+                    "Update failed (system untouched)",
+                    tail[:220],
+                    bgra32=self.renderer.render_svg(SVG_CRASH_ICON, 32),
+                    timeout_ms=9000,
+                )
+        except Exception as e:
+            self.send_notify(
+                "98-Forever Updates",
+                "Update error",
+                str(e)[:220],
+                bgra32=self.renderer.render_svg(SVG_CRASH_ICON, 32),
+                timeout_ms=9000,
+            )
+        finally:
+            self._update_busy = False
+
+    def _run_bug_report(self) -> None:
+        if not os.path.isfile("/usr/local/bin/win98-crash-report"):
+            self.send_notify("98-Forever Crash Handler", "Crash reporter not installed",
+                             "/usr/local/bin/win98-crash-report is missing.")
+            return
+        ico = self.renderer.render_svg(SVG_CRASH_ICON, 32)
+        self.send_notify("98-Forever Crash Handler", "Collecting privacy-scrubbed logs...",
+                         "Redacting passwords/IPs and preparing GitHub Issue...",
+                         bgra32=ico, timeout_ms=4000)
+        try:
+            p = subprocess.run(
+                ["/usr/local/bin/win98-crash-report", "open", "--upload", "--log-dir", self.log_dir],
+                capture_output=True, text=True, timeout=35,
+            )
+            if p.returncode == 0:
+                nid = self.send_notify(
+                    "98-Forever Crash Handler",
+                    "Bug report ready (GitHub Issue opened)",
+                    "Scrubbed .zip saved to L:\\CrashReports. Click here to open folder.",
+                    bgra32=ico, timeout_ms=8000,
+                )
+                self.notif_open_paths[nid] = "L:\\CrashReports"
+            else:
+                self.send_notify("98-Forever Crash Handler", "Bug report failed",
+                                 (p.stderr or p.stdout or "Unknown error").strip()[:200], bgra32=ico)
+        except Exception as e:
+            self.send_notify("98-Forever Crash Handler", "Bug report error", str(e)[:200], bgra32=ico)
+
+    def _post_connect_housekeeping(self) -> None:
+        time.sleep(6.0)
+        # 1) Check for unacknowledged crash recovery bundle from previous session
+        latest_crash = os.path.join(self.log_dir, "crashes", "latest.json")
+        if os.path.isfile(latest_crash):
+            try:
+                meta = json.load(open(latest_crash, "r", encoding="utf-8"))
+                if isinstance(meta, dict) and meta.get("unacked"):
+                    ico = self.renderer.render_svg(SVG_CRASH_ICON, 32)
+                    sig = str(meta.get("signature") or meta.get("reason") or "crash")[:64]
+                    wpath = str(meta.get("win98_path") or "L:\\CrashReports")
+                    nid = self.send_notify(
+                        "98-Forever Crash Handler",
+                        "Windows 98 recovered from a crash",
+                        f"{sig} | Saved to {wpath}. Click to report on GitHub.",
+                        bgra32=ico, timeout_ms=12000,
+                    )
+                    def _on_crash_toast(action: int) -> None:
+                        if action == 0:
+                            self._run_bug_report()
+                        else:
+                            subprocess.run(
+                                ["/usr/local/bin/win98-crash-report", "ack", "--log-dir", self.log_dir],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                            )
+                    self._register_notif_cb(nid, _on_crash_toast)
+            except Exception:
+                pass
+
+        # 2) Deferred Win98 guest driver sync (ONLY when an offline host .deb update wrote pending-guest-sync.json!)
+        pending_sync = "/var/cache/win98-appliance/updates/pending-guest-sync.json"
+        if os.path.isfile(pending_sync) and os.path.isfile("/usr/local/bin/win98-updater"):
+            for _ in range(25):
+                if os.path.isdir(os.path.join(self.c_mount, "WINDOWS")) or os.path.isdir(os.path.join(self.c_mount, "windows")):
+                    break
+                time.sleep(1.5)
+            try:
+                p = subprocess.run(
+                    ["/usr/local/bin/win98-updater", "stage-guest", "--check", "--json", "--c-mount", self.c_mount],
+                    capture_output=True, text=True, timeout=20,
+                )
+                chk = json.loads(p.stdout) if p.stdout.strip().startswith("{") else {}
+                if chk.get("mounted") and chk.get("needs_sync"):
+                    p2 = subprocess.run(
+                        ["/usr/local/bin/win98-updater", "stage-guest", "--json", "--c-mount", self.c_mount],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    res = json.loads(p2.stdout) if p2.stdout.strip().startswith("{") else {}
+                    cnt = int(res.get("staged_count") or 0)
+                    if cnt > 0:
+                        ver = str(res.get("target_version") or "")
+                        self.send_notify(
+                            "98-Forever Updates",
+                            f"Win98 guest drivers staged (v{ver})",
+                            f"{cnt} updated Pure-VirtIO driver(s) ready. Restart Windows 98 SE to activate.",
+                            bgra32=self.renderer.render_svg(SVG_UPDATE_ICON, 32),
+                            timeout_ms=10000,
+                        )
+                if chk.get("mounted"):
+                    try:
+                        os.unlink(pending_sync)
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+
+        # 3) Throttled background GitHub Releases check (at most once every 24h)
+        if os.environ.get("WIN98_AUTO_UPDATE_CHECK", "1") != "0":
+            time.sleep(30.0)
+            cached = self._load_update_status()
+            last_epoch = int(cached.get("checked_epoch") or 0) if isinstance(cached, dict) else 0
+            if (time.time() - last_epoch) >= 86400:
+                self._run_update_check(interactive=False)
+            elif cached and cached.get("update_available") and cached.get("latest"):
+                latest = str(cached["latest"])
+                if self._notified_update_ver != latest:
+                    self._notified_update_ver = latest
+                    inst = str(cached.get("installed") or "unknown")
+                    rel_url = str(cached.get("release_url") or "")
+                    nid = self.send_notify(
+                        "98-Forever Updates",
+                        f"98-Forever v{latest} is available!",
+                        f"Installed: v{inst}. Click for release notes, or right-click System Monitor to update.",
+                        bgra32=self.renderer.render_svg(SVG_UPDATE_ICON, 32),
+                        timeout_ms=9000,
+                    )
+                    if rel_url:
+                        self._register_notif_cb(nid, lambda act, u=rel_url: self._open_url_portal(u) if act == 0 else None)
 
     # -------------------------------------------------------------------------
     # Incoming Messages from Win98 tray98.exe
@@ -2521,6 +2811,9 @@ class PortalTrayDaemon:
             sys.stderr.write(f"[portal-trayd] Win98 tray98.exe connected (proto v{ver})!\n")
             sys.stderr.flush()
             self.resend_all_icons()
+            if not self._post_connect_started:
+                self._post_connect_started = True
+                threading.Thread(target=self._post_connect_housekeeping, daemon=True).start()
         elif mtype == TMSG_ICON_CLICK and len(payload) >= 12:
             icon_id, btn, _, x, y = struct.unpack("<IB3shh", payload[:12])
             threading.Thread(target=self.handle_icon_click, args=(icon_id, btn, x, y), daemon=True).start()
@@ -2529,9 +2822,12 @@ class PortalTrayDaemon:
             threading.Thread(target=self.handle_menu_select, args=(icon_id, item_id), daemon=True).start()
         elif mtype == TMSG_NOTIFY_CLICK and len(payload) >= 8:
             nid, action = struct.unpack("<IB", payload[:5])
+            cb = self.notif_callbacks.pop(nid, None)
             open_path = self.notif_open_paths.pop(nid, "")
             app = self.notif_apps.get(nid, "")
-            if action == 0:
+            if cb is not None:
+                threading.Thread(target=cb, args=(action,), daemon=True).start()
+            elif action == 0:
                 if open_path:
                     send_unix_cmd(BRIDGE_SOCK, f"SHELL_EXEC EXPLORER.EXE\t{open_path}\t\n")
                 elif app:

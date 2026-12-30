@@ -295,7 +295,7 @@ static void print_usage(void) {
             "Usage: cirno-bios [--post | --menu | --early-boot | --boot-handoff] [--tui | --fb] [--conf PATH]\n"
             "       cirno-bios --apply-staged <file> [--conf PATH]\n"
             "       cirno-bios --check-conf [--conf PATH]\n"
-            "       cirno-bios --dump-ppm <post|main|boot|cpu|video|input|audio|quirks|backup|media|health|logview|network> <out.ppm> [--conf PATH]\n");
+            "       cirno-bios --dump-ppm <post|main|boot|cpu|video|input|audio|quirks|backup|media|health|logview|network|crashqr> <out.ppm> [--conf PATH]\n");
 }
 
 int main(int argc, char **argv) {
@@ -447,6 +447,35 @@ int main(int argc, char **argv) {
             bios_ui_open_logview(&st, 0);
         } else if (strcmp(dump_screen, "network") == 0) {
             st.screen = BSCR_NETWORK;
+        } else if (strcmp(dump_screen, "crashqr") == 0) {
+            st.screen = BSCR_CRASH_QR;
+            st.crash_qr.ok = true;
+            snprintf(st.crash_qr.provider, sizeof(st.crash_qr.provider), "dpaste.org");
+            snprintf(st.crash_qr.paste_url, sizeof(st.crash_qr.paste_url), "https://dpaste.org/98Demo");
+            snprintf(st.crash_qr.issue_url, sizeof(st.crash_qr.issue_url),
+                     "https://github.com/clownpiece420/98-Forever/issues/new?title=Crash");
+            snprintf(st.crash_qr.zip_path, sizeof(st.crash_qr.zip_path),
+                     "/var/log/win98-appliance/crashes/crash-demo.zip");
+            snprintf(st.crash_qr.signature, sizeof(st.crash_qr.signature),
+                     "win98-guest-reset EIP=0xC0034A10");
+            /* Build a deterministic 29x29 sample QR-like pattern (with 3 authentic 7x7 finders) */
+            st.crash_qr.qr_size = 29;
+            int n = 29;
+            for (int r = 0; r < n; r++) {
+                for (int c = 0; c < n; c++) {
+                    st.crash_qr.qr_bits[r][c] = (uint8_t)(((r * 7 + c * 13) % 3) == 0);
+                }
+            }
+            const int fo[3][2] = { {0, 0}, {0, n - 7}, {n - 7, 0} };
+            for (int f = 0; f < 3; f++) {
+                for (int dr = 0; dr < 7; dr++) {
+                    for (int dc = 0; dc < 7; dc++) {
+                        bool dark = (dr == 0 || dr == 6 || dc == 0 || dc == 6 ||
+                                     (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+                        st.crash_qr.qr_bits[fo[f][0] + dr][fo[f][1] + dc] = dark ? 1u : 0u;
+                    }
+                }
+            }
         }
         bios_grid_t grid;
         bios_vga_fb_t *vga = calloc(1, sizeof(*vga));

@@ -459,6 +459,9 @@ static const char *cp437_to_utf8(uint8_t ch, char ascii_buf[2]) {
     case CP437_UR:     return "\xe2\x94\x90"; /* ┐ */
     case CP437_LL:     return "\xe2\x94\x94"; /* └ */
     case CP437_LR:     return "\xe2\x94\x98"; /* ┘ */
+    case CP437_FULL:   return "\xe2\x96\x88"; /* █ */
+    case CP437_LOWER:  return "\xe2\x96\x84"; /* ▄ */
+    case CP437_UPPER:  return "\xe2\x96\x80"; /* ▀ */
     default:
         ascii_buf[0] = (ch >= 0x20u && ch <= 0x7Eu) ? (char)ch : ' ';
         ascii_buf[1] = '\0';
@@ -569,10 +572,15 @@ bios_key_t bios_io_parse_seq(const uint8_t *buf, size_t len) {
         case 'K':  return BKEY_K;
         case 'l':
         case 'L':  return BKEY_L;
+        case 'u':
+        case 'U':  return BKEY_U;
+        case 'i':
+        case 'I':  return BKEY_I;
         case '1':  return BKEY_1;
         case '2':  return BKEY_2;
         case '3':  return BKEY_3;
         case '4':  return BKEY_4;
+        case '5':  return BKEY_5;
         default:
             /* Printable ASCII -> BKEY_OTHER so POST "Press any key" works */
             if (b0 >= 0x20u && b0 <= 0x7Eu) {

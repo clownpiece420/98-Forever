@@ -5,13 +5,14 @@
 # Sourced by install-on-debian.sh, build-deb.sh, build-installer-iso.sh,
 # build-live-iso.sh, and build-appliance-image.sh.
 
-WIN98_APPLIANCE_VERSION="${WIN98_APPLIANCE_VERSION:-1.0.0}"
+WIN98_APPLIANCE_VERSION="${WIN98_APPLIANCE_VERSION:-1.1.0}"
 
 WIN98_RUNTIME_PKGS=(
   qemu-system-x86 qemu-system-gui qemu-system-modules-opengl qemu-utils
   libvirglrenderer1 libgl1-mesa-dri libegl-mesa0 mesa-vulkan-drivers mesa-utils
   mesa-va-drivers intel-media-va-driver vainfo
   xserver-xorg-core xserver-xorg-legacy xserver-xorg-input-libinput
+  xserver-xorg-video-amdgpu xserver-xorg-video-ati
   xserver-xorg-video-nouveau xserver-xorg-video-fbdev xserver-xorg-video-vesa
   xinit x11-xserver-utils xwayland cage seatd xvfb
   libwayland-server0 libegl1 libgles2 libglib2.0-0t64
@@ -84,6 +85,7 @@ win98_install_host_scripts() {
   local keep_existing_conf="${3:-0}"
 
   mkdir -p "${rootfs}/usr/local/bin" "${rootfs}/usr/local/share/win98-appliance" \
+           "${rootfs}/usr/share/win98-appliance" \
            "${rootfs}/etc/fonts" "${rootfs}/etc/win98-appliance" \
            "${rootfs}/etc/systemd/system" "${rootfs}/usr/share/doc/win98-appliance" \
            "${rootfs}/etc/initramfs-tools/hooks" "${rootfs}/etc/initramfs-tools/scripts/init-top"
@@ -102,6 +104,10 @@ win98_install_host_scripts() {
   install -m 0755 "${lab_root}/scripts/win98-kiosk-fullscreen.py"    "${rootfs}/usr/local/bin/win98-kiosk-fullscreen"
   install -m 0755 "${lab_root}/scripts/win98-portal-test.py"         "${rootfs}/usr/local/bin/win98-portal-test"
   install -m 0755 "${lab_root}/scripts/win98-setup-ctl.py"           "${rootfs}/usr/local/bin/win98-setup-ctl"
+  install -m 0755 "${lab_root}/scripts/win98-crash-report.py"        "${rootfs}/usr/local/bin/win98-crash-report"
+  install -m 0755 "${lab_root}/scripts/win98-updater.py"             "${rootfs}/usr/local/bin/win98-updater"
+  printf '%s\n' "${WIN98_APPLIANCE_VERSION}" > "${rootfs}/usr/share/win98-appliance/VERSION"
+  chmod 0644 "${rootfs}/usr/share/win98-appliance/VERSION"
   install -m 0755 "${lab_root}/appliance/bin/cirno-bios-boot"        "${rootfs}/usr/local/bin/cirno-bios-boot"
   install -m 0755 "${lab_root}/appliance/bin/win98-session"          "${rootfs}/usr/local/bin/win98-session"
   install -m 0755 "${lab_root}/appliance/bin/win98-ctl"              "${rootfs}/usr/local/bin/win98-ctl"

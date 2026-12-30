@@ -64,6 +64,59 @@ void bios_vga_rasterize(const bios_grid_t *grid, bios_vga_fb_t *fb) {
                          CIRNO_EPA_W, CIRNO_EPA_H,
                          &k_cirno_epa_4bpp[0][0], false);
     }
+
+    if (grid->draw_qr && grid->qr_size >= 21 && grid->qr_size <= BIOS_QR_MAX_SIZE) {
+        /* Clear right pane (rows 4..20, cols 44..78) to Award blue so TUI fallback cells
+         * never peek out behind the pixel-exact ISO/IEC 18004 QR code. */
+        int pane_x = 396, pane_w = 314;
+        int pane_y = 64,  pane_h = 272;
+        uint32_t blue = k_vga16_rgb[VGA_BLUE];
+        for (int py = pane_y; py < pane_y + pane_h; py++) {
+            uint32_t *out = &fb->pixels[py * BIOS_VGA_W];
+            for (int px = pane_x; px < pane_x + pane_w; px++) {
+                out[px] = blue;
+            }
+        }
+
+        /* Blit pixel-sharp ISO/IEC 18004 QR code with 4-module white quiet zone. */
+        int n = (int)grid->qr_size;
+        int quiet = 4;
+        int mods = n + 2 * quiet;
+        int scale = pane_h / mods;
+        if (pane_w / mods < scale) scale = pane_w / mods;
+        if (scale < 2) scale = 2;
+        int total = mods * scale;
+        int x0 = pane_x + (pane_w - total) / 2;
+        int y0 = pane_y + (pane_h - total) / 2;
+
+        /* White quiet-zone background */
+        for (int py = y0; py < y0 + total; py++) {
+            if (py < 0 || py >= BIOS_VGA_H) continue;
+            uint32_t *out = &fb->pixels[py * BIOS_VGA_W];
+            for (int px = x0; px < x0 + total; px++) {
+                if (px >= 0 && px < BIOS_VGA_W) out[px] = 0xFFFFFFu;
+            }
+        }
+        /* Black QR modules */
+        int mx0 = x0 + quiet * scale;
+        int my0 = y0 + quiet * scale;
+        for (int r = 0; r < n; r++) {
+            for (int c = 0; c < n; c++) {
+                if (!grid->qr_bits[r][c]) continue;
+                int bx = mx0 + c * scale;
+                int by = my0 + r * scale;
+                for (int dy = 0; dy < scale; dy++) {
+                    int py = by + dy;
+                    if (py < 0 || py >= BIOS_VGA_H) continue;
+                    uint32_t *out = &fb->pixels[py * BIOS_VGA_W];
+                    for (int dx = 0; dx < scale; dx++) {
+                        int px = bx + dx;
+                        if (px >= 0 && px < BIOS_VGA_W) out[px] = 0x000000u;
+                    }
+                }
+            }
+        }
+    }
 }
 
 static inline uint32_t pack_rgb32(uint32_t rgb, int ro, int go, int bo) {

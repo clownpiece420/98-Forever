@@ -83,9 +83,13 @@ load_appliance_conf() {
   WIN98_PROTECT_SYSTEM="${WIN98_PROTECT_SYSTEM:-0}"
   WIN98_SMB_PORT="${WIN98_SMB_PORT:-4139}"
   WIN98_HOST_CDROM="${WIN98_HOST_CDROM:-auto}"
+  WIN98_AUTO_UPDATE_CHECK="${WIN98_AUTO_UPDATE_CHECK:-1}"
+  WIN98_UPDATE_CHANNEL="${WIN98_UPDATE_CHANNEL:-stable}"
+  WIN98_UPDATE_REPO="${WIN98_UPDATE_REPO:-clownpiece420/98-Forever}"
   WIN98_DEBUG="${WIN98_DEBUG:-0}"
   WIN98_EXTRA_QEMU_ARGS="${WIN98_EXTRA_QEMU_ARGS:-}"
-  export WIN98_USER WIN98_DATA_DIR WIN98_SHARED_DIR WIN98_C_MOUNT
+  export WIN98_USER WIN98_DATA_DIR WIN98_SHARED_DIR WIN98_C_MOUNT WIN98_LOG_DIR
+  export WIN98_AUTO_UPDATE_CHECK WIN98_UPDATE_CHANNEL WIN98_UPDATE_REPO
 }
 load_appliance_conf
 
@@ -156,28 +160,79 @@ log() {
 hold_on_crash() {
   local reason="$1"
   local logf="${2:-${WIN98_LOG_DIR}/session.log}"
-  local lan_hint
+  local lan_hint bundle_hint=""
   lan_hint="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')"
-  cat <<CRASHEOF
+  if [[ -x /usr/local/bin/win98-crash-report ]]; then
+    /usr/local/bin/win98-crash-report collect --reason "hold-on-crash" --log-dir "${WIN98_LOG_DIR}" --quiet 2>/dev/null || true
+    bundle_hint="$(ls -1t "${WIN98_LOG_DIR}/crashes"/*.zip 2>/dev/null | head -n 1 || true)"
+  fi
+  while true; do
+    cat <<CRASHEOF
 
 ======================================================================
- [WIN98 APPLIANCE DIAGNOSTIC HOLD] ${reason}
+ [98-FOREVER CRASH DIAGNOSTIC HOLD] ${reason}
 ======================================================================
  Host LAN IP: ${lan_hint:-none}   Shell: Ctrl+Alt+F2 (tty2)
  Logs dir:    ${WIN98_LOG_DIR}
+ Bundle ZIP:  ${bundle_hint:-not collected}
 ----------------------------------------------------------------------
 CRASHEOF
-  if [[ -f "${logf}" ]]; then
-    echo "--- Tail of ${logf} ---"
-    tail -n 20 "${logf}" 2>/dev/null || true
-  fi
-  if [[ "${logf}" != "${WIN98_LOG_DIR}/session.log" && -f "${WIN98_LOG_DIR}/session.log" ]]; then
-    echo "--- Tail of ${WIN98_LOG_DIR}/session.log ---"
-    tail -n 10 "${WIN98_LOG_DIR}/session.log" 2>/dev/null || true
-  fi
-  echo "======================================================================"
-  echo "Press [Enter] to retry now, switch to Ctrl+Alt+F2 for a shell, or wait 60s..."
-  read -r -t 60 _ </dev/tty 2>/dev/null || sleep 60
+    if [[ -f "${logf}" ]]; then
+      echo "--- Tail of ${logf} ---"
+      tail -n 16 "${logf}" 2>/dev/null || true
+    fi
+    if [[ "${logf}" != "${WIN98_LOG_DIR}/session.log" && -f "${WIN98_LOG_DIR}/session.log" ]]; then
+      echo "--- Tail of ${WIN98_LOG_DIR}/session.log ---"
+      tail -n 8 "${WIN98_LOG_DIR}/session.log" 2>/dev/null || true
+    fi
+    echo "======================================================================"
+    echo " [U] Upload scrubbed logs & display GitHub Issue QR code (scan w/ phone)"
+    echo " [B] Open CIRNO-9 BIOS Setup / Log Viewer"
+    echo " [R] Retry booting Windows 98 SE (or press Enter; auto-retry in 90s)"
+    echo " [S] Drop to Linux rescue shell"
+    echo "======================================================================"
+    local key=""
+    if [[ -r /dev/tty ]] && read -r -n 1 -t 90 key </dev/tty 2>/dev/null; then
+      echo ""
+      case "${key}" in
+        u|U)
+          if [[ -x /usr/local/bin/win98-crash-report ]]; then
+            echo "Uploading privacy-scrubbed logs (passwords/IPs/keys redacted)..."
+            /usr/local/bin/win98-crash-report upload --qr --log-dir "${WIN98_LOG_DIR}" || \
+              echo "Upload failed (check network). Local bundle: ${bundle_hint:-${WIN98_LOG_DIR}}"
+          else
+            echo "win98-crash-report is not installed."
+          fi
+          echo ""
+          echo "Press any key to return to recovery menu..."
+          read -r -n 1 _ </dev/tty 2>/dev/null || sleep 5
+          continue
+          ;;
+        b|B)
+          if [[ -x /usr/local/bin/cirno-bios ]]; then
+            WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE}" WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE}" \
+            WIN98_LOG_DIR="${WIN98_LOG_DIR}" \
+              /usr/local/bin/cirno-bios --enter-setup --conf "${CONF_FILE}" </dev/tty >/dev/tty 2>/dev/tty || true
+            continue
+          fi
+          ;;
+        s|S)
+          echo "Dropping to bash rescue shell (type 'exit' to return)..."
+          bash -l </dev/tty >/dev/tty 2>/dev/tty || true
+          continue
+          ;;
+        r|R|"")
+          break
+          ;;
+        *)
+          continue
+          ;;
+      esac
+    else
+      sleep 60
+      break
+    fi
+  done
 }
 
 on_unexpected_err() {
@@ -769,15 +824,68 @@ has_connected_monitor() {
 }
 
 # Detect human-readable host GPU model name & silicon codename for Win98 Display/DxDiag (#7)
+# On multi-GPU hosts (e.g. Intel iGPU + AMD/NVIDIA dGPU), prefers the GPU with an active connected monitor.
+detect_primary_gpu_bdf() {
+  local st card dev bdf
+  if [[ "${WIN98_GPU_NODE:-auto}" =~ ^renderD1(28|29|30|31)$ ]] && \
+     [[ -e "/sys/class/drm/${WIN98_GPU_NODE}/device" ]]; then
+    basename "$(readlink -f "/sys/class/drm/${WIN98_GPU_NODE}/device")"
+    return
+  fi
+  for st in /sys/class/drm/card[0-9]-*/status; do
+    [[ -r "${st}" ]] || continue
+    if grep -qx "connected" "${st}" 2>/dev/null; then
+      card="${st#/sys/class/drm/}"
+      card="${card%%-*}"
+      if [[ -e "/sys/class/drm/${card}/device" ]]; then
+        dev="$(readlink -f "/sys/class/drm/${card}/device")"
+        bdf="$(basename "${dev}")"
+        [[ "${bdf}" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$ ]] && { echo "${bdf}"; return; }
+      fi
+    fi
+  done
+  echo ""
+}
+
 detect_gpu_name() {
-  local line clean
-  line="$(lspci 2>/dev/null | grep -iE 'VGA compatible controller|3D controller' | head -n1 || true)"
+  local line clean bdf vendor bracket
+  bdf="$(detect_primary_gpu_bdf)"
+  if [[ -n "${bdf}" ]]; then
+    line="$(lspci -s "${bdf}" 2>/dev/null | head -n1 || true)"
+  fi
+  if [[ -z "${line}" ]]; then
+    line="$(lspci 2>/dev/null | grep -iE 'VGA compatible controller|3D controller' | head -n1 || true)"
+  fi
   if [[ -n "${line}" ]]; then
     clean="$(sed -E 's/^[0-9a-fA-F:.]+[[:space:]]+[^:]+:[[:space:]]+//; s/ \(rev [^)]+\)$//' <<< "${line}")"
-    # Shorten verbose PCI names like "NVIDIA Corporation GP102 [GeForce GTX 1080 Ti]" -> "NVIDIA GeForce GTX 1080 Ti"
-    if [[ "${clean}" =~ \[([^\]]+)\] ]]; then
-      local vendor="${clean%% *}"
-      clean="${vendor} ${BASH_REMATCH[1]}"
+    case "${clean}" in
+      "NVIDIA Corporation "*)
+        vendor="NVIDIA"
+        clean="${clean#NVIDIA Corporation }"
+        ;;
+      "Advanced Micro Devices, Inc. [AMD/ATI] "*)
+        vendor="AMD"
+        clean="${clean#Advanced Micro Devices, Inc. \[AMD/ATI\] }"
+        ;;
+      "Advanced Micro Devices, Inc. "*)
+        vendor="AMD"
+        clean="${clean#Advanced Micro Devices, Inc. }"
+        ;;
+      "Intel Corporation "*)
+        vendor="Intel"
+        clean="${clean#Intel Corporation }"
+        ;;
+      *)
+        vendor="${clean%% *}"
+        clean="${clean#"${vendor}" }"
+        ;;
+    esac
+    # Prefer the final [...] marketing name when present (e.g. "Tonga PRO [Radeon R9 285/380]" -> "Radeon R9 285/380")
+    if [[ "${clean}" =~ \[([^\]]+)\]$ ]]; then
+      bracket="${BASH_REMATCH[1]}"
+      clean="${vendor} ${bracket}"
+    else
+      clean="${vendor} ${clean}"
     fi
     echo "${clean} (VirtIO-GPU)"
     return
@@ -786,8 +894,14 @@ detect_gpu_name() {
 }
 
 detect_gpu_chip() {
-  local line clean pre
-  line="$(lspci 2>/dev/null | grep -iE 'VGA compatible controller|3D controller' | head -n1 || true)"
+  local line clean pre bdf
+  bdf="$(detect_primary_gpu_bdf)"
+  if [[ -n "${bdf}" ]]; then
+    line="$(lspci -s "${bdf}" 2>/dev/null | head -n1 || true)"
+  fi
+  if [[ -z "${line}" ]]; then
+    line="$(lspci 2>/dev/null | grep -iE 'VGA compatible controller|3D controller' | head -n1 || true)"
+  fi
   if [[ -n "${line}" ]]; then
     clean="$(sed -E 's/^[0-9a-fA-F:.]+[[:space:]]+[^:]+:[[:space:]]+//; s/ \(rev [^)]+\)$//' <<< "${line}")"
     # Extract silicon codename before final [...] e.g. "NVIDIA Corporation GP102 [GeForce GTX 1080 Ti]" -> "GP102"
@@ -801,14 +915,28 @@ detect_gpu_chip() {
   echo "VirtIO-GPU VirGL"
 }
 
-# Detect primary DRM kernel driver (honors explicit WIN98_GPU_NODE on multi-GPU systems!)
+# Detect primary DRM kernel driver (honors explicit WIN98_GPU_NODE, else prefers the card with a connected monitor!)
 detect_gpu_driver() {
-  local card drv
+  local st card drv
   if [[ "${WIN98_GPU_NODE:-auto}" =~ ^renderD1(28|29|30|31)$ ]] && \
      [[ -e "/sys/class/drm/${WIN98_GPU_NODE}/device/driver" ]]; then
     basename "$(readlink -f "/sys/class/drm/${WIN98_GPU_NODE}/device/driver")"
     return
   fi
+  for st in /sys/class/drm/card[0-9]-*/status; do
+    [[ -r "${st}" ]] || continue
+    if grep -qx "connected" "${st}" 2>/dev/null; then
+      card="${st#/sys/class/drm/}"
+      card="${card%%-*}"
+      if [[ -e "/sys/class/drm/${card}/device/driver" ]]; then
+        drv="$(basename "$(readlink -f "/sys/class/drm/${card}/device/driver")")"
+        if [[ "${drv}" != "vgem" && "${drv}" != "simpledrm" ]]; then
+          echo "${drv}"
+          return
+        fi
+      fi
+    fi
+  done
   for card in /sys/class/drm/card[0-9]; do
     [[ -e "${card}/device/driver" ]] || continue
     drv="$(basename "$(readlink -f "${card}/device/driver")")"
@@ -823,9 +951,9 @@ detect_gpu_driver() {
   echo "none"
 }
 
-# Detect hardware GPU render node (honors WIN98_GPU_NODE=renderD128..131, else prefers real GPU over vgem)
+# Detect hardware GPU render node (honors WIN98_GPU_NODE, else prefers the render node backing the connected display!)
 detect_render_node() {
-  local rn
+  local rn st card cdev rdev
   if [[ "${WIN98_GPU_NODE:-auto}" =~ ^renderD1(28|29|30|31)$ ]]; then
     rn="/dev/dri/${WIN98_GPU_NODE}"
     if [[ -r "${rn}" && -w "${rn}" ]]; then
@@ -837,6 +965,24 @@ detect_render_node() {
       return
     fi
   fi
+  # On multi-GPU hosts (e.g. Intel iGPU + AMD R9 380 or NVIDIA dGPU), match the card driving the connected monitor
+  for st in /sys/class/drm/card[0-9]-*/status; do
+    [[ -r "${st}" ]] || continue
+    if grep -qx "connected" "${st}" 2>/dev/null; then
+      card="${st#/sys/class/drm/}"
+      card="${card%%-*}"
+      cdev="$(readlink -f "/sys/class/drm/${card}/device" 2>/dev/null || true)"
+      [[ -n "${cdev}" ]] || continue
+      for rn in /dev/dri/renderD*; do
+        [[ -e "${rn}" ]] || continue
+        rdev="$(readlink -f "/sys/class/drm/$(basename "${rn}")/device" 2>/dev/null || true)"
+        if [[ "${rdev}" == "${cdev}" && "${rdev}" != *vgem* ]]; then
+          echo "${rn}:hw"
+          return
+        fi
+      done
+    fi
+  done
   for rn in /dev/dri/renderD*; do
     [[ -e "${rn}" ]] || continue
     if ! readlink -f "/sys/class/drm/$(basename "${rn}")/device" 2>/dev/null | grep -q vgem; then
@@ -1128,7 +1274,11 @@ if [[ "${WIN98_DRY_RUN}" != "1" ]] && command -v dbus-daemon >/dev/null 2>&1 && 
     # Start System Tray, Wi-Fi Picker, Notifications & Host SysMon daemon (#27, #29, #32)
     if [[ -x /usr/local/bin/portal-trayd ]]; then
       DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" WIN98_TRAY_PORT="${WIN98_TRAY_PORT}" \
-      WIN98_ICON_PRIORITY="${WIN98_ICON_PRIORITY}" \
+      WIN98_ICON_PRIORITY="${WIN98_ICON_PRIORITY}" WIN98_LOG_DIR="${WIN98_LOG_DIR}" \
+      WIN98_DATA_DIR="${WIN98_DATA_DIR}" WIN98_C_MOUNT="${WIN98_C_MOUNT}" \
+      WIN98_AUTO_UPDATE_CHECK="${WIN98_AUTO_UPDATE_CHECK}" \
+      WIN98_UPDATE_CHANNEL="${WIN98_UPDATE_CHANNEL}" \
+      WIN98_UPDATE_REPO="${WIN98_UPDATE_REPO}" \
         /usr/local/bin/portal-trayd >"${WIN98_LOG_DIR}/portal-trayd.log" 2>&1 &
       TRAYD_PID=$!
       log "Started portal-trayd on 127.0.0.1:${WIN98_TRAY_PORT} (pid=${TRAYD_PID})"
@@ -1712,7 +1862,7 @@ start_qmp_event_watcher() {
   rm -f "${RUN_DIR}/qemu-exit-reason" "${RUN_DIR}/qmp-events.sock"
   command -v python3 >/dev/null 2>&1 || return 0
   python3 - "${RUN_DIR}/qmp-events.sock" "${RUN_DIR}/qemu-exit-reason" "${WIN98_LOG_DIR}" "${RUN_DIR}/qmp.sock" <<'PYQMP' >"${WIN98_LOG_DIR}/qmp-watcher.log" 2>&1 &
-import glob, json, os, re, socket, sys, time
+import glob, json, os, re, socket, subprocess, sys, time
 sock_path, out_path, log_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 fallback_sock = sys.argv[4] if len(sys.argv) > 4 else ""
 s = None
@@ -1881,6 +2031,18 @@ def capture_crash(f, reason):
             )
     except Exception:
         pass
+    if os.path.isfile("/usr/local/bin/win98-crash-report"):
+        try:
+            subprocess.run(
+                [
+                    "/usr/local/bin/win98-crash-report", "collect",
+                    "--reason", f"win98-{reason}",
+                    "--log-dir", log_dir, "--quiet",
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            )
+        except Exception:
+            pass
 
 try:
     f = s.makefile("rwb", buffering=0)
@@ -2189,6 +2351,13 @@ fi
 [[ -r "${RUN_DIR}/qemu-exit-reason" ]] && EXIT_REASON="$(head -n 1 "${RUN_DIR}/qemu-exit-reason" 2>/dev/null || true)"
 
 log "Windows 98 SE exited (rc=${QEMU_RC}, reason=${EXIT_REASON:-unknown})"
+
+# Auto-package a privacy-scrubbed crash bundle if QEMU/compositor exited abnormally
+if [[ "${QEMU_RC}" -ne 0 && "${EXIT_REASON}" != "host-signal" && "${EXIT_REASON}" != "host-qmp-quit" && "${EXIT_REASON}" != "guest-shutdown" ]]; then
+  if [[ -x /usr/local/bin/win98-crash-report ]]; then
+    /usr/local/bin/win98-crash-report collect --reason "host-exit-${QEMU_RC}" --log-dir "${WIN98_LOG_DIR}" --quiet 2>/dev/null || true
+  fi
+fi
 
 # Check if guest VIRTIO98.EXE requested a safe RAM upgrade & reboot (skip host poweroff!)
 ACT_FILE=""

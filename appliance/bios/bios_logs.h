@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define BIOS_LOG_TAB_COUNT 4
+#define BIOS_LOG_TAB_COUNT 5
 #define BIOS_MAX_LOG_LINES 512
 #define BIOS_LOG_LINE_W    74
 
@@ -37,6 +37,7 @@ typedef struct {
 
 /* Built-in log tab metadata (0..BIOS_LOG_TAB_COUNT-1) */
 const char *bios_log_tab_name(int tab);
+const char *bios_log_tab_short_name(int tab);
 const char *bios_log_tab_filename(int tab);
 
 /* Read up to last 64 KB of path, strip ANSI escapes/control bytes, wrap to 74 cols */

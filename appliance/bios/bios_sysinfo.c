@@ -504,6 +504,71 @@ static void probe_network(bios_sysinfo_t *info) {
     }
 }
 
+static void json_extract_str(const char *json, const char *key, char *out, size_t out_sz) {
+    if (!json || !key || !out || out_sz == 0) return;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r') p++;
+    if (*p != '"') return;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < out_sz) {
+        if (*p == '\\' && p[1]) p++;
+        out[n++] = *p++;
+    }
+    out[n] = '\0';
+}
+
+static bool json_extract_bool(const char *json, const char *key) {
+    if (!json || !key) return false;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':' || *p == '\n' || *p == '\r') p++;
+    return strncmp(p, "true", 4) == 0;
+}
+
+static void probe_update_and_crash(bios_sysinfo_t *info) {
+    snprintf(info->appliance_ver, sizeof(info->appliance_ver), "1.0.0");
+    FILE *vf = fopen("/usr/share/win98-appliance/VERSION", "r");
+    if (vf) {
+        char buf[32] = { 0 };
+        if (fgets(buf, sizeof(buf), vf)) {
+            size_t len = strlen(buf);
+            while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ')) {
+                buf[--len] = '\0';
+            }
+            if (len > 0) {
+                snprintf(info->appliance_ver, sizeof(info->appliance_ver), "%.23s", buf);
+            }
+        }
+        fclose(vf);
+    }
+
+    FILE *sf = fopen("/var/cache/win98-appliance/updates/status.json", "r");
+    if (sf) {
+        char jbuf[4096];
+        size_t rd = fread(jbuf, 1, sizeof(jbuf) - 1, sf);
+        jbuf[rd] = '\0';
+        fclose(sf);
+        info->update_available = json_extract_bool(jbuf, "update_available");
+        json_extract_str(jbuf, "latest", info->update_latest, sizeof(info->update_latest));
+        json_extract_str(jbuf, "checked_at", info->update_checked, sizeof(info->update_checked));
+    }
+
+    const char *log_dir = getenv("WIN98_LOG_DIR");
+    if (!log_dir || !log_dir[0]) log_dir = "/var/log/win98-appliance";
+    char cpath[320];
+    snprintf(cpath, sizeof(cpath), "%.280s/last-crash.log", log_dir);
+    struct stat cst;
+    info->has_crash_log = (stat(cpath, &cst) == 0 && S_ISREG(cst.st_mode) && cst.st_size > 0);
+}
+
 void bios_sysinfo_probe(bios_sysinfo_t *info, int guest_ram_mb,
                         const char *disk_path, const char *golden_path) {
     memset(info, 0, sizeof(*info));
@@ -526,6 +591,7 @@ void bios_sysinfo_probe(bios_sysinfo_t *info, int guest_ram_mb,
     probe_gpu(info);
     probe_temps(info);
     probe_network(info);
+    probe_update_and_crash(info);
 
     if (guest_ram_mb < 512) guest_ram_mb = 512;
     info->guest_ram_kb = (uint64_t)guest_ram_mb * 1024ULL;

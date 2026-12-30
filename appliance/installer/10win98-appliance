@@ -54,6 +54,8 @@ db_settitle win98/title || true
 # Hardware Detection (PCI GPU & Attached Media Scan)
 # =============================================================================
 HAS_NVIDIA=0
+HAS_AMD=0
+HAS_INTEL=0
 GPU_DESC="Auto-detected GPU: generic / open-source Mesa"
 if command -v lspci >/dev/null 2>&1; then
   GPU_LINE="$(lspci -nn 2>/dev/null | grep -iE 'VGA compatible controller|3D controller' | head -n 1 || true)"
@@ -62,6 +64,12 @@ if command -v lspci >/dev/null 2>&1; then
   fi
   if lspci -n 2>/dev/null | grep -qiE '030[02]:[[:space:]]*10de:'; then
     HAS_NVIDIA=1
+  fi
+  if lspci -n 2>/dev/null | grep -qiE '030[02]:[[:space:]]*1002:'; then
+    HAS_AMD=1
+  fi
+  if lspci -n 2>/dev/null | grep -qiE '030[02]:[[:space:]]*8086:'; then
+    HAS_INTEL=1
   fi
 fi
 
@@ -480,6 +488,20 @@ if [ "${DO_SSH}" = "1" ]; then
   run_in_target systemctl enable ssh || true
 fi
 
+# Always install bare-metal GPU & NIC firmware from non-free-firmware so AMD (amdgpu/radeon,
+# e.g. R9 380 Tonga through RDNA4) and Intel (i915/xe GuC/HuC/DMC) hardware VirGL work on first boot!
+FW_PKGS="firmware-misc-nonfree"
+[ "${HAS_AMD}" = "1" ] && FW_PKGS="${FW_PKGS} firmware-amd-graphics"
+[ "${HAS_INTEL}" = "1" ] && FW_PKGS="${FW_PKGS} firmware-intel-graphics"
+step_info "Installing bare-metal GPU & system firmware (${FW_PKGS})"
+if run_in_target apt-get install -y --no-install-recommends ${FW_PKGS}; then
+  if [ "${DO_NVIDIA}" != "1" ]; then
+    run_in_target update-initramfs -u || true
+  fi
+else
+  add_warn "Optional GPU firmware install had warnings (${FW_PKGS})"
+fi
+
 if [ "${DO_NVIDIA}" = "1" ]; then
   step_info "Installing Debian 13 proprietary NVIDIA driver & headers"
   if ! run_in_target apt-get install -y linux-headers-amd64 nvidia-driver firmware-misc-nonfree nvidia-vaapi-driver; then
@@ -545,6 +567,8 @@ ${SVC_USER} ALL=(root) NOPASSWD: \\
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9], \\
   /usr/local/bin/win98-ctl set-ram [0-9][0-9][0-9][0-9], \\
   /usr/local/bin/win98-ctl apply-bios-conf, \\
+  /usr/local/bin/win98-ctl update --yes, \\
+  /usr/local/bin/win98-ctl update --yes --no-restart, \\
   /bin/systemctl poweroff, \\
   /bin/systemctl reboot, \\
   /bin/systemctl restart win98-appliance.service, \\
@@ -702,7 +726,7 @@ if [ -n "${EXTRA_PATCH_SRC}" ]; then
   fi
 fi
 
-run_in_target chown -R "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/shared" /var/lib/win98-disks /var/log/win98-appliance /mnt/win98 /mnt/win98/C || true
+run_in_target chown -R "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/shared" /var/lib/win98-disks /var/log/win98-appliance /var/cache/win98-appliance /mnt/win98 /mnt/win98/C || true
 run_in_target chown "${SVC_USER}:${SVC_USER}" "${SVC_HOME}/Downloads" "${SVC_HOME}/Documents" "${SVC_HOME}/Pictures" "${SVC_HOME}/Desktop" || true
 if [ "${SVC_USER}" = "win98" ]; then
   run_in_target chown -R win98:win98 /var/lib/win98 || true

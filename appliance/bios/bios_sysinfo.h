@@ -71,6 +71,12 @@ typedef struct {
     int      cpu_temp_c;         /* -1 if unavailable */
     int      gpu_temp_c;         /* -1 if unavailable */
     uint64_t disk_size_mb;
+
+    char     appliance_ver[24];  /* Installed 98-Forever version (e.g. "1.0.0") */
+    bool     update_available;   /* Cached status from /var/cache/win98-appliance/updates/status.json */
+    char     update_latest[24];
+    char     update_checked[32];
+    bool     has_crash_log;      /* True if last-crash.log exists & non-empty */
 } bios_sysinfo_t;
 
 void bios_sysinfo_probe(bios_sysinfo_t *info, int guest_ram_mb,

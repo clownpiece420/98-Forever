@@ -22,11 +22,25 @@ static const char *const k_tab_names[BIOS_LOG_TAB_COUNT] = {
     "compositor.log",
     "session.log",
     "portal-hostd.log",
+    "last-crash.log",
+};
+
+static const char *const k_tab_short_names[BIOS_LOG_TAB_COUNT] = {
+    "debugcon",
+    "comp",
+    "session",
+    "portal",
+    "crash",
 };
 
 const char *bios_log_tab_name(int tab) {
     if (tab < 0 || tab >= BIOS_LOG_TAB_COUNT) return "log";
     return k_tab_names[tab];
+}
+
+const char *bios_log_tab_short_name(int tab) {
+    if (tab < 0 || tab >= BIOS_LOG_TAB_COUNT) return "log";
+    return k_tab_short_names[tab];
 }
 
 const char *bios_log_tab_filename(int tab) {

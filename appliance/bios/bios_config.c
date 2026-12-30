@@ -945,6 +945,48 @@ static const bios_item_spec_t k_bios_items[] = {
             NULL,
         },
     },
+    {
+        .key         = "WIN98_AUTO_UPDATE_CHECK",
+        .label       = "Auto Update Check",
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 2,
+        .opts        = {
+            { "1", "Enabled (Daily)" },
+            { "0", "Disabled (Manual)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 1,
+        .help        = {
+            "Checks GitHub Releases",
+            "once daily from Win98",
+            "system tray and notifies",
+            "when a newer 98-Forever",
+            "release is available.",
+            NULL,
+        },
+    },
+    {
+        .key         = "WIN98_UPDATE_CHANNEL",
+        .label       = "Update Channel",
+        .cat         = BIOS_CAT_PORTAL,
+        .kind        = BIOS_KIND_ENUM,
+        .opt_count   = 2,
+        .opts        = {
+            { "stable",     "Stable Releases" },
+            { "prerelease", "Pre-Release (Beta)" },
+        },
+        .default_idx = 0,
+        .safe_idx    = 0,
+        .help        = {
+            "GitHub release track for",
+            "win98-ctl update and",
+            "tray notifications.",
+            "Stable is recommended",
+            "for daily use.",
+            NULL,
+        },
+    },
 };
 
 #define K_NUM_ITEMS ((int)(sizeof(k_bios_items) / sizeof(k_bios_items[0])))
