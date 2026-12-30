@@ -97,6 +97,8 @@
 #define PMSG_CLIP_UTF8_DATA 124u /* raw UTF-8 CRLF bytes -> Win98 CF_UNICODETEXT + CF_TEXT */
 #define PMSG_SLOT_READY     125u /* portal_slot_ready_t: first Stage-3 GPU/SHM frame committed -> safe to show HWND */
 #define PMSG_TERM_STATE     126u /* portal_term_state_t: sync active VTE terminal settings -> Win32 menu checkmarks */
+#define PMSG_TERM_SCROLL    127u /* portal_term_scroll_t: sync VTE GtkAdjustment -> Win32 WS_VSCROLL */
+#define PMSG_TERM_CTXMENU   128u /* portal_term_ctxmenu_t: VTE right-click -> native Win32 TrackPopupMenu */
 
 /* Tile encodings (Stage-1 fallback) */
 #define PTILE_RAW32         0u   /* raw w*h 32-bit BGRX pixels */
@@ -200,6 +202,7 @@
 #define PTERM_SET_CUSTOM_BG     11u  /* color = 0x00RRGGBB */
 #define PTERM_SET_CURSOR        12u  /* a = shape (0=block,1=ibeam,2=underline), b = blink (0/1) */
 #define PTERM_SET_SCROLLBAR     13u  /* a = visible (0/1) */
+#define PTERM_SET_SCROLL        14u  /* color = (uint32_t)(int32_t)target_row */
 
 #pragma pack(push, 1)
 
@@ -495,6 +498,18 @@ typedef struct portal_term_state {
     uint32_t custom_bg;         /* 0x00RRGGBB */
     char     font_name[48];
 } portal_term_state_t;          /* 64 bytes */
+
+typedef struct portal_term_scroll {
+    int32_t  min_row;           /* GtkAdjustment lower (first row in scrollback) */
+    int32_t  max_row;           /* GtkAdjustment upper - 1 (Win32 SCROLLINFO nMax) */
+    int32_t  page_rows;         /* GtkAdjustment page_size (visible rows) */
+    int32_t  cur_row;           /* GtkAdjustment value (top visible row) */
+} portal_term_scroll_t;         /* 16 bytes */
+
+typedef struct portal_term_ctxmenu {
+    uint8_t  has_selection;     /* 1 = enable Copy, 0 = gray out Copy */
+    uint8_t  pad[3];
+} portal_term_ctxmenu_t;        /* 4 bytes */
 
 #pragma pack(pop)
 

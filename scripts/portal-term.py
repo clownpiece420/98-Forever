@@ -152,6 +152,23 @@ class GdkEventKey(ctypes.Structure):
     ]
 
 
+class GdkEventButton(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("window", c_void_p),
+        ("send_event", ctypes.c_int8),
+        ("time", ctypes.c_uint32),
+        ("x", c_double),
+        ("y", c_double),
+        ("axes", c_void_p),
+        ("state", c_uint),
+        ("button", c_uint),
+        ("device", c_void_p),
+        ("x_root", c_double),
+        ("y_root", c_double),
+    ]
+
+
 def rgba_from_hex(hx: str) -> GdkRGBA:
     s = hx.lstrip("#")
     r = int(s[0:2], 16) / 255.0
@@ -168,12 +185,17 @@ def rgba_from_rgb24(rgb: int) -> GdkRGBA:
 
 
 class PortalVteApp:
-    def __init__(self, exec_cmd: list[str] | None, ctrl_sock_path: str):
+    def __init__(self, exec_cmd: list[str] | None, ctrl_sock_path: str, evt_sock_path: str = ""):
         self.exec_cmd = exec_cmd
         self.ctrl_sock_path = ctrl_sock_path
+        self.evt_sock_path = evt_sock_path
+        self.hosted_win32 = bool(ctrl_sock_path or evt_sock_path)
         self.cfg = load_cfg()
         self.cfg_lock = threading.Lock()
         self._callbacks = []
+        self._evt_sock = None
+        self._last_scroll_tuple = None
+        self._rbtn_ctx_pending = False
 
         self.gtk = ctypes.CDLL("libgtk-3.so.0")
         self.vte = ctypes.CDLL("libvte-2.91.so.0")
@@ -184,6 +206,7 @@ class PortalVteApp:
 
         self.win = None
         self.vte_w = None
+        self.vadj = None
         self.sb_w = None
 
     def _bind_symbols(self) -> None:
@@ -204,6 +227,15 @@ class PortalVteApp:
         g.gtk_scrollbar_new.restype = c_void_p
         g.gtk_scrollable_get_vadjustment.argtypes = [c_void_p]
         g.gtk_scrollable_get_vadjustment.restype = c_void_p
+        g.gtk_adjustment_get_lower.argtypes = [c_void_p]
+        g.gtk_adjustment_get_lower.restype = c_double
+        g.gtk_adjustment_get_upper.argtypes = [c_void_p]
+        g.gtk_adjustment_get_upper.restype = c_double
+        g.gtk_adjustment_get_page_size.argtypes = [c_void_p]
+        g.gtk_adjustment_get_page_size.restype = c_double
+        g.gtk_adjustment_get_value.argtypes = [c_void_p]
+        g.gtk_adjustment_get_value.restype = c_double
+        g.gtk_adjustment_set_value.argtypes = [c_void_p, c_double]
         g.gtk_widget_show_all.argtypes = [c_void_p]
         g.gtk_widget_set_visible.argtypes = [c_void_p, c_int]
 
@@ -224,6 +256,8 @@ class PortalVteApp:
         v.vte_terminal_set_cursor_shape.argtypes = [c_void_p, c_int]
         v.vte_terminal_set_cursor_blink_mode.argtypes = [c_void_p, c_int]
         v.vte_terminal_copy_clipboard_format.argtypes = [c_void_p, c_int]
+        v.vte_terminal_get_has_selection.argtypes = [c_void_p]
+        v.vte_terminal_get_has_selection.restype = c_int
         v.vte_terminal_paste_clipboard.argtypes = [c_void_p]
         v.vte_terminal_reset.argtypes = [c_void_p, c_int, c_int]
         v.vte_terminal_feed_child.argtypes = [c_void_p, c_char_p, ctypes.c_ssize_t]
@@ -279,6 +313,42 @@ class PortalVteApp:
         cb = self.IDLE_CB(_tramp)
         self._callbacks.append(cb)
         self.glib.g_idle_add(cb, None)
+
+    def _emit_evt(self, msg: str) -> None:
+        if not self.evt_sock_path:
+            return
+        try:
+            if self._evt_sock is None:
+                self._evt_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                self._evt_sock.setblocking(False)
+            self._evt_sock.sendto(msg.encode("utf-8"), self.evt_sock_path)
+        except OSError:
+            pass
+
+    def _emit_scroll_state(self, force: bool = False) -> None:
+        if not self.vadj or not self.evt_sock_path:
+            return
+        lo = int(round(self.gtk.gtk_adjustment_get_lower(self.vadj)))
+        hi = int(round(self.gtk.gtk_adjustment_get_upper(self.vadj)))
+        pg = max(1, int(round(self.gtk.gtk_adjustment_get_page_size(self.vadj))))
+        val = int(round(self.gtk.gtk_adjustment_get_value(self.vadj)))
+        nmax = max(lo, hi - 1)
+        max_pos = max(lo, nmax - pg + 1)
+        val = max(lo, min(max_pos, val))
+        st = (lo, nmax, pg, val)
+        if force or st != self._last_scroll_tuple:
+            self._last_scroll_tuple = st
+            self._emit_evt(f"SCROLL\t{lo}\t{nmax}\t{pg}\t{val}\n")
+
+    def _set_scroll_row(self, row: int) -> None:
+        if not self.vadj:
+            return
+        lo = self.gtk.gtk_adjustment_get_lower(self.vadj)
+        hi = self.gtk.gtk_adjustment_get_upper(self.vadj)
+        pg = max(1.0, self.gtk.gtk_adjustment_get_page_size(self.vadj))
+        max_pos = max(lo, hi - pg)
+        target = max(lo, min(max_pos, float(row)))
+        self.gtk.gtk_adjustment_set_value(self.vadj, target)
 
     def _do_zoom(self, delta: float | None) -> None:
         if delta is None:
@@ -367,6 +437,10 @@ class PortalVteApp:
                 save_cfg(self.cfg)
             self._run_on_main(self.apply_cfg_to_vte)
             return "OK\n"
+        if cmd == "SET_SCROLL" and len(parts) >= 2:
+            row = int(parts[1])
+            self._run_on_main(lambda r=row: self._set_scroll_row(r))
+            return "OK\n"
         return "ERR unknown\n"
 
     def _ctrl_loop(self) -> None:
@@ -419,17 +493,20 @@ class PortalVteApp:
         self.vte.vte_terminal_set_bold_is_bright(self.vte_w, 1)
         self.vte.vte_terminal_set_audible_bell(self.vte_w, 0)
 
-        vadj = self.gtk.gtk_scrollable_get_vadjustment(self.vte_w)
-        self.sb_w = self.gtk.gtk_scrollbar_new(1, vadj)  # GTK_ORIENTATION_VERTICAL
-
+        self.vadj = self.gtk.gtk_scrollable_get_vadjustment(self.vte_w)
         self.gtk.gtk_box_pack_start(box, self.vte_w, 1, 1, 0)
-        self.gtk.gtk_box_pack_start(box, self.sb_w, 0, 0, 0)
+        if not self.hosted_win32:
+            # Standalone fallback outside Portal98 keeps a GTK scrollbar; under Win98SE
+            # PORTAL98.EXE renders a genuine native Win32 WS_VSCROLL scrollbar!
+            self.sb_w = self.gtk.gtk_scrollbar_new(1, self.vadj)  # GTK_ORIENTATION_VERTICAL
+            self.gtk.gtk_box_pack_start(box, self.sb_w, 0, 0, 0)
         self.gtk.gtk_container_add(self.win, box)
 
         # Connect signals (keep strong references so ctypes closures are never GC'd!)
         DESTROY_CB = ctypes.CFUNCTYPE(None, c_void_p, c_void_p)
         EXIT_CB = ctypes.CFUNCTYPE(None, c_void_p, c_int, c_void_p)
         KEY_CB = ctypes.CFUNCTYPE(c_int, c_void_p, ctypes.POINTER(GdkEventKey), c_void_p)
+        BTN_CB = ctypes.CFUNCTYPE(c_int, c_void_p, ctypes.POINTER(GdkEventButton), c_void_p)
 
         def on_destroy(_w, _ud):
             self.gtk.gtk_main_quit()
@@ -441,6 +518,29 @@ class PortalVteApp:
             t = self.vte.vte_terminal_get_window_title(self.vte_w)
             if t:
                 self.gtk.gtk_window_set_title(self.win, t)
+
+        def on_adj_changed(_adj, _ud):
+            self._emit_scroll_state(force=False)
+
+        def on_btn_press_after(_w, ev_p, _ud):
+            # Runs via G_CONNECT_AFTER (2): only fires when VteTerminal did NOT consume
+            # the right-click for a TUI mouse-tracking app (or when Shift bypasses TUI capture).
+            if not ev_p or not self.evt_sock_path:
+                return 0
+            if ev_p.contents.button == 3:
+                self._rbtn_ctx_pending = True
+                return 1
+            return 0
+
+        def on_btn_release(_w, ev_p, _ud):
+            if not ev_p or not self.evt_sock_path:
+                return 0
+            if ev_p.contents.button == 3 and self._rbtn_ctx_pending:
+                self._rbtn_ctx_pending = False
+                has_sel = 1 if self.vte.vte_terminal_get_has_selection(self.vte_w) else 0
+                self._emit_evt(f"CTXMENU\t{has_sel}\n")
+                return 1
+            return 0
 
         def on_key_press(_w, ev_p, _ud):
             if not ev_p:
@@ -470,18 +570,29 @@ class PortalVteApp:
         cb_exit = EXIT_CB(on_child_exit)
         cb_title = DESTROY_CB(on_title_changed)
         cb_key = KEY_CB(on_key_press)
-        self._callbacks.extend([cb_destroy, cb_exit, cb_title, cb_key])
+        cb_adj = DESTROY_CB(on_adj_changed)
+        cb_bp = BTN_CB(on_btn_press_after)
+        cb_br = BTN_CB(on_btn_release)
+        self._callbacks.extend([cb_destroy, cb_exit, cb_title, cb_key, cb_adj, cb_bp, cb_br])
 
         self.gobj.g_signal_connect_data(self.win, b"destroy", cb_destroy, None, None, 0)
         self.gobj.g_signal_connect_data(self.vte_w, b"child-exited", cb_exit, None, None, 0)
         self.gobj.g_signal_connect_data(self.vte_w, b"window-title-changed", cb_title, None, None, 0)
         self.gobj.g_signal_connect_data(self.vte_w, b"key-press-event", cb_key, None, None, 0)
+        if self.vadj and self.evt_sock_path:
+            self.gobj.g_signal_connect_data(self.vadj, b"changed", cb_adj, None, None, 0)
+            self.gobj.g_signal_connect_data(self.vadj, b"value-changed", cb_adj, None, None, 0)
+        if self.evt_sock_path:
+            self.gobj.g_signal_connect_data(self.vte_w, b"button-press-event", cb_bp, None, None, 2)  # G_CONNECT_AFTER
+            self.gobj.g_signal_connect_data(self.vte_w, b"button-release-event", cb_br, None, None, 0)
 
         self.apply_cfg_to_vte()
         self.gtk.gtk_widget_show_all(self.win)
-        with self.cfg_lock:
-            sb_vis = 1 if self.cfg["show_scrollbar"] else 0
-        self.gtk.gtk_widget_set_visible(self.sb_w, sb_vis)
+        if self.sb_w:
+            with self.cfg_lock:
+                sb_vis = 1 if self.cfg["show_scrollbar"] else 0
+            self.gtk.gtk_widget_set_visible(self.sb_w, sb_vis)
+        self._emit_scroll_state(force=True)
 
         # Resolve user home & shell cleanly
         try:
@@ -520,17 +631,21 @@ class PortalVteApp:
 def main(argv: list[str]) -> int:
     exec_cmd: list[str] | None = None
     ctrl_sock = os.environ.get("PORTAL_TERM_SOCK", "")
+    evt_sock = os.environ.get("PORTAL_TERM_EVT_SOCK", "")
     i = 1
     while i < len(argv):
         if argv[i] == "--ctrl-sock" and i + 1 < len(argv):
             ctrl_sock = argv[i + 1]
+            i += 2
+        elif argv[i] == "--evt-sock" and i + 1 < len(argv):
+            evt_sock = argv[i + 1]
             i += 2
         elif argv[i] == "-e" and i + 1 < len(argv):
             exec_cmd = argv[i + 1 :]
             break
         else:
             i += 1
-    app = PortalVteApp(exec_cmd, ctrl_sock)
+    app = PortalVteApp(exec_cmd, ctrl_sock, evt_sock)
     return app.run()
 
 

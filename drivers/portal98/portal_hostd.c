@@ -693,7 +693,9 @@ typedef struct session {
     int        broker_fd;
     char       broker_sock_path[128];
     char       broker_info_path[128];
-    char       term_sock_path[128];  /* portal-term live VTE control socket (0600) */
+    char       term_sock_path[128];     /* portal-term live VTE control socket (0600) */
+    int        term_evt_fd;             /* AF_UNIX SOCK_DGRAM receiving SCROLL/CTXMENU events */
+    char       term_evt_sock_path[128];
     char       app_norm[256];
     char       browser_profile[512]; /* Chromium --user-data-dir (or Falkon --profile name) */
     int        browser_is_falkon;    /* 1 if explicitly running Falkon or fallback */
@@ -4787,6 +4789,9 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
         if (s && s->term_sock_path[0]) {
             setenv("PORTAL_TERM_SOCK", s->term_sock_path, 1);
         }
+        if (s && s->term_evt_sock_path[0]) {
+            setenv("PORTAL_TERM_EVT_SOCK", s->term_evt_sock_path, 1);
+        }
 
         if (strcmp(app, "term") == 0 || strcmp(app, "portal-term") == 0 || strcmp(app, "lxterminal") == 0) {
             setenv("TERM", "xterm-256color", 1);
@@ -4797,7 +4802,11 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
                 setenv("GTK_THEME", "Win98-Classic", 1);
             }
             if (access("/usr/local/bin/portal-term", X_OK) == 0) {
-                if (s && s->term_sock_path[0]) {
+                if (s && s->term_sock_path[0] && s->term_evt_sock_path[0]) {
+                    execl("/usr/local/bin/portal-term", "portal-term",
+                          "--ctrl-sock", s->term_sock_path,
+                          "--evt-sock", s->term_evt_sock_path, (char *)NULL);
+                } else if (s && s->term_sock_path[0]) {
                     execl("/usr/local/bin/portal-term", "portal-term",
                           "--ctrl-sock", s->term_sock_path, (char *)NULL);
                 } else {
@@ -5837,6 +5846,7 @@ static void handle_broker_client(session_t *s, int cfd) {
 
 static void setup_session_broker(session_t *s, const char *app_name) {
     s->broker_fd = -1;
+    s->term_evt_fd = -1;
     s->browser_is_falkon = 0;
     s->browser_profile[0] = '\0';
     if (is_browser_app_name(app_name)) {
@@ -5872,6 +5882,28 @@ static void setup_session_broker(session_t *s, const char *app_name) {
     snprintf(s->term_sock_path, sizeof(s->term_sock_path), "/run/win98-appliance/portal-term-%d.sock",
              s->slot_idx >= 0 ? s->slot_idx : (int)getpid());
     unlink(s->term_sock_path);
+    snprintf(s->term_evt_sock_path, sizeof(s->term_evt_sock_path), "/run/win98-appliance/portal-term-evt-%d.sock",
+             s->slot_idx >= 0 ? s->slot_idx : (int)getpid());
+    unlink(s->term_evt_sock_path);
+    if (strcmp(s->app_norm, "term") == 0 || strcmp(s->app_norm, "portal-term") == 0) {
+        int efd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        if (efd >= 0) {
+            struct sockaddr_un esu;
+            memset(&esu, 0, sizeof(esu));
+            esu.sun_family = AF_UNIX;
+            snprintf(esu.sun_path, sizeof(esu.sun_path), "%.*s",
+                     (int)(sizeof(esu.sun_path) - 1), s->term_evt_sock_path);
+            if (bind(efd, (struct sockaddr *)&esu, sizeof(esu)) == 0) {
+                chmod(s->term_evt_sock_path, 0600);
+                s->term_evt_fd = efd;
+            } else {
+                close(efd);
+                s->term_evt_sock_path[0] = '\0';
+            }
+        }
+    } else {
+        s->term_evt_sock_path[0] = '\0';
+    }
 
     unlink(s->broker_sock_path);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -6013,6 +6045,43 @@ static void send_term_ctrl_line(session_t *s, const char *line) {
         }
     }
     close(fd);
+}
+
+static void drain_term_events(session_t *s) {
+    if (!s || s->term_evt_fd < 0) return;
+    int queued = 0;
+    int have_scroll = 0;
+    portal_term_scroll_t latest_sc;
+    memset(&latest_sc, 0, sizeof(latest_sc));
+    for (int i = 0; i < 64; i++) {
+        char buf[256];
+        ssize_t n = recv(s->term_evt_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+        if (n <= 0) break;
+        buf[n] = '\0';
+        int32_t mn = 0, mx = 0, pg = 1, cur = 0;
+        int has_sel = 0;
+        if (sscanf(buf, "SCROLL\t%d\t%d\t%d\t%d", &mn, &mx, &pg, &cur) == 4) {
+            latest_sc.min_row   = mn;
+            latest_sc.max_row   = mx;
+            latest_sc.page_rows = (pg >= 1) ? pg : 1;
+            latest_sc.cur_row   = cur;
+            have_scroll = 1;
+        } else if (sscanf(buf, "CTXMENU\t%d", &has_sel) == 1) {
+            portal_term_ctxmenu_t cm;
+            memset(&cm, 0, sizeof(cm));
+            cm.has_selection = has_sel ? 1u : 0u;
+            wbuf_append_msg(&s->wb, PMSG_TERM_CTXMENU, &cm, sizeof(cm));
+            queued = 1;
+        }
+    }
+    if (have_scroll) {
+        wbuf_append_msg(&s->wb, PMSG_TERM_SCROLL, &latest_sc, sizeof(latest_sc));
+        queued = 1;
+    }
+    if (queued) {
+        s->tcp_bytes_sent += s->wb.len;
+        wbuf_flush(&s->wb, s->sock);
+    }
 }
 
 /* ============================================================================
@@ -6287,6 +6356,9 @@ static void dispatch_guest_msg(session_t *s, const portal_hdr_t *hdr, const uint
             break;
         case PTERM_SET_SCROLLBAR:
             snprintf(cmd, sizeof(cmd), "SET_SCROLLBAR\t%u\n", (unsigned)(tc->a ? 1u : 0u));
+            break;
+        case PTERM_SET_SCROLL:
+            snprintf(cmd, sizeof(cmd), "SET_SCROLL\t%d\n", (int)(int32_t)tc->color);
             break;
         default:
             break;
@@ -6599,6 +6671,8 @@ static void run_session(int client_fd, int slot) {
     s.slot_idx = slot;
     s.s3_fd = -1;
     s.s3_client_id = -1;
+    s.broker_fd = -1;
+    s.term_evt_fd = -1;
     s.shm_info.shmid = -1;
     for (int i = 0; i < MAX_APP_WINS; i++) s.wins[i].s3_slot = -1;
     for (int i = 0; i < MAX_TRACKED_WINS; i++) s.tracked[i].win_id = -1;
@@ -6936,9 +7010,9 @@ static void run_session(int client_fd, int slot) {
 
         if (XPending(s.dpy) > 0) continue;
 
-        struct pollfd pfds[4];
+        struct pollfd pfds[5];
         int npfds = 2;
-        int s3_pfd_idx = -1, brk_pfd_idx = -1;
+        int s3_pfd_idx = -1, brk_pfd_idx = -1, tevt_pfd_idx = -1;
         pfds[0].fd = s.sock; pfds[0].events = POLLIN;
         pfds[1].fd = xfd;    pfds[1].events = POLLIN;
         if (s.use_stage3 && s.s3_fd >= 0) {
@@ -6949,6 +7023,11 @@ static void run_session(int client_fd, int slot) {
         if (s.broker_fd >= 0) {
             brk_pfd_idx = npfds;
             pfds[npfds].fd = s.broker_fd; pfds[npfds].events = POLLIN;
+            npfds++;
+        }
+        if (s.term_evt_fd >= 0) {
+            tevt_pfd_idx = npfds;
+            pfds[npfds].fd = s.term_evt_fd; pfds[npfds].events = POLLIN;
             npfds++;
         }
         int wait_ms = s.use_stage3 ? (wm_any_configure_in_flight(&s) ? 16 : 50) : 16;
@@ -7009,6 +7088,9 @@ static void run_session(int client_fd, int slot) {
                 close(bcfd);
             }
         }
+        if (tevt_pfd_idx >= 0 && (pfds[tevt_pfd_idx].revents & POLLIN)) {
+            drain_term_events(&s);
+        }
     }
 
 cleanup:
@@ -7041,9 +7123,14 @@ cleanup:
         close(s.broker_fd);
         s.broker_fd = -1;
     }
+    if (s.term_evt_fd >= 0) {
+        close(s.term_evt_fd);
+        s.term_evt_fd = -1;
+    }
     if (s.broker_sock_path[0]) unlink(s.broker_sock_path);
     if (s.broker_info_path[0]) unlink(s.broker_info_path);
     if (s.term_sock_path[0]) unlink(s.term_sock_path);
+    if (s.term_evt_sock_path[0]) unlink(s.term_evt_sock_path);
     free(s.dnd_uri_list);
     session_destroy_shm(&s);
     free(s.prev_fb);

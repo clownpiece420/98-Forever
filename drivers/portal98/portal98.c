@@ -137,6 +137,8 @@ typedef struct viogpu_portal_shm {
 #define WM_APP_CLIP_UTF8    (WM_APP + 22)
 #define WM_APP_SLOT_READY   (WM_APP + 23)
 #define WM_APP_TERM_STATE   (WM_APP + 24)
+#define WM_APP_TERM_SCROLL  (WM_APP + 25)
+#define WM_APP_TERM_CTXMENU (WM_APP + 26)
 
 /* Native Win32 Terminal Menu Bar Command IDs (when hosting Linux Terminal) */
 #define IDM_TERM_NEW_WIN    4001
@@ -486,6 +488,7 @@ typedef struct portal_win {
     int             in_nc_drag;
     int             in_size_move;   /* Active Win98 modal move/resize loop */
     int             in_menu_loop;   /* Active Win98 system menu loop (Alt+Space) */
+    int             in_vscroll_drag;/* Active Win32 WS_VSCROLL thumb drag */
 
     uint32_t        stage3_slot;    /* 0..STAGE3_MAX_SLOTS-1, or 0xFFFFu if unbound */
     uint32_t        stage3_epoch;   /* host-assigned monotonic epoch token (IVSHMEM v2) */
@@ -639,6 +642,8 @@ static int              g_cb_dirty       = 0;
 static portal_term_state_t g_term_state = {
     0u, 11u, 2u, 1u, 1u, 0u, 0u, 0x00C0C0C0u, 0x00000000u, "DejaVu Sans Mono"
 };
+static portal_term_scroll_t g_term_scroll = { 0, 27, 28, 0 };
+static int32_t              g_last_term_scroll_sent = -2147483647;
 static COLORREF            g_term_custom_pal[16] = {
     RGB(0,0,0), RGB(192,192,192), RGB(0,16,0), RGB(51,255,51),
     RGB(20,10,0), RGB(255,176,0), RGB(0,0,128), RGB(232,232,232),
@@ -711,6 +716,7 @@ static void drain_app_msgs(HWND h) {
         case WM_APP_SIZE_HINTS:
         case WM_APP_INPUT_SHAPE:
         case WM_APP_TERM_STATE:
+        case WM_APP_TERM_SCROLL:
             if (m.lParam) HeapFree(GetProcessHeap(), 0, (void *)m.lParam);
             break;
         default:
@@ -1536,6 +1542,7 @@ static void save_window_geometry(portal_win_t *pw) {
         DWORD exs = (DWORD)GetWindowLongA(pw->hwnd, GWL_EXSTYLE);
         RECT adj = { 0, 0, 0, 0 };
         if (AdjustWindowRectEx(&adj, st, GetMenu(pw->hwnd) != NULL, exs)) {
+            if (st & WS_VSCROLL) adj.right += GetSystemMetrics(SM_CXVSCROLL);
             rw -= (adj.right - adj.left);
             rh -= (adj.bottom - adj.top);
         }
@@ -2354,6 +2361,25 @@ static DWORD WINAPI net_thread_proc(LPVOID param) {
                 break;
             }
 
+            case PMSG_TERM_SCROLL: {
+                if (hdr.len >= sizeof(portal_term_scroll_t)) {
+                    portal_term_scroll_t *sc = (portal_term_scroll_t *)HeapAlloc(GetProcessHeap(), 0, sizeof(*sc));
+                    if (sc) {
+                        m_memcpy(sc, rx_ptr, sizeof(*sc));
+                        post_app_ptr(WM_APP_TERM_SCROLL, 0, sc);
+                    }
+                }
+                break;
+            }
+
+            case PMSG_TERM_CTXMENU: {
+                if (hdr.len >= sizeof(portal_term_ctxmenu_t) && g_hwnd) {
+                    const portal_term_ctxmenu_t *cm = (const portal_term_ctxmenu_t *)rx_ptr;
+                    PostMessageA(g_hwnd, WM_APP_TERM_CTXMENU, (WPARAM)(cm->has_selection ? 1u : 0u), 0);
+                }
+                break;
+            }
+
             default:
                 break;
             }
@@ -2437,6 +2463,7 @@ static void get_nc_overhead(const portal_win_t *pw, int *out_w, int *out_h) {
     DWORD exs = (DWORD)GetWindowLongA(pw->hwnd, GWL_EXSTYLE);
     RECT adj = { 0, 0, 0, 0 };
     if (AdjustWindowRectEx(&adj, st, GetMenu(pw->hwnd) != NULL, exs)) {
+        if (st & WS_VSCROLL) adj.right += GetSystemMetrics(SM_CXVSCROLL);
         *out_w = (int)(adj.right - adj.left);
         *out_h = (int)(adj.bottom - adj.top);
     }
@@ -3082,6 +3109,7 @@ static void apply_csd_mode(portal_win_t *pw, int enable, int self_mr, uint16_t m
         SetWindowLongA(hwnd, GWL_STYLE, style);
         RECT wr = { 0, 0, (LONG)pw->want_w, (LONG)pw->want_h };
         AdjustWindowRectEx(&wr, (DWORD)(style & ~WS_MAXIMIZE), GetMenu(hwnd) != NULL, (DWORD)GetWindowLongA(hwnd, GWL_EXSTYLE));
+        if ((style & WS_VSCROLL) != 0) wr.right += GetSystemMetrics(SM_CXVSCROLL);
         SetWindowPos(hwnd, NULL, cur_rc.left, cur_rc.top,
                      wr.right - wr.left, wr.bottom - wr.top,
                      SWP_NOZORDER | SWP_FRAMECHANGED | swp_show);
@@ -3387,6 +3415,35 @@ static void sync_term_menu_checks(HMENU hm) {
                   MF_BYCOMMAND | (g_term_state.cursor_blink ? MF_CHECKED : MF_UNCHECKED));
 }
 
+static void apply_term_scroll_to_hwnd(portal_win_t *pw) {
+    if (!pw || !pw->hwnd || pw->is_transient || !is_term_app() || pw->in_vscroll_drag) return;
+    if ((GetWindowLongA(pw->hwnd, GWL_STYLE) & WS_VSCROLL) == 0) return;
+    SCROLLINFO si;
+    m_memset(&si, 0, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask  = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL;
+    si.nMin   = g_term_scroll.min_row;
+    si.nMax   = (g_term_scroll.max_row > g_term_scroll.min_row) ? g_term_scroll.max_row : g_term_scroll.min_row;
+    si.nPage  = (g_term_scroll.page_rows >= 1) ? (UINT)g_term_scroll.page_rows : 1u;
+    si.nPos   = g_term_scroll.cur_row;
+    SetScrollInfo(pw->hwnd, SB_VERT, &si, TRUE);
+}
+
+static void sync_all_term_scrollbars(void) {
+    uint16_t i;
+    if (!is_term_app()) return;
+    for (i = 0; i < MAX_PORTAL_WINS; i++) {
+        if (g_wins[i].in_use && g_wins[i].hwnd && !g_wins[i].is_transient && !g_wins[i].is_popup) {
+            int want = g_term_state.show_scrollbar ? 1 : 0;
+            int has  = ((GetWindowLongA(g_wins[i].hwnd, GWL_STYLE) & WS_VSCROLL) != 0) ? 1 : 0;
+            if (want != has) {
+                ShowScrollBar(g_wins[i].hwnd, SB_VERT, want ? TRUE : FALSE);
+            }
+            if (want) apply_term_scroll_to_hwnd(&g_wins[i]);
+        }
+    }
+}
+
 static void sync_all_term_menus(void) {
     uint16_t i;
     for (i = 0; i < MAX_PORTAL_WINS; i++) {
@@ -3552,6 +3609,7 @@ static void handle_term_command(HWND hwnd, WORD id) {
     if (id == IDM_TERM_SCROLLBAR) {
         g_term_state.show_scrollbar = g_term_state.show_scrollbar ? 0u : 1u;
         sync_all_term_menus();
+        sync_all_term_scrollbars();
         send_term_cmd(PTERM_SET_SCROLLBAR, g_term_state.show_scrollbar, 0, 0, NULL);
         return;
     }
@@ -3638,11 +3696,12 @@ static void handle_term_command(HWND hwnd, WORD id) {
         MessageBoxA(
             hwnd,
             "98-Forever Linux Host Terminal\r\n\r\n"
-            "Native Windows 98 SE Win32 chrome & menu bar\r\n"
+            "Native Windows 98 SE Win32 chrome, menu bar & scrollbar\r\n"
             "wrapping Debian 13 libvte-2.91 (UTF-8 / 256-color / TrueColor).\r\n\r\n"
             "Shortcuts:\r\n"
             "  Ctrl+Shift+C / V  - Copy / Paste\r\n"
             "  Ctrl++ / - / 0    - Zoom In / Out / Reset\r\n"
+            "  Right-Click       - Copy / Paste / Clear (Shift+Right-Click in TUIs)\r\n"
             "  Settings menu     - Live Font, Color Scheme & Cursor",
             "About Linux Terminal",
             MB_OK | MB_ICONINFORMATION
@@ -3653,6 +3712,83 @@ static void handle_term_command(HWND hwnd, WORD id) {
         }
         return;
     }
+}
+
+static void handle_term_vscroll(HWND hwnd, portal_win_t *pw, WPARAM wp) {
+    if (!pw || !is_term_app()) return;
+    SCROLLINFO si;
+    m_memset(&si, 0, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask  = SIF_ALL;
+    if (!GetScrollInfo(hwnd, SB_VERT, &si)) return;
+
+    int page    = (si.nPage >= 1u) ? (int)si.nPage : 1;
+    int max_pos = si.nMax - (page - 1);
+    if (max_pos < si.nMin) max_pos = si.nMin;
+    int npos = si.nPos;
+    WORD code = LOWORD(wp);
+
+    switch (code) {
+    case SB_LINEUP:        npos -= 1; break;
+    case SB_LINEDOWN:      npos += 1; break;
+    case SB_PAGEUP:        npos -= (page > 1 ? page - 1 : 1); break;
+    case SB_PAGEDOWN:      npos += (page > 1 ? page - 1 : 1); break;
+    case SB_TOP:           npos = si.nMin; break;
+    case SB_BOTTOM:        npos = max_pos; break;
+    case SB_THUMBTRACK:    pw->in_vscroll_drag = 1; npos = si.nTrackPos; break;
+    case SB_THUMBPOSITION: pw->in_vscroll_drag = 0; npos = si.nTrackPos; break;
+    case SB_ENDSCROLL:
+        pw->in_vscroll_drag = 0;
+        apply_term_scroll_to_hwnd(pw);
+        return;
+    default:
+        return;
+    }
+
+    if (npos < si.nMin) npos = si.nMin;
+    if (npos > max_pos) npos = max_pos;
+
+    si.fMask = SIF_POS;
+    si.nPos  = npos;
+    SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+    g_term_scroll.cur_row = (int32_t)npos;
+
+    if (npos != g_last_term_scroll_sent || code == SB_THUMBPOSITION) {
+        g_last_term_scroll_sent = (int32_t)npos;
+        send_term_cmd(PTERM_SET_SCROLL, 0, 0, (uint32_t)(int32_t)npos, NULL);
+    }
+}
+
+static void show_term_context_menu(int has_sel) {
+    portal_win_t *tw = NULL;
+    HWND fg = GetForegroundWindow();
+    uint16_t start = g_uniform_wins ? 1u : 0u;
+    for (uint16_t i = start; i < MAX_PORTAL_WINS; i++) {
+        if (g_wins[i].in_use && g_wins[i].hwnd && !g_wins[i].is_transient && !g_wins[i].is_popup) {
+            if (g_wins[i].hwnd == fg) { tw = &g_wins[i]; break; }
+            if (!tw && IsWindowVisible(g_wins[i].hwnd)) tw = &g_wins[i];
+        }
+    }
+    if (!tw || !tw->hwnd) return;
+
+    HMENU hpop = CreatePopupMenu();
+    if (!hpop) return;
+    AppendMenuA(hpop, MF_STRING | (has_sel ? 0u : MF_GRAYED), IDM_TERM_COPY, "&Copy\tCtrl+Shift+C");
+    AppendMenuA(hpop, MF_STRING, IDM_TERM_PASTE, "&Paste\tCtrl+Shift+V");
+    AppendMenuA(hpop, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(hpop, MF_STRING, IDM_TERM_CLEAR, "Clear &Scrollback");
+    AppendMenuA(hpop, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(hpop, MF_STRING, IDM_TERM_NEW_WIN, "&New Window");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(tw->hwnd);
+    tw->in_menu_loop = 1;
+    refresh_all_shm_rects();
+    TrackPopupMenu(hpop, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, tw->hwnd, NULL);
+    DestroyMenu(hpop);
+    tw->in_menu_loop = 0;
+    refresh_all_shm_rects();
 }
 
 static void handle_subwin_open(const portal_subwin_open_t *sw) {
@@ -3838,9 +3974,11 @@ static void handle_subwin_open(const portal_subwin_open_t *sw) {
         if (pw->clickthrough) exstyle |= WS_EX_TRANSPARENT;
         if (!pw->is_transient && is_term_app()) {
             hmenu = build_term_menu();
+            if (g_term_state.show_scrollbar) style |= WS_VSCROLL;
         }
         RECT adj = { 0, 0, ww, wh };
         AdjustWindowRectEx(&adj, style, hmenu != NULL, exstyle);
+        if (style & WS_VSCROLL) adj.right += GetSystemMetrics(SM_CXVSCROLL);
         if (!used_saved_xy) {
             wx += adj.left;
             wy += adj.top;
@@ -3866,6 +4004,9 @@ static void handle_subwin_open(const portal_subwin_open_t *sw) {
     }
     pw->hwnd = h;
     SetWindowLongA(h, GWL_USERDATA, (LONG)(uintptr_t)pw);
+    if ((style & WS_VSCROLL) && is_term_app()) {
+        apply_term_scroll_to_hwnd(pw);
+    }
 
     int show_cmd = (pw->is_popup || pw->clickthrough)
                        ? SW_SHOWNOACTIVATE
@@ -4448,6 +4589,7 @@ static LRESULT CALLBACK portal_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                         DWORD exs = (DWORD)GetWindowLongA(tw->hwnd, GWL_EXSTYLE);
                         RECT adj = { 0, 0, ww, wh };
                         AdjustWindowRectEx(&adj, st, GetMenu(tw->hwnd) != NULL, exs);
+                        if (st & WS_VSCROLL) adj.right += GetSystemMetrics(SM_CXVSCROLL);
                         wx += adj.left; wy += adj.top;
                         ww = adj.right - adj.left; wh = adj.bottom - adj.top;
                     }
@@ -5212,9 +5354,49 @@ static LRESULT CALLBACK portal_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             g_term_state.font_name[sizeof(g_term_state.font_name) - 1u] = '\0';
             HeapFree(GetProcessHeap(), 0, ts);
             sync_all_term_menus();
+            sync_all_term_scrollbars();
         }
         return 0;
     }
+
+    case WM_APP_TERM_SCROLL: {
+        portal_term_scroll_t *sc = (portal_term_scroll_t *)lp;
+        if (sc) {
+            m_memcpy(&g_term_scroll, sc, sizeof(g_term_scroll));
+            HeapFree(GetProcessHeap(), 0, sc);
+            uint16_t start = g_uniform_wins ? 1u : 0u;
+            for (uint16_t i = start; i < MAX_PORTAL_WINS; i++) {
+                if (g_wins[i].in_use && g_wins[i].hwnd && !g_wins[i].is_transient) {
+                    apply_term_scroll_to_hwnd(&g_wins[i]);
+                }
+            }
+        }
+        return 0;
+    }
+
+    case WM_APP_TERM_CTXMENU:
+        show_term_context_menu(wp ? 1 : 0);
+        return 0;
+
+    case WM_NCLBUTTONDOWN:
+        if (wp == HTVSCROLL && is_term_app()) {
+            pw->in_menu_loop = 1;
+            refresh_all_shm_rects();
+            LRESULT lr = DefWindowProcA(hwnd, msg, wp, lp);
+            pw->in_menu_loop = 0;
+            pw->in_vscroll_drag = 0;
+            refresh_all_shm_rects();
+            apply_term_scroll_to_hwnd(pw);
+            return lr;
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp);
+
+    case WM_VSCROLL:
+        if (is_term_app()) {
+            handle_term_vscroll(hwnd, pw, wp);
+            return 0;
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp);
 
     case WM_COMMAND: {
         WORD cmd_id = LOWORD(wp);
