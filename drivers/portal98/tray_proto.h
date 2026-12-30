@@ -18,6 +18,7 @@
 #define TRAY_MAGIC          0x59415254u  /* 'TRAY' */
 #define TRAY_DEFAULT_PORT   9900u
 #define TRAY_MAX_PAYLOAD    65536u
+#define TRAY_MAX_CLIP_BYTES (8u * 1024u * 1024u) /* Up to 8 MB for TMSG_CLIP_IMG (#50) */
 
 /* Well-known host icon IDs (Linux SNI / XEmbed icons start at 100+) */
 #define TRAY_ID_HOST_NET    1u
@@ -43,6 +44,8 @@
 #define TMSG_SYSMON_DATA    6u
 #define TMSG_ACTION_RESULT  7u
 #define TMSG_OPEN_DIALOG    8u   /* Host asks tray98 to open Wi-Fi or SysMon dialog */
+#define TMSG_CLIP_IMG       9u   /* Host pushes composited screenshot BGR24 -> Win98 CF_DIB (#50) */
+#define TMSG_GET_FG_RECT    10u  /* Host queries active Win98 window rect + fullscreen state (#50) */
 
 /* Message types: Win98 -> Host */
 #define TMSG_HELLO          100u
@@ -51,6 +54,7 @@
 #define TMSG_NOTIFY_CLICK   103u
 #define TMSG_WIFI_REQ       104u
 #define TMSG_SYSMON_REQ     105u
+#define TMSG_FG_RECT        106u /* Win98 replies with GetForegroundWindow rect + fullscreen flag */
 
 /* Click button codes */
 #define TCLICK_LEFT         0u
@@ -253,6 +257,28 @@ typedef struct tray_sysmon_req {
     uint8_t  pad[3];
     uint32_t target_pid;      /* or slot_id for TSYSMON_FOCUS_SLOT */
 } tray_sysmon_req_t;
+
+typedef struct tray_clip_img {
+    uint16_t width;
+    uint16_t height;
+    uint32_t reserved;
+    /* Followed by width * height * 3 tightly packed top-down BGR24 bytes */
+} tray_clip_img_t;
+
+typedef struct tray_fg_rect_req {
+    uint32_t req_id;
+} tray_fg_rect_req_t;
+
+typedef struct tray_fg_rect_resp {
+    uint32_t req_id;
+    int16_t  left;
+    int16_t  top;
+    int16_t  right;
+    int16_t  bottom;
+    uint8_t  valid;           /* 1 = valid non-desktop foreground window */
+    uint8_t  is_fullscreen;   /* 1 = exclusive fullscreen window covering entire screen */
+    uint16_t pad;
+} tray_fg_rect_resp_t;
 
 #pragma pack(pop)
 

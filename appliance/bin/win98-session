@@ -99,7 +99,8 @@ COMPOSITOR_CTRL_SOCK="${RUN_DIR}/compositor-ctrl.sock"
 if [[ "${WIN98_DRY_RUN}" != "1" ]]; then
 mkdir -p "${WIN98_SHARED_DIR}/Downloads" \
          "${WIN98_DATA_DIR}/Downloads" "${WIN98_DATA_DIR}/Documents" \
-         "${WIN98_DATA_DIR}/Pictures" "${WIN98_DATA_DIR}/Desktop" \
+         "${WIN98_DATA_DIR}/Pictures" "${WIN98_DATA_DIR}/Pictures/Screenshots" \
+         "${WIN98_DATA_DIR}/Desktop" \
          "${WIN98_LOG_DIR}" "${RUN_DIR}" 2>/dev/null || true
 
 # Configure unified Linux portal-open handler + Windows 98 (C:) file-dialog pins (#25/#39)

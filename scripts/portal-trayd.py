@@ -28,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 # =============================================================================
 # Protocol Constants (must match drivers/portal98/tray_proto.h bit-for-bit!)
@@ -60,6 +61,8 @@ TMSG_WIFI_STATE = 5
 TMSG_SYSMON_DATA = 6
 TMSG_ACTION_RESULT = 7
 TMSG_OPEN_DIALOG = 8
+TMSG_CLIP_IMG = 9
+TMSG_GET_FG_RECT = 10
 
 TMSG_HELLO = 100
 TMSG_ICON_CLICK = 101
@@ -67,6 +70,7 @@ TMSG_MENU_SELECT = 102
 TMSG_NOTIFY_CLICK = 103
 TMSG_WIFI_REQ = 104
 TMSG_SYSMON_REQ = 105
+TMSG_FG_RECT = 106
 
 TCLICK_LEFT = 0
 TCLICK_RIGHT = 1
@@ -476,6 +480,78 @@ SVG_NOTIFY_BELL = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"
   <path d="M32 14 C23 14 18 21 18 30 L18 41 L13 46 L51 46 L46 41 L46 30 C46 21 41 14 32 14 Z" fill="#ffd24c" stroke="#7a5200" stroke-width="2.5"/>
   <circle cx="32" cy="51" r="4.5" fill="#ffd24c" stroke="#7a5200" stroke-width="2"/>
 </svg>"""
+
+SVG_CAMERA = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="4" y="4" width="56" height="56" rx="10" fill="#1b6f5c" stroke="#0d3b30" stroke-width="3"/>
+  <path d="M12 22 L21 22 L25 16 L39 16 L43 22 L52 22 L52 48 L12 48 Z" fill="#e6edf3" stroke="#1f2933" stroke-width="2.5" stroke-linejoin="round"/>
+  <circle cx="32" cy="35" r="9.5" fill="#2563eb" stroke="#1f2933" stroke-width="2.5"/>
+  <circle cx="32" cy="35" r="4.5" fill="#93c5fd"/>
+  <circle cx="45" cy="27" r="2.2" fill="#ef4444"/>
+</svg>"""
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def write_rgb24_png(path: str, w: int, h: int, rgb: bytes | bytearray | memoryview) -> None:
+    stride = w * 3
+    mv = memoryview(rgb)
+    scanlines = bytearray((stride + 1) * h)
+    dst_stride = stride + 1
+    for y in range(h):
+        o = y * dst_stride
+        scanlines[o] = 0
+        scanlines[o + 1 : o + dst_stride] = mv[y * stride : (y + 1) * stride]
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    idat = zlib.compress(scanlines, level=1)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(_png_chunk(b"IHDR", ihdr))
+        f.write(_png_chunk(b"IDAT", idat))
+        f.write(_png_chunk(b"IEND", b""))
+    os.replace(tmp_path, path)
+
+
+def crop_rgb24(rgb: bytes | bytearray, w: int, h: int,
+               x0: int, y0: int, x1: int, y1: int) -> tuple[int, int, bytearray]:
+    x0 = max(0, min(w - 1, x0))
+    y0 = max(0, min(h - 1, y0))
+    x1 = max(x0 + 1, min(w, x1))
+    y1 = max(y0 + 1, min(h, y1))
+    cw = x1 - x0
+    ch = y1 - y0
+    if x0 == 0 and y0 == 0 and cw == w and ch == h:
+        return w, h, bytearray(rgb)
+    out = bytearray(cw * ch * 3)
+    mv = memoryview(rgb)
+    s_stride = w * 3
+    d_stride = cw * 3
+    xoff = x0 * 3
+    for y in range(ch):
+        so = (y0 + y) * s_stride + xoff
+        do = y * d_stride
+        out[do : do + d_stride] = mv[so : so + d_stride]
+    return cw, ch, out
+
+
+def downscale_bgr24_half(w: int, h: int, bgr: bytearray) -> tuple[int, int, bytearray]:
+    nw = max(1, w // 2)
+    nh = max(1, h // 2)
+    out = bytearray(nw * nh * 3)
+    s_stride = w * 3
+    d_stride = nw * 3
+    mv = memoryview(bgr)
+    for y in range(nh):
+        row = mv[(y * 2) * s_stride : (y * 2) * s_stride + nw * 6]
+        do = y * d_stride
+        out[do + 0 : do + d_stride : 3] = row[0::6]
+        out[do + 1 : do + d_stride : 3] = row[1::6]
+        out[do + 2 : do + d_stride : 3] = row[2::6]
+    return nw, nh, out
 
 
 # =============================================================================
@@ -1705,9 +1781,16 @@ class PortalTrayDaemon:
         self.sni_items: dict[str, dict] = {}  # key="bus_name|obj_path" -> info
         self.next_linux_id = TRAY_ID_LINUX_BASE
 
-        # Notification click routing: nid -> app_name
+        # Notification click routing: nid -> app_name (and optional Win98 folder/file path)
         self.notif_seq = 1
         self.notif_apps: dict[int, str] = {}
+        self.notif_open_paths: dict[int, str] = {}
+        self.client_proto_ver = 1
+
+        # Foreground window rect RPC waiters (TMSG_GET_FG_RECT -> TMSG_FG_RECT)
+        self.fg_lock = threading.Lock()
+        self.fg_seq = 1
+        self.fg_waiters: dict[int, tuple[threading.Event, dict]] = {}
 
         # Active host menus (icon_id -> {menu_item_id: (action_type, arg)})
         self.host_menu_actions: dict[int, dict[int, tuple]] = {}
@@ -2446,9 +2529,13 @@ class PortalTrayDaemon:
             threading.Thread(target=self.handle_menu_select, args=(icon_id, item_id), daemon=True).start()
         elif mtype == TMSG_NOTIFY_CLICK and len(payload) >= 8:
             nid, action = struct.unpack("<IB", payload[:5])
+            open_path = self.notif_open_paths.pop(nid, "")
             app = self.notif_apps.get(nid, "")
-            if action == 0 and app:
-                self.raise_portal_for_app(app)
+            if action == 0:
+                if open_path:
+                    send_unix_cmd(BRIDGE_SOCK, f"SHELL_EXEC EXPLORER.EXE\t{open_path}\t\n")
+                elif app:
+                    self.raise_portal_for_app(app)
             if self.dbus_conn:
                 reason = 2 if action == 1 else 2
                 args = gv_tuple([GLIB.g_variant_new_uint32(nid), GLIB.g_variant_new_uint32(reason)])
@@ -2456,6 +2543,17 @@ class PortalTrayDaemon:
                     self.dbus_conn, None, b"/org/freedesktop/Notifications",
                     b"org.freedesktop.Notifications", b"NotificationClosed", args, None
                 )
+        elif mtype == TMSG_FG_RECT and len(payload) >= 16:
+            rid, left, top, right, bottom, valid, is_fs, _ = struct.unpack("<IhhhhBBH", payload[:16])
+            with self.fg_lock:
+                waiter = self.fg_waiters.get(rid)
+            if waiter is not None:
+                ev, res = waiter
+                res.update({
+                    "left": left, "top": top, "right": right, "bottom": bottom,
+                    "valid": bool(valid), "is_fullscreen": bool(is_fs),
+                })
+                ev.set()
         elif mtype == TMSG_WIFI_REQ and len(payload) >= 196:
             op = payload[0]
             ssid = payload[4:68].split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
@@ -2546,6 +2644,118 @@ class PortalTrayDaemon:
                             pass
                         self.client_sock = None
 
+    def query_win98_fg_rect(self, timeout: float = 0.4) -> dict | None:
+        with self.conn_lock:
+            if not self.client_sock or self.client_proto_ver < 3:
+                return None
+        ev = threading.Event()
+        res: dict = {}
+        with self.fg_lock:
+            rid = self.fg_seq
+            self.fg_seq = (self.fg_seq + 1) & 0xFFFFFFFF
+            if self.fg_seq == 0:
+                self.fg_seq = 1
+            self.fg_waiters[rid] = (ev, res)
+        try:
+            self.send_msg(TMSG_GET_FG_RECT, struct.pack("<I", rid))
+            if ev.wait(timeout):
+                return res
+            return None
+        finally:
+            with self.fg_lock:
+                self.fg_waiters.pop(rid, None)
+
+    def handle_screenshot_capture(self, mode: int, cx: int, cy: int, cw: int, ch: int, raw_path: str) -> None:
+        try:
+            with open(raw_path, "rb") as f:
+                hdr = f.read(16)
+                if len(hdr) != 16:
+                    return
+                magic, w, h, _ = struct.unpack("<4sIII", hdr)
+                if magic != b"SH98" or w < 1 or h < 1 or w > 4096 or h > 4096:
+                    return
+                need = w * h * 3
+                rgb = f.read(need)
+                if len(rgb) != need:
+                    return
+        except OSError as e:
+            sys.stderr.write(f"[portal-trayd] Screenshot read failed ({raw_path}): {e}\n")
+            sys.stderr.flush()
+            return
+        finally:
+            try:
+                os.unlink(raw_path)
+            except OSError:
+                pass
+
+        fg_info = self.query_win98_fg_rect(0.4)
+        is_fs = bool(fg_info and fg_info.get("is_fullscreen"))
+
+        # Alt+PrintScreen (mode == 2): crop to active Stage-3 CSD window or Win98 foreground window
+        out_w, out_h, out_rgb = w, h, bytearray(rgb)
+        kind_label = "Screenshot"
+        if mode == 2:
+            if cw > 0 and ch > 0:
+                out_w, out_h, out_rgb = crop_rgb24(out_rgb, w, h, cx, cy, cx + cw, cy + ch)
+                kind_label = "Window Screenshot"
+            elif fg_info and fg_info.get("valid") and not is_fs:
+                fx0 = int(fg_info["left"])
+                fy0 = int(fg_info["top"])
+                fx1 = int(fg_info["right"])
+                fy1 = int(fg_info["bottom"])
+                if fx1 - fx0 >= 16 and fy1 - fy0 >= 16:
+                    out_w, out_h, out_rgb = crop_rgb24(out_rgb, w, h, fx0, fy0, fx1, fy1)
+                    kind_label = "Window Screenshot"
+
+        # Save lossless PNG to ~/Pictures/Screenshots (L:\Pictures\Screenshots in Win98!)
+        data_dir = os.environ.get("WIN98_DATA_DIR") or os.path.expanduser("~")
+        shots_dir = os.path.join(data_dir, "Pictures", "Screenshots")
+        os.makedirs(shots_dir, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        fname = f"Screenshot_{stamp}.png"
+        png_path = os.path.join(shots_dir, fname)
+        suffix = 1
+        while os.path.exists(png_path) and suffix < 100:
+            fname = f"Screenshot_{stamp}_{suffix}.png"
+            png_path = os.path.join(shots_dir, fname)
+            suffix += 1
+        try:
+            write_rgb24_png(png_path, out_w, out_h, out_rgb)
+        except OSError as e:
+            sys.stderr.write(f"[portal-trayd] Screenshot PNG write failed ({png_path}): {e}\n")
+            sys.stderr.flush()
+            return
+
+        # Push 24-bit BGR -> Win98 CF_DIB clipboard (auto-mirrors to Linux X11 when Portal app open!)
+        clip_ok = False
+        with self.conn_lock:
+            can_clip = bool(self.client_sock and self.client_proto_ver >= 3)
+        if can_clip:
+            bgr = bytearray(out_rgb)
+            bgr[0::3], bgr[2::3] = bgr[2::3], bgr[0::3]
+            cw_c, ch_c = out_w, out_h
+            while cw_c > 2048 or ch_c > 2048 or (cw_c * ch_c * 3) > 7500000:
+                cw_c, ch_c, bgr = downscale_bgr24_half(cw_c, ch_c, bgr)
+            clip_payload = struct.pack("<HHI", cw_c, ch_c, 0) + bytes(bgr)
+            self.send_msg(TMSG_CLIP_IMG, clip_payload)
+            clip_ok = True
+
+        sys.stderr.write(
+            f"[portal-trayd] Saved {kind_label} {out_w}x{out_h} -> {png_path} "
+            f"(clipboard={'yes' if clip_ok else 'no'}, fs={'yes' if is_fs else 'no'})\n"
+        )
+        sys.stderr.flush()
+
+        # Show non-activating Win98 toast on desktop/windowed mode (skip over exclusive fullscreen 3D games)
+        if not is_fs:
+            cam_icon = self.renderer.render_svg(SVG_CAMERA, 32)
+            body = f"L:\\Pictures\\Screenshots\\{fname} ({out_w}x{out_h})"
+            title = f"{kind_label} copied to clipboard" if clip_ok else f"{kind_label} saved"
+            nid = self.send_notify("Screenshots", title, body, bgra32=cam_icon, timeout_ms=4500)
+            self.notif_open_paths[nid] = "L:\\Pictures\\Screenshots"
+            if len(self.notif_open_paths) > 32:
+                self.notif_open_paths.pop(next(iter(self.notif_open_paths)))
+
     def ctrl_sock_loop(self) -> None:
         try:
             os.unlink(CTRL_SOCK)
@@ -2584,6 +2794,28 @@ class PortalTrayDaemon:
                         self.send_sysmon_data()
                         self.send_open_dialog(TDLG_SYSMON)
                         c.sendall(b"OK\n")
+                    elif line.startswith("SCREENSHOT "):
+                        parts = line.split(None, 6)
+                        if len(parts) == 7:
+                            try:
+                                mode = int(parts[1])
+                                cx, cy, cw, ch = int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5])
+                                raw_path = parts[6]
+                            except ValueError:
+                                mode = 0
+                                raw_path = ""
+                            if (mode in (1, 2) and raw_path.startswith("/dev/shm/win98-shot-")
+                                    and ".." not in raw_path and os.path.isfile(raw_path)):
+                                threading.Thread(
+                                    target=self.handle_screenshot_capture,
+                                    args=(mode, cx, cy, cw, ch, raw_path),
+                                    daemon=True,
+                                ).start()
+                                c.sendall(b"OK\n")
+                            else:
+                                c.sendall(b"ERR invalid_args\n")
+                        else:
+                            c.sendall(b"ERR usage\n")
                     else:
                         c.sendall(b"ERR unknown\n")
             except OSError:

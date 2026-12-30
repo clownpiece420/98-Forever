@@ -699,6 +699,10 @@ typedef struct compositor {
     uint64_t        monitor_period_us;    /* Active physical monitor refresh period (Guarded by c->lock) */
     uint64_t        last_w98_upd_ms;      /* Last UpdateDMABUF timestamp (Guarded by c->lock) */
     bool            dump_native_req;      /* SIGUSR1: dump true native guest-res composited FBO to /tmp/win98-native-shot.ppm */
+    uint8_t         shot_req_mode;        /* PrintScreen (#50): 0=none, 1=full screen, 2=active window (Alt+PrintScreen) */
+    int             shot_crop_x, shot_crop_y, shot_crop_w, shot_crop_h; /* Guarded by c->lock */
+    uint64_t        last_shot_ms;         /* Main Thread only: 250 ms PrintScreen debounce */
+    uint32_t        shot_seq;             /* Render Thread only: unique /dev/shm shot sequence */
     uint64_t        last_slot_commit_ms;  /* Last Stage-3 portal commit timestamp (Guarded by c->lock) */
     uint64_t        last_swap_ms;         /* Last eglSwapBuffers completion timestamp (Guarded by c->lock) */
     int             draw_done_efd;        /* Wakes Main ONLY when win98_update_reply_ready is set */
@@ -2785,6 +2789,109 @@ static void win98_snapshot_shadow_rt(compositor_t *c, bool rebind_src,
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 }
 
+typedef struct shot_job {
+    uint8_t *rgba;      /* Bottom-up GL_RGBA pixels (gw * gh * 4), owned by worker */
+    uint32_t gw, gh;
+    uint8_t  mode;      /* 1 = full screen, 2 = active window */
+    int      cx, cy, cw, ch;
+    uint32_t seq;
+} shot_job_t;
+
+static void *shot_worker_fn(void *arg) {
+    shot_job_t *job = (shot_job_t *)arg;
+    if (!job || !job->rgba || job->gw == 0u || job->gh == 0u) {
+        if (job) { free(job->rgba); free(job); }
+        return NULL;
+    }
+    const uint32_t gw = job->gw, gh = job->gh;
+    const size_t npx = (size_t)gw * (size_t)gh;
+    uint8_t *rgb = (uint8_t *)malloc(npx * 3u);
+    if (!rgb) {
+        free(job->rgba);
+        free(job);
+        return NULL;
+    }
+    /* Flip bottom-up GL_RGBA -> tightly packed top-down RGB24 */
+    for (uint32_t y = 0; y < gh; y++) {
+        const uint8_t *sr = job->rgba + (size_t)(gh - 1u - y) * (size_t)gw * 4u;
+        uint8_t *dr = rgb + (size_t)y * (size_t)gw * 3u;
+        for (uint32_t x = 0; x < gw; x++) {
+            dr[x * 3u + 0u] = sr[x * 4u + 0u];
+            dr[x * 3u + 1u] = sr[x * 4u + 1u];
+            dr[x * 3u + 2u] = sr[x * 4u + 2u];
+        }
+    }
+    free(job->rgba);
+    job->rgba = NULL;
+
+    char raw_path[128];
+    snprintf(raw_path, sizeof(raw_path), "/dev/shm/win98-shot-%d-%u.raw",
+             (int)getpid(), job->seq);
+    int fd = open(raw_path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+    bool wrote_ok = false;
+    if (fd >= 0) {
+        uint8_t hdr[16];
+        memcpy(hdr, "SH98", 4);
+        memcpy(hdr + 4, &gw, 4);
+        memcpy(hdr + 8, &gh, 4);
+        uint32_t m32 = (uint32_t)job->mode;
+        memcpy(hdr + 12, &m32, 4);
+        size_t total = npx * 3u;
+        if (write(fd, hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr)) {
+            size_t off = 0;
+            while (off < total) {
+                ssize_t w = write(fd, rgb + off, total - off);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (w == 0) break;
+                off += (size_t)w;
+            }
+            wrote_ok = (off == total);
+        }
+        close(fd);
+    }
+    free(rgb);
+
+    bool handed_off = false;
+    if (wrote_ok) {
+        int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sfd >= 0) {
+            struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+            setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            struct sockaddr_un su;
+            memset(&su, 0, sizeof(su));
+            su.sun_family = AF_UNIX;
+            snprintf(su.sun_path, sizeof(su.sun_path), "/run/win98-appliance/portal-tray.sock");
+            if (connect(sfd, (struct sockaddr *)&su, sizeof(su)) == 0) {
+                char cmd[256];
+                int n = snprintf(cmd, sizeof(cmd), "SCREENSHOT %u %d %d %d %d %s\n",
+                                 (unsigned)job->mode, job->cx, job->cy, job->cw, job->ch, raw_path);
+                if (n > 0 && write(sfd, cmd, (size_t)n) == n) {
+                    char resp[64];
+                    ssize_t r = read(sfd, resp, sizeof(resp) - 1u);
+                    if (r > 0) {
+                        resp[r] = '\0';
+                        if (strncmp(resp, "OK", 2) == 0) handed_off = true;
+                    }
+                }
+            }
+            close(sfd);
+        }
+    }
+    if (!handed_off) {
+        unlink(raw_path);
+        fprintf(stderr, "[win98-compositor] PrintScreen handoff failed (portal-trayd unavailable?)\n");
+    } else {
+        fprintf(stderr, "[win98-compositor] PrintScreen %ux%u (mode=%u) handed to portal-trayd\n",
+                gw, gh, (unsigned)job->mode);
+    }
+    free(job);
+    return NULL;
+}
+
 static void *render_thread_fn(void *arg) {
     compositor_t *c = (compositor_t *)arg;
 
@@ -2807,7 +2914,7 @@ static void *render_thread_fn(void *arg) {
                                   c->win98_settle_pending ||
                                   (c->pixman_rgba && (c->pixman_full_dirty || c->pixman_rect_dirty));
 
-        if (!c->render_dirty && !c->dump_native_req && !has_immediate_work) {
+        if (!c->render_dirty && !c->dump_native_req && !c->shot_req_mode && !has_immediate_work) {
             pthread_cond_wait(&c->cond, &c->lock);
             continue;
         }
@@ -2988,7 +3095,7 @@ static void *render_thread_fn(void *arg) {
                 c->win98_shadow_ready = (c->win98_is_dmabuf && c->win98_shadow_valid);
                 c->win98_update_done_seq = c->win98_update_seq;
                 (void)w98_upd_seq;
-                will_present_now = (c->render_dirty || c->dump_native_req);
+                will_present_now = (c->render_dirty || c->dump_native_req || c->shot_req_mode != 0u);
                 if (c->pending_update_inv != NULL && (pw98.valid || !will_present_now)) {
                     c->win98_update_reply_ready = true;
                     need_wake = true;
@@ -3008,7 +3115,7 @@ static void *render_thread_fn(void *arg) {
             /* Only loop back if there is nothing to present; when render_dirty is true,
              * fall straight through to Phase B/C + eglSwapBuffers so high-FPS 3D streams
              * NEVER starve monitor VSync (at most 1 shadow snapshot per monitor frame!). */
-            if (!c->render_dirty && !c->dump_native_req) {
+            if (!c->render_dirty && !c->dump_native_req && !c->shot_req_mode) {
                 continue;
             }
         }
@@ -3020,7 +3127,7 @@ static void *render_thread_fn(void *arg) {
          * locks to 29.9 FPS; Direct Flip + Option "NoFlip" "false" + __GL_MaxFramesAllowed=1
          * + eglSwapInterval(1) already paces at locked 60 FPS with 1-frame queue depth! */
         if (c->render_dirty && c->late_latch_enabled && c->vblank_synced && !c->dump_native_req &&
-            !(c->allow_tearing && c->low_latency_present) && c->vblank_last_us != 0ULL) {
+            !c->shot_req_mode && !(c->allow_tearing && c->low_latency_present) && c->vblank_last_us != 0ULL) {
             uint64_t period_us = (c->vblank_ready && c->vblank_period_us >= 2500ULL)
                                  ? c->vblank_period_us : c->monitor_period_us;
             if (period_us < 2500ULL || period_us > 50000ULL) period_us = 16667ULL;
@@ -3059,10 +3166,14 @@ static void *render_thread_fn(void *arg) {
         /* Phase C: Snapshot active Stage-3 portal slots & composite present */
         bool do_draw = c->render_dirty;
         bool do_dump = c->dump_native_req;
+        uint8_t do_shot = c->shot_req_mode;
+        int shot_cx = c->shot_crop_x, shot_cy = c->shot_crop_y;
+        int shot_cw = c->shot_crop_w, shot_ch = c->shot_crop_h;
         c->render_dirty = false;
         c->slot_dirty = false;
         c->dump_native_req = false;
-        if (do_dump) do_draw = true;
+        c->shot_req_mode = 0u;
+        if (do_dump || do_shot) do_draw = true;
 
         int win_w = c->win_w;
         int win_h = c->win_h;
@@ -3772,8 +3883,9 @@ static void *render_thread_fn(void *arg) {
             }
         }
 
-        /* Optional SIGUSR1 true native guest-resolution (e.g. 3840x2160 4K!) FBO screenshot */
-        if (do_dump && c->win98_has_frame && active_w98_tex && gw > 0 && gh > 0 && gw <= 4096 && gh <= 4096) {
+        /* Optional SIGUSR1 or PrintScreen (#50) true native guest-resolution FBO screenshot */
+        if ((do_dump || do_shot) && c->win98_has_frame && active_w98_tex &&
+            gw > 0 && gh > 0 && gw <= 4096 && gh <= 4096) {
             GLuint fbo = 0, ftex = 0;
             glGenFramebuffers(1, &fbo);
             glGenTextures(1, &ftex);
@@ -3791,65 +3903,96 @@ static void *render_thread_fn(void *arg) {
                                          draw_items, n_draw, n_tomb);
                 size_t npx = (size_t)gw * (size_t)gh;
                 uint8_t *rgba = (uint8_t *)malloc(npx * 4u);
-                uint8_t *rgb  = (uint8_t *)malloc(npx * 3u);
-                if (rgba && rgb) {
+                if (rgba) {
                     glPixelStorei(GL_PACK_ALIGNMENT, 1);
                     glReadPixels(0, 0, (GLsizei)gw, (GLsizei)gh, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-                    for (uint32_t y = 0; y < gh; y++) {
-                        const uint8_t *sr = rgba + (size_t)(gh - 1u - y) * (size_t)gw * 4u;
-                        uint8_t *dr = rgb + (size_t)y * (size_t)gw * 3u;
-                        for (uint32_t x = 0; x < gw; x++) {
-                            dr[x * 3 + 0] = sr[x * 4 + 0];
-                            dr[x * 3 + 1] = sr[x * 4 + 1];
-                            dr[x * 3 + 2] = sr[x * 4 + 2];
+                    if (do_shot) {
+                        shot_job_t *job = (shot_job_t *)calloc(1, sizeof(*job));
+                        uint8_t *shot_rgba = do_dump ? (uint8_t *)malloc(npx * 4u) : rgba;
+                        if (job && shot_rgba) {
+                            if (do_dump) memcpy(shot_rgba, rgba, npx * 4u);
+                            else rgba = NULL; /* transferred ownership to detached worker */
+                            job->rgba = shot_rgba;
+                            job->gw   = gw;
+                            job->gh   = gh;
+                            job->mode = do_shot;
+                            job->cx   = shot_cx;
+                            job->cy   = shot_cy;
+                            job->cw   = shot_cw;
+                            job->ch   = shot_ch;
+                            job->seq  = ++c->shot_seq;
+                            pthread_t stid;
+                            if (pthread_create(&stid, NULL, shot_worker_fn, job) == 0) {
+                                pthread_detach(stid);
+                            } else {
+                                free(job->rgba);
+                                free(job);
+                            }
+                        } else {
+                            if (do_dump) free(shot_rgba);
+                            free(job);
                         }
                     }
-                    /* Alpha-blend active hardware cursor into native screenshot if visible */
-                    pthread_mutex_lock(&c->lock);
-                    if (c->cursor_shown && c->cursor_argb && c->cursor_w > 0 && c->cursor_h > 0) {
-                        const uint32_t *cpx = (const uint32_t *)c->cursor_argb;
-                        int cx0 = c->cursor_x - c->cursor_hx;
-                        int cy0 = c->cursor_y - c->cursor_hy;
-                        int cw  = c->cursor_w;
-                        int ch  = c->cursor_h;
-                        for (int cy = 0; cy < ch; cy++) {
-                            int dy = cy0 + cy;
-                            if (dy < 0 || (uint32_t)dy >= gh) continue;
-                            for (int cx = 0; cx < cw; cx++) {
-                                int dx = cx0 + cx;
-                                if (dx < 0 || (uint32_t)dx >= gw) continue;
-                                uint32_t p = cpx[cy * cw + cx];
-                                uint32_t a = (p >> 24) & 0xFFu;
-                                if (a == 0) continue;
-                                uint8_t *dp = rgb + ((size_t)dy * (size_t)gw + (size_t)dx) * 3u;
-                                uint32_t r = (p >> 16) & 0xFFu;
-                                uint32_t g = (p >>  8) & 0xFFu;
-                                uint32_t b =  p        & 0xFFu;
-                                if (a == 255u) {
-                                    dp[0] = (uint8_t)r;
-                                    dp[1] = (uint8_t)g;
-                                    dp[2] = (uint8_t)b;
-                                } else {
-                                    uint32_t inv = 255u - a;
-                                    dp[0] = (uint8_t)((r * a + dp[0] * inv + 127u) / 255u);
-                                    dp[1] = (uint8_t)((g * a + dp[1] * inv + 127u) / 255u);
-                                    dp[2] = (uint8_t)((b * a + dp[2] * inv + 127u) / 255u);
+                    if (do_dump && rgba) {
+                        uint8_t *rgb = (uint8_t *)malloc(npx * 3u);
+                        if (rgb) {
+                            for (uint32_t y = 0; y < gh; y++) {
+                                const uint8_t *sr = rgba + (size_t)(gh - 1u - y) * (size_t)gw * 4u;
+                                uint8_t *dr = rgb + (size_t)y * (size_t)gw * 3u;
+                                for (uint32_t x = 0; x < gw; x++) {
+                                    dr[x * 3 + 0] = sr[x * 4 + 0];
+                                    dr[x * 3 + 1] = sr[x * 4 + 1];
+                                    dr[x * 3 + 2] = sr[x * 4 + 2];
                                 }
                             }
+                            /* Alpha-blend active hardware cursor into native screenshot if visible */
+                            pthread_mutex_lock(&c->lock);
+                            if (c->cursor_shown && c->cursor_argb && c->cursor_w > 0 && c->cursor_h > 0) {
+                                const uint32_t *cpx = (const uint32_t *)c->cursor_argb;
+                                int cx0 = c->cursor_x - c->cursor_hx;
+                                int cy0 = c->cursor_y - c->cursor_hy;
+                                int cw  = c->cursor_w;
+                                int ch  = c->cursor_h;
+                                for (int cy = 0; cy < ch; cy++) {
+                                    int dy = cy0 + cy;
+                                    if (dy < 0 || (uint32_t)dy >= gh) continue;
+                                    for (int cx = 0; cx < cw; cx++) {
+                                        int dx = cx0 + cx;
+                                        if (dx < 0 || (uint32_t)dx >= gw) continue;
+                                        uint32_t p = cpx[cy * cw + cx];
+                                        uint32_t a = (p >> 24) & 0xFFu;
+                                        if (a == 0) continue;
+                                        uint8_t *dp = rgb + ((size_t)dy * (size_t)gw + (size_t)dx) * 3u;
+                                        uint32_t r = (p >> 16) & 0xFFu;
+                                        uint32_t g = (p >>  8) & 0xFFu;
+                                        uint32_t b =  p        & 0xFFu;
+                                        if (a == 255u) {
+                                            dp[0] = (uint8_t)r;
+                                            dp[1] = (uint8_t)g;
+                                            dp[2] = (uint8_t)b;
+                                        } else {
+                                            uint32_t inv = 255u - a;
+                                            dp[0] = (uint8_t)((r * a + dp[0] * inv + 127u) / 255u);
+                                            dp[1] = (uint8_t)((g * a + dp[1] * inv + 127u) / 255u);
+                                            dp[2] = (uint8_t)((b * a + dp[2] * inv + 127u) / 255u);
+                                        }
+                                    }
+                                }
+                            }
+                            pthread_mutex_unlock(&c->lock);
+                            FILE *fp = fopen("/tmp/win98-native-shot.ppm.tmp", "wb");
+                            if (fp) {
+                                fprintf(fp, "P6\n%u %u\n255\n", gw, gh);
+                                fwrite(rgb, 1, npx * 3u, fp);
+                                fclose(fp);
+                                rename("/tmp/win98-native-shot.ppm.tmp", "/tmp/win98-native-shot.ppm");
+                                fprintf(stderr, "[win98-compositor] Saved native %ux%u composited screenshot -> /tmp/win98-native-shot.ppm\n", gw, gh);
+                            }
+                            free(rgb);
                         }
                     }
-                    pthread_mutex_unlock(&c->lock);
-                    FILE *fp = fopen("/tmp/win98-native-shot.ppm.tmp", "wb");
-                    if (fp) {
-                        fprintf(fp, "P6\n%u %u\n255\n", gw, gh);
-                        fwrite(rgb, 1, npx * 3u, fp);
-                        fclose(fp);
-                        rename("/tmp/win98-native-shot.ppm.tmp", "/tmp/win98-native-shot.ppm");
-                        fprintf(stderr, "[win98-compositor] Saved native %ux%u composited screenshot -> /tmp/win98-native-shot.ppm\n", gw, gh);
-                    }
+                    free(rgba);
                 }
-                free(rgba);
-                free(rgb);
             }
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glDeleteFramebuffers(1, &fbo);
@@ -12908,6 +13051,48 @@ static gboolean on_x11_fd(gint fd, GIOCondition cond, gpointer user_data) {
                     } else {
                         sync_win98_rel_mode_mt(c);
                     }
+                }
+                break;
+            }
+
+            /* Stage-3 Aware PrintScreen / Alt+PrintScreen Composited Screenshot (#50) */
+            if (ks == XK_Print || ks == XK_Sys_Req) {
+                if (xev.core.xkey.keycode < 256u) {
+                    c->suppressed_rel_keys[xev.core.xkey.keycode] = 1u;
+                }
+                uint64_t tnow = now_ms();
+                if (tnow - c->last_shot_ms >= 250ULL) {
+                    c->last_shot_ms = tnow;
+                    bool want_win = (ks == XK_Sys_Req) || alt_down || ((c->host_alt_super_mask & 0x3u) != 0u);
+                    int cx = 0, cy = 0, cw = 0, ch = 0;
+                    if (want_win) {
+                        int fslot = find_direct_kb_slot_mt(c);
+                        if (fslot < 0) (void)any_portal_slot_focused_mt(c, &fslot);
+                        if (fslot >= 0 && (unsigned)fslot < STAGE3_MAX_SLOTS) {
+                            pthread_mutex_lock(&c->lock);
+                            uint32_t ep = c->slots[fslot].attached ? c->slots[fslot].epoch : 0u;
+                            pthread_mutex_unlock(&c->lock);
+                            shm_slot_v2_t sv;
+                            if (ep != 0u &&
+                                read_shm_slot_v2(c, (unsigned)fslot, ep, &sv, false) == SHM_V2_OK &&
+                                sv.visible && sv.focused && (sv.flags & S3SHM_CSD_MODE) &&
+                                sv.w > 0 && sv.h > 0) {
+                                cx = sv.x;
+                                cy = sv.y;
+                                cw = sv.w;
+                                ch = sv.h;
+                            }
+                        }
+                    }
+                    pthread_mutex_lock(&c->lock);
+                    c->shot_req_mode = want_win ? 2u : 1u;
+                    c->shot_crop_x   = cx;
+                    c->shot_crop_y   = cy;
+                    c->shot_crop_w   = cw;
+                    c->shot_crop_h   = ch;
+                    c->render_dirty  = true;
+                    pthread_cond_signal(&c->cond);
+                    pthread_mutex_unlock(&c->lock);
                 }
                 break;
             }

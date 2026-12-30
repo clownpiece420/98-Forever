@@ -1428,6 +1428,117 @@ static void show_sysmon_dialog(void) {
 }
 
 /* =========================================================================
+ * Stage-3 Composited Screenshot Clipboard & Active Window Rect (#50)
+ * ========================================================================= */
+static int str_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static void tray_handle_clip_img(const uint8_t *buf, uint32_t len) {
+    const tray_clip_img_t *ih;
+    uint16_t w, h, y;
+    uint32_t src_stride, dst_stride, img_bytes, total_size, pad;
+    HGLOBAL hg;
+    uint8_t *mem, *dst_pix;
+    const uint8_t *bgr;
+    BITMAPINFOHEADER *bih;
+    int attempt;
+
+    if (len < sizeof(*ih)) return;
+    ih = (const tray_clip_img_t *)buf;
+    w = ih->width;
+    h = ih->height;
+    if (w == 0u || h == 0u || w > 2048u || h > 2048u) return;
+    src_stride = (uint32_t)w * 3u;
+    if (len < sizeof(*ih) + src_stride * (uint32_t)h) return;
+
+    dst_stride = (src_stride + 3u) & ~3u;
+    img_bytes  = dst_stride * (uint32_t)h;
+    total_size = (uint32_t)sizeof(BITMAPINFOHEADER) + img_bytes;
+
+    hg = GlobalAlloc(GMEM_MOVEABLE, total_size);
+    if (!hg) return;
+    mem = (uint8_t *)GlobalLock(hg);
+    if (!mem) { GlobalFree(hg); return; }
+
+    bih = (BITMAPINFOHEADER *)mem;
+    m_zero(bih, sizeof(*bih));
+    bih->biSize        = sizeof(BITMAPINFOHEADER);
+    bih->biWidth       = (LONG)w;
+    bih->biHeight      = (LONG)h; /* Positive = bottom-up 24-bit CF_DIB */
+    bih->biPlanes      = 1;
+    bih->biBitCount    = 24;
+    bih->biCompression = BI_RGB;
+    bih->biSizeImage   = img_bytes;
+
+    bgr = buf + sizeof(*ih);
+    dst_pix = mem + sizeof(BITMAPINFOHEADER);
+    for (y = 0u; y < h; y++) {
+        uint8_t *drow = dst_pix + (size_t)(h - 1u - y) * dst_stride;
+        m_copy(drow, bgr + (size_t)y * src_stride, src_stride);
+        for (pad = src_stride; pad < dst_stride; pad++) drow[pad] = 0u;
+    }
+    GlobalUnlock(hg);
+
+    for (attempt = 0; attempt < 3; attempt++) {
+        if (OpenClipboard(g_hwnd)) {
+            EmptyClipboard();
+            if (!SetClipboardData(CF_DIB, hg)) {
+                GlobalFree(hg);
+            }
+            CloseClipboard();
+            return;
+        }
+        Sleep(20);
+    }
+    GlobalFree(hg);
+}
+
+static void tray_handle_get_fg_rect(const uint8_t *buf, uint32_t len) {
+    tray_fg_rect_resp_t resp;
+    HWND fg;
+    RECT rc;
+    char cls[64];
+    int sw, sh;
+    DWORD style;
+
+    if (len < sizeof(tray_fg_rect_req_t)) return;
+    m_zero(&resp, sizeof(resp));
+    resp.req_id = ((const tray_fg_rect_req_t *)buf)->req_id;
+
+    fg = GetForegroundWindow();
+    if (fg && IsWindow(fg) && IsWindowVisible(fg) && GetWindowRect(fg, &rc)) {
+        cls[0] = '\0';
+        GetClassNameA(fg, cls, sizeof(cls));
+        if (!str_eq_ci(cls, "Progman") && !str_eq_ci(cls, "Shell_TrayWnd") &&
+            !str_eq_ci(cls, "Win98PortalToastWnd")) {
+            sw = GetSystemMetrics(SM_CXSCREEN);
+            sh = GetSystemMetrics(SM_CYSCREEN);
+            style = (DWORD)GetWindowLongA(fg, GWL_STYLE);
+            resp.left   = (int16_t)rc.left;
+            resp.top    = (int16_t)rc.top;
+            resp.right  = (int16_t)rc.right;
+            resp.bottom = (int16_t)rc.bottom;
+            if (rc.right > rc.left + 8 && rc.bottom > rc.top + 8) {
+                resp.valid = 1u;
+            }
+            if (sw > 0 && sh > 0 &&
+                rc.left <= 0 && rc.top <= 0 && rc.right >= sw && rc.bottom >= sh &&
+                (style & WS_CAPTION) != WS_CAPTION) {
+                resp.is_fullscreen = 1u;
+            }
+        }
+    }
+    send_host_msg(TMSG_FG_RECT, &resp, sizeof(resp));
+}
+
+/* =========================================================================
  * Main Hidden Window Procedure & Network Receiver Thread
  * ========================================================================= */
 typedef struct net_msg_pkt {
@@ -1519,6 +1630,12 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
                 else if (did == TDLG_SYSMON) show_sysmon_dialog();
             }
             break;
+        case TMSG_CLIP_IMG:
+            tray_handle_clip_img(buf, len);
+            break;
+        case TMSG_GET_FG_RECT:
+            tray_handle_get_fg_rect(buf, len);
+            break;
     }
 }
 
@@ -1597,15 +1714,17 @@ static DWORD WINAPI net_thread_proc(LPVOID unused) {
         g_sock = s;
         LeaveCriticalSection(&g_tx_cs);
 
-        hel.version = 2;
+        hel.version = 3;
         hel.flags   = 0;
         send_host_msg(TMSG_HELLO, &hel, sizeof(hel));
 
         while (!g_quit) {
             tray_hdr_t h;
             net_msg_pkt_t *pkt;
+            uint32_t max_len;
             if (!recv_all(s, &h, sizeof(h))) break;
-            if (h.magic != TRAY_MAGIC || h.len > TRAY_MAX_PAYLOAD) break;
+            max_len = (h.type == TMSG_CLIP_IMG) ? TRAY_MAX_CLIP_BYTES : TRAY_MAX_PAYLOAD;
+            if (h.magic != TRAY_MAGIC || h.len > max_len) break;
             pkt = (net_msg_pkt_t *)HeapAlloc(GetProcessHeap(), 0, sizeof(net_msg_pkt_t) + h.len);
             if (!pkt) break;
             pkt->type = h.type;
