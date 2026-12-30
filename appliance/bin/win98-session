@@ -1299,6 +1299,16 @@ KREOF
       DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" \
         gnome-keyring-daemon --foreground --components=secrets >"${WIN98_LOG_DIR}/keyring.log" 2>&1 &
       KEYRING_PID=$!
+      # Pre-unlock the blank-password default collection immediately so clients checking Locked first succeed
+      if command -v dbus-send >/dev/null 2>&1; then
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+          DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" \
+            dbus-send --session --dest=org.freedesktop.secrets --type=method_call --print-reply \
+              /org/freedesktop/secrets org.freedesktop.Secret.Service.Unlock \
+              array:objpath:/org/freedesktop/secrets/aliases/default >/dev/null 2>&1 && break
+          sleep 0.1
+        done
+      fi
       log "Started org.freedesktop.secrets keyring daemon on ${PORTAL_DBUS_SOCK} (pid=${KEYRING_PID})"
     fi
 
