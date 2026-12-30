@@ -56,7 +56,7 @@ load_appliance_conf() {
     fi
   fi
   WIN98_AUDIO_BACKEND="${WIN98_AUDIO_BACKEND:-auto}"
-  WIN98_PW_MIN_QUANTUM="${WIN98_PW_MIN_QUANTUM:-1024}"
+  WIN98_PW_MIN_QUANTUM="${WIN98_PW_MIN_QUANTUM:-512}"
   WIN98_NV550_SYNC="${WIN98_NV550_SYNC:-auto}"
   WIN98_ALLOW_TEARING="${WIN98_ALLOW_TEARING:-0}"
   WIN98_GL_CURSOR="${WIN98_GL_CURSOR:-1}"
@@ -1081,7 +1081,7 @@ if [[ "${WIN98_DRY_RUN}" != "1" && "${USE_STAGE3}" == "1" ]]; then
 fi
 
 # Apply CIRNO-9 BIOS PipeWire minimum buffer quantum BEFORE launching PipeWire/QEMU (512|1024|2048 @ 48 kHz)
-if [[ "${WIN98_PW_MIN_QUANTUM:-1024}" =~ ^[0-9]+$ ]] && (( 10#${WIN98_PW_MIN_QUANTUM} >= 256 && 10#${WIN98_PW_MIN_QUANTUM} <= 4096 )); then
+if [[ "${WIN98_PW_MIN_QUANTUM:-512}" =~ ^[0-9]+$ ]] && (( 10#${WIN98_PW_MIN_QUANTUM} >= 256 && 10#${WIN98_PW_MIN_QUANTUM} <= 4096 )); then
   PW_Q_DEC=$(( 10#${WIN98_PW_MIN_QUANTUM} ))
   export PIPEWIRE_QUANTUM="${PW_Q_DEC}/48000"
   export PIPEWIRE_LATENCY="${PW_Q_DEC}/48000"
@@ -1224,6 +1224,16 @@ if [[ "${AUDIO_DRV}" == "webaudio" ]]; then
     for _ in $(seq 1 20); do [[ -p "${AUDIO_FIFO}" ]] && break; sleep 0.05; done
     log "Started LAN WebAudio bridge on http://${LAN_IP}:${WIN98_AUDIO_PORT}/ (pid=${AUDIO_BRIDGE_PID})"
   fi
+elif [[ "${AUDIO_DRV}" == "pipewire" ]]; then
+  # Scale QEMU PipeWire latency & SWVoiceOut ring from the active PipeWire quantum:
+  # out.buffer-length MUST be >= 2.25x quantum (and >= 24 ms) or virtio-snd stalls < 1.0x speed!
+  PW_Q_EFF="${PW_Q_DEC:-512}"
+  PW_Q_US=$(( (PW_Q_EFF * 1000000 + 47999) / 48000 ))
+  PW_BUF_US=$(( (PW_Q_US * 9) / 4 ))
+  (( PW_BUF_US < 24000 )) && PW_BUF_US=24000
+  AUDIO_OPTS=",timer-period=5000,out.latency=${PW_Q_US},out.buffer-length=${PW_BUF_US}"
+elif [[ "${AUDIO_DRV}" == "pa" || "${AUDIO_DRV}" == "alsa" ]]; then
+  AUDIO_OPTS=",timer-period=5000,out.buffer-length=24000"
 fi
 
 # Validate & cap guest RAM safely (base-10 so leading zeros never fail; even MB for 2M hugepages)

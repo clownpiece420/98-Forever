@@ -19,6 +19,7 @@ DGROUP GROUP _DATA, CONST, _BSS
 
 EXTRN _viosnd_control:NEAR
 EXTRN _viosnd_pm_api:NEAR
+EXTRN _viosnd_on_ring0_timeout:NEAR
 
 ; ============================================================================
 ; VxD Device Descriptor Block (DDB) - exported as ordinal @1
@@ -156,12 +157,134 @@ _vmm_MapPhysToLinear PROC NEAR
 _vmm_MapPhysToLinear ENDP
 
     ALIGN 16
+PUBLIC _vmm_PageReserve
+_vmm_PageReserve PROC NEAR
+    int  20h
+    dd   0001811Dh
+_vmm_PageReserve ENDP
+
+    ALIGN 16
+PUBLIC _vmm_PageCommit
+_vmm_PageCommit PROC NEAR
+    int  20h
+    dd   0001811Eh
+_vmm_PageCommit ENDP
+
+    ALIGN 16
+PUBLIC _vmm_PageDecommit
+_vmm_PageDecommit PROC NEAR
+    int  20h
+    dd   0001811Fh
+_vmm_PageDecommit ENDP
+
+    ALIGN 16
 PUBLIC _vmm_GetSystemTime
 _vmm_GetSystemTime PROC NEAR
     int  20h
     dd   0001003Fh
     ret
 _vmm_GetSystemTime ENDP
+
+    ALIGN 16
+PUBLIC _vmm_GetLastUpdatedSystemTime
+_vmm_GetLastUpdatedSystemTime PROC NEAR
+    int  20h
+    dd   000100CFh
+    ret
+_vmm_GetLastUpdatedSystemTime ENDP
+
+    ALIGN 16
+PUBLIC _vmm_GetVmmReenterCount
+_vmm_GetVmmReenterCount PROC NEAR
+    int  20h
+    dd   00010006h
+    mov  eax, ecx
+    ret
+_vmm_GetVmmReenterCount ENDP
+
+    ALIGN 16
+PUBLIC _vmm_GetDDB
+_vmm_GetDDB PROC NEAR
+    push edi
+    mov  eax, dword ptr [esp+8]     ; Device_ID
+    mov  edi, dword ptr [esp+12]    ; 8-byte DDB name ptr
+    int  20h
+    dd   00010146h                  ; VMM Get_DDB -> ECX = DDB ptr
+    mov  eax, ecx
+    pop  edi
+    ret
+_vmm_GetDDB ENDP
+
+    ALIGN 16
+PUBLIC _vmm_SetGlobalTimeOut
+_vmm_SetGlobalTimeOut PROC NEAR
+    push ebx
+    push esi
+    push edi
+    mov  eax, dword ptr [esp+16]    ; ms
+    mov  edx, dword ptr [esp+20]    ; refdata
+    mov  esi, dword ptr [esp+24]    ; callback
+    int  20h
+    dd   0001003Ch                  ; Set_Global_Time_Out -> ESI = handle
+    mov  eax, esi
+    pop  edi
+    pop  esi
+    pop  ebx
+    ret
+_vmm_SetGlobalTimeOut ENDP
+
+    ALIGN 16
+PUBLIC _vmm_CancelTimeOut
+_vmm_CancelTimeOut PROC NEAR
+    push ebx
+    push esi
+    push edi
+    mov  esi, dword ptr [esp+16]    ; handle
+    int  20h
+    dd   0001003Eh                  ; Cancel_Time_Out
+    pop  edi
+    pop  esi
+    pop  ebx
+    ret
+_vmm_CancelTimeOut ENDP
+
+; Ring-0 VMM Global Timeout callback wrapper -> calls cdecl _viosnd_on_ring0_timeout
+    ALIGN 16
+PUBLIC _viosnd_ring0_timer_cb
+_viosnd_ring0_timer_cb PROC NEAR
+    pushad
+    call _viosnd_on_ring0_timeout
+    popad
+    ret
+_viosnd_ring0_timer_cb ENDP
+
+; u32 __cdecl vxdldr_LoadDevice(const char *filename)
+; Calls VXDLDR_LoadDevice (0x00270001): EAX=1 (VXDLDR_INIT_DEVICE), EDX=filename
+; Returns 0 on success (CF=0 or EAX=5 already loaded), non-zero error code otherwise.
+    ALIGN 16
+PUBLIC _vxdldr_LoadDevice
+_vxdldr_LoadDevice PROC NEAR
+    push ebx
+    push esi
+    push edi
+    push ebp
+    mov  eax, 1
+    mov  edx, dword ptr [esp+20]
+    int  20h
+    dd   00270001h                  ; VXDLDR_LoadDevice
+    jnc  short vld_ok
+    cmp  eax, 5                     ; VXDLDR_ERR_DEVICE_ALREADY_LOADED
+    je   short vld_ok
+    jmp  short vld_done
+vld_ok:
+    xor  eax, eax
+vld_done:
+    pop  ebp
+    pop  edi
+    pop  esi
+    pop  ebx
+    ret
+_vxdldr_LoadDevice ENDP
 
 ; Port I/O & Memory Barrier Helpers
     ALIGN 16

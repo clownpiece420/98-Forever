@@ -317,7 +317,7 @@ static void test_presets_save_and_reload(void) {
     CHECK(strcmp(bios_config_get_value(&cfg, bios_find_item_by_key("WIN98_RAM_MB")), "3072") == 0);
     CHECK(strcmp(bios_config_get_value(&cfg, bios_find_item_by_key("WIN98_BOOT_TARGET")), "normal") == 0);
     CHECK(strcmp(bios_config_get_value(&cfg, bios_find_item_by_key("WIN98_VTD_TSC")), "auto") == 0);
-    CHECK(strcmp(bios_config_get_value(&cfg, bios_find_item_by_key("WIN98_PW_MIN_QUANTUM")), "1024") == 0);
+    CHECK(strcmp(bios_config_get_value(&cfg, bios_find_item_by_key("WIN98_PW_MIN_QUANTUM")), "512") == 0);
 
     unlink(path);
     rmdir(dir);

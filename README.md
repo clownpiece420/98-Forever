@@ -35,7 +35,7 @@ Boot directly into **Windows 98 SE (`4.10.2222A`)** on modern bare-metal x86_64 
 |---|---|---|
 | **Storage (HDD + CD-ROM)** | `vioscsi9.mpd` (21 KB) | Native `SCSIPORT` VirtIO-SCSI miniport (`qsize=256/1024`, 155+ GiB disks, DMA scatter-gather, ATAPI virtual CD-ROM with 2048-byte sectors, `READ_TOC`, and live `win98-ctl cd-insert`/`cd-eject`). |
 | **Networking** | `vionet9.sys` (18 KB) | Native NDIS 4.0 VirtIO-Net miniport (`virtio-net-pci`), full TCP/IP & SMB LAN support, Ring-0 hardened TX/RX rings. |
-| **Audio & Mixer** | `viosnd9.vxd` (16 KB)<br>`viosnd9.drv` (9 KB) | Native VirtIO-Sound Win16 `wodMessage` / `mxdMessage` driver, 8/16-bit PCM, circular looping `WAVEHDR` (`WHDR_BEGINLOOP\|WHDR_ENDLOOP`), bidirectional PipeWire mixer & mute sync over IVSHMEM `'SND9'`. |
+| **Audio & Mixer** | `viosnd9.vxd` (23 KB)<br>`viosnd9.drv` (9 KB) | Native VirtIO-Sound **Ring-0 DirectSound VxD HAL** (`DSOUND.VXD` `0x357E`, `EMUL=0`, 32 KB `PR_SHARED` circular primary buffer, ~45 ms write-lead) + Win16 `wodMessage`/`mxdMessage` WaveOut (5.8 ms periods, 8/16-bit PCM, looping `WAVEHDR`), bidirectional PipeWire mixer & mute sync over IVSHMEM `'SND9'`. |
 | **Host Filesystem (`L:\`)** | `viofs9.vxd` (28 KB)<br>`win98bridge.exe` | Ring-0 `IFSMgr` VirtIO-9P Network FSD mounting Linux home directly as `L:\` with lossless UTF-8 ↔ CP1252 filename aliasing; paired with `win98-fuse` exposing Win98 `C:\` to Linux at `/mnt/win98/C`. |
 | **Mouse & FPS Mouselook** | `vmmous9.vxd` (6 KB)<br>`vmmous9d.exe` (7.5 KB) | Seamless 1:1 absolute desktop pointer plus raw unclamped XInput2 `XI_RawMotion` 360° FPS relative mouselook over IVSHMEM `'VMRM'`. |
 | **Display 2D & Cursor** | `viogpu9.vxd` (58 KB)<br>`viogpu9.drv` (17 KB) | VirtIO-GPU 1.0 2D up to **4K (`3840×2160`)** in 8/16/32-bpp, hardware `cursorq` (with automatic DIBENG software fallback during setup), hardware `DDIGammaRamp`, `OPENGL_GETINFO` ICD handshake, and zero-copy DMA-BUF scanout. |
@@ -85,7 +85,7 @@ All three APIs run directly against our `\\.\VIOGPU9` VirGL 3D transport with ze
 - **Remaining:** Broader OpenGL game burn-in (*Half-Life*, *Quake II*, *GLQuake*, *Return to Castle Wolfenstein*, *Jedi Outcast*), optional GL 2.0/GLSL shader support later.
 
 #### Planned / Experimental Beyond Current Capabilities
-- Native DirectSound VxD HAL (`DSOUND.VXD` direct ring buffer in `viosnd9`), animated `.ani` Win98 cursors over Portal98 Linux windows, legacy VGA `0xB8000` scanout handoff on Ring-0 BSODs, high-refresh (`240 Hz`+) & hybrid CPPC/ITMT preferred-core tuning, and experimental VirtIO-GPU Vulkan/Venus backend R&D.
+- Animated `.ani` Win98 cursors over Portal98 Linux windows, legacy VGA `0xB8000` scanout handoff on Ring-0 BSODs, high-refresh (`240 Hz`+) & hybrid CPPC/ITMT preferred-core tuning, and experimental VirtIO-GPU Vulkan/Venus backend R&D.
 
 </details>
 

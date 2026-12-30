@@ -149,17 +149,17 @@ EOF
   cat > "${rootfs}/etc/pipewire/pipewire.conf.d/10-win98-smooth.conf" <<'EOF'
 context.properties = {
     default.clock.rate        = 48000
-    default.clock.quantum     = 1024
-    default.clock.min-quantum = 1024
+    default.clock.quantum     = 512
+    default.clock.min-quantum = 256
     default.clock.max-quantum = 2048
 }
 EOF
 
   cat > "${rootfs}/etc/pipewire/pipewire-pulse.conf.d/10-win98-smooth.conf" <<'EOF'
 pulse.properties = {
-    pulse.min.req     = 1024/48000
-    pulse.default.req = 1024/48000
-    pulse.min.quantum = 1024/48000
+    pulse.min.req     = 512/48000
+    pulse.default.req = 512/48000
+    pulse.min.quantum = 256/48000
 }
 EOF
 

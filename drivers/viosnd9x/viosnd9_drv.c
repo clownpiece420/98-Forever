@@ -389,14 +389,14 @@ static void feed_client_vxd(drv_client_t *cl, DWORD played, BYTE from_timer) {
         pending_hdr_t *ph = &cl->q[idx];
         if (ph->is_loop) {
             DWORD bps = u32_mul((DWORD)cl->sample_rate, (DWORD)cl->frame_bytes);
-            DWORD max_ahead = u32_div(bps, 10UL); /* ~100 ms lead */
+            DWORD max_ahead = u32_div(bps, 20UL); /* ~50 ms lead for crisp looping audio */
             DWORD min_ahead = u32_mul((DWORD)cl->frame_bytes, 256UL);
             DWORD in_vxd;
             if (from_timer && !ph->is_global && ph->lin_base < 0x80000000UL) {
                 return; /* Wait for task-time CR3 / PAGEMAPGLOBAL lock */
             }
             if (max_ahead < min_ahead) max_ahead = min_ahead;
-            if (max_ahead > 32768UL)   max_ahead = 32768UL;
+            if (max_ahead > 16384UL)   max_ahead = 16384UL;
             if (cl->frame_bytes > 1u)  max_ahead &= ~(DWORD)(cl->frame_bytes - 1u);
 
             in_vxd = ((LONG)(cl->bytes_pushed - played) > 0L)
@@ -470,17 +470,19 @@ static void feed_client_vxd(drv_client_t *cl, DWORD played, BYTE from_timer) {
     }
 }
 
-/* Pump VirtIO txq and fire WOM_DONE callbacks for any completed headers.
- * Must be called with g_in_timer == 1 (serializes cl->q[] against 10ms timer). */
-static void pump_client(drv_client_t *cl, BYTE from_timer) {
+/* Pump VirtIO txq and collect completed headers WITHOUT firing WOM_DONE yet.
+ * Must be called with g_in_timer == 1; caller MUST clear g_in_timer = 0 BEFORE
+ * invoking notify_client(WOM_DONE) so re-entrant waveOutWrite() from inside
+ * an app's WOM_DONE callback can immediately acquire g_in_timer! */
+static WORD pump_client_collect(drv_client_t *cl, BYTE from_timer,
+                                WAVEHDR16 FAR * FAR *done_hdrs, WORD max_done) {
     DWORD played;
-    WAVEHDR16 FAR *done_hdrs[16];
-    WORD n_done = 0u, k;
-    if (!cl->in_use || !g_vxd_api || !g_vxd_ready) return;
+    WORD n_done = 0u;
+    if (!cl->in_use || !g_vxd_api || !g_vxd_ready) return 0u;
     played = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
     feed_client_vxd(cl, played, from_timer);
     played = viosnd_pm_call(g_vxd_api, VIOSND_API_PUMP, (WORD)cl->vxd_slot, 0, 0, 0);
-    while (cl->q_count > 0 && n_done < 16u) {
+    while (cl->q_count > 0 && n_done < max_done) {
         pending_hdr_t *ph = &cl->q[cl->q_head];
         if (!ph->is_loop && ph->end_valid && (LONG)(played - ph->end_byte) >= 0) {
             WAVEHDR16 FAR *hdr = ph->lpHdr;
@@ -505,35 +507,44 @@ static void pump_client(drv_client_t *cl, BYTE from_timer) {
             break;
         }
     }
-    for (k = 0; k < n_done; k++) {
-        notify_client(cl, WOM_DONE, (DWORD)done_hdrs[k]);
-    }
+    return n_done;
 }
 
 void LOADDS FAR PASCAL viosnd_timer_cb(UINT uID, UINT uMsg, DWORD dwUser, DWORD dw1, DWORD dw2) {
-    WORD i;
+    WORD i, k;
+    WAVEHDR16 FAR *done_hdrs[VIOSND9_MAX_CLIENTS][8];
+    WORD done_cnt[VIOSND9_MAX_CLIENTS];
     (void)uID; (void)uMsg; (void)dwUser; (void)dw1; (void)dw2;
     if (!g_vxd_api || !g_vxd_ready) return;
     if (!drv_try_lock(&g_in_timer)) return;
     for (i = 0; i < VIOSND9_MAX_CLIENTS; i++) {
+        done_cnt[i] = 0u;
         if (g_clients[i].in_use) {
-            pump_client(&g_clients[i], 1);
+            done_cnt[i] = pump_client_collect(&g_clients[i], 1, done_hdrs[i], 8u);
         }
     }
+    /* Release timer lock BEFORE firing WOM_DONE so re-entrant waveOutWrite succeeds! */
     g_in_timer = 0;
+    for (i = 0; i < VIOSND9_MAX_CLIENTS; i++) {
+        if (done_cnt[i] > 0u && g_clients[i].in_use) {
+            for (k = 0; k < done_cnt[i]; k++) {
+                notify_client(&g_clients[i], WOM_DONE, (DWORD)done_hdrs[i][k]);
+            }
+        }
+    }
 }
 
 static void start_timer_if_needed(void) {
     if (!g_timer_id) {
-        TIMEBEGINPERIOD(10u);
-        g_timer_id = TIMESETEVENT(10u, 5u, (LPVOID)viosnd_timer_cb, 0UL, TIME_PERIODIC);
+        TIMEBEGINPERIOD(5u);
+        g_timer_id = TIMESETEVENT(5u, 2u, (LPVOID)viosnd_timer_cb, 0UL, TIME_PERIODIC);
     }
 }
 
 static void stop_timer_if_idle(void) {
     if (g_open_count == 0 && g_timer_id) {
         TIMEKILLEVENT(g_timer_id);
-        TIMEENDPERIOD(10u);
+        TIMEENDPERIOD(5u);
         g_timer_id = 0;
     }
 }
@@ -638,7 +649,7 @@ WORD LOADDS FAR PASCAL WEP(WORD nParam) {
     (void)nParam;
     if (g_timer_id) {
         TIMEKILLEVENT(g_timer_id);
-        TIMEENDPERIOD(10u);
+        TIMEENDPERIOD(5u);
         g_timer_id = 0;
     }
     if (g_mix_timer_id) {
@@ -895,10 +906,16 @@ DWORD LOADDS FAR PASCAL wodMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWOR
         cl->q_tail = (WORD)((cl->q_tail + 1u) % MAX_PENDING_HDRS);
         cl->q_count++;
 
-        /* Push immediately so audio begins without waiting for next 10ms tick */
+        /* Push immediately so audio begins without waiting for next 5ms tick,
+         * and release g_in_timer BEFORE firing any WOM_DONE callbacks! */
         if (had_lock) {
-            pump_client(cl, 0);
+            WAVEHDR16 FAR *done_hdrs[16];
+            WORD n_done = pump_client_collect(cl, 0, done_hdrs, 16u);
+            WORD k;
             g_in_timer = 0;
+            for (k = 0; k < n_done; k++) {
+                notify_client(cl, WOM_DONE, (DWORD)done_hdrs[k]);
+            }
         }
         return MMSYSERR_NOERROR;
     }

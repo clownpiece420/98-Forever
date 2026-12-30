@@ -5,8 +5,9 @@
  *   - Direct PCI Type 1 discovery for PCI\VEN_1AF4&DEV_1059 (virtio-sound-pci)
  *   - Full VirtIO 1.0+ Modern PCI MMIO transport (COMMON_CFG, NOTIFY_CFG, ISR, DEVICE_CFG)
  *   - controlq (VQ 0), eventq (VQ 1), txq (VQ 2), rxq (VQ 3)
- *   - Stream 0 hardware PCM output: 44,100 Hz, 16-bit Signed Stereo, 4,096 B periods (23.2 ms)
- *   - Multi-client (4 streams) software mixer + 16.16 fixed-point resampler + L/R volume
+ *   - Stream 0 hardware PCM output: 44,100 Hz, 16-bit Signed Stereo, 1,024 B periods (5.8 ms)
+ *   - Native Ring-0 DirectSound VxD HAL (DSOUND.VXD 0x357E) + 32 KB PR_SHARED primary ring
+ *   - Multi-client (4 streams) WaveOut mixer + linear resampler + L/R volume
  *   - Sample-accurate real-time playback cursor updated strictly on txq.used completions
  *   - Protected-Mode API (INT 2Fh AX=1684h BX=0x5356) for 16-bit viosnd9.drv WaveOut driver
  *
@@ -20,10 +21,13 @@
 
 #define OUT_RATE            44100u
 #define OUT_CHANNELS        2u
-#define PERIOD_BYTES        4096u   /* 1024 stereo S16 frames (~23.22 ms @ 44.1 kHz) */
-#define PERIOD_FRAMES       1024u
-#define NUM_TX_SLOTS        8u      /* 8 * 4096 = 32768 B VirtIO buffer */
-#define MAX_IN_FLIGHT       3u      /* Keep <= 3 periods (~70 ms) in flight for crisp latency */
+#define PERIOD_BYTES        1024u   /* 256 stereo S16 frames (~5.80 ms @ 44.1 kHz) */
+#define PERIOD_FRAMES       256u
+#define NUM_TX_SLOTS        8u      /* 8 * 1024 = 8192 B VirtIO buffer (2 fixed pages) */
+#define MAX_IN_FLIGHT       4u      /* Keep <= 4 periods (~23.2 ms) in flight for crisp latency */
+#define DS_PRIMARY_PAGES    8u      /* 32 KB shared-arena circular DirectSound primary buffer */
+#define DS_PRIMARY_BYTES    (DS_PRIMARY_PAGES * 4096u)
+#define DS_TIMER_MS         4u      /* 4 ms Ring-0 VMM pump timer while DirectSound plays */
 #define CLIENT_RING_PAGES   16u     /* 64 KB per client (dynamically allocated via _PageAllocate) */
 #define CLIENT_RING_BYTES   (CLIENT_RING_PAGES * 4096u)
 #define CLIENT_RING_MASK    (CLIENT_RING_BYTES - 1u)
@@ -31,8 +35,104 @@
 #define PCI_CMD_INTX_DISABLE 0x0400u
 #define VIOSND_MAX_LOCKS    64u
 
-extern u32 __cdecl vmm_LinPageLock(u32 linPage, u32 nPages, u32 flags);
-extern u32 __cdecl vmm_LinPageUnLock(u32 linPage, u32 nPages, u32 flags);
+/* DirectSound VxD (DSOUND.VXD) Constants & COM Status Codes */
+#define DSOUND_VXD_ID       0x357Eu
+#define VXDLDR_VXD_ID       0x0027u
+
+#define DS_OK                       0x00000000UL
+#define DSERR_UNSUPPORTED           0x80004001UL
+#define DSERR_NOINTERFACE           0x80004002UL
+#define DSERR_GENERIC               0x80004005UL
+#define DSERR_OUTOFMEMORY           0x8007000EUL
+#define DSERR_INVALIDPARAM          0x80070057UL
+#define DSERR_ALLOCATED             0x8878000AUL
+#define DSERR_BADFORMAT             0x88780064UL
+#define DSERR_NODRIVER              0x88780078UL
+
+#define DSDDESC_DOMMSYSTEMOPEN          0x00000001UL
+#define DSDDESC_DOMMSYSTEMSETFORMAT     0x00000002UL
+#define DSDDESC_USESYSTEMMEMORY         0x00000004UL
+#define DSDDESC_DONTNEEDPRIMARYLOCK     0x00000008UL
+#define DSDDESC_DONTNEEDSECONDARYLOCK   0x00000010UL
+#define DSDDESC_DONTNEEDWRITELEAD       0x00000020UL
+#define DSDHEAP_NOHEAP                  0UL
+
+#define DSCAPS_PRIMARYMONO              0x00000001UL
+#define DSCAPS_PRIMARYSTEREO            0x00000002UL
+#define DSCAPS_PRIMARY8BIT              0x00000004UL
+#define DSCAPS_PRIMARY16BIT             0x00000008UL
+#define DSCAPS_CONTINUOUSRATE           0x00000010UL
+#define DSCAPS_CERTIFIED                0x00000040UL
+#define DSBCAPS_PRIMARYBUFFER           0x00000001UL
+
+extern u32  __cdecl vmm_LinPageLock(u32 linPage, u32 nPages, u32 flags);
+extern u32  __cdecl vmm_LinPageUnLock(u32 linPage, u32 nPages, u32 flags);
+extern u32  __cdecl vxdldr_LoadDevice(const char *filename);
+extern void __cdecl viosnd_ring0_timer_cb(void);
+void __cdecl viosnd_on_ring0_timeout(void);
+
+#pragma pack(push, 1)
+typedef struct wave_format_ex {
+    u16 wFormatTag;
+    u16 nChannels;
+    u32 nSamplesPerSec;
+    u32 nAvgBytesPerSec;
+    u16 nBlockAlign;
+    u16 wBitsPerSample;
+    u16 cbSize;
+} wave_format_ex_t;
+
+typedef struct ds_driver_desc {
+    u32  dwFlags;
+    char szDesc[256];
+    char szDrvname[256];
+    u32  dnDevNode;
+    u16  wVxdId;
+    u16  wReserved;
+    u32  ulDeviceNum;
+    u32  dwHeapType;
+    void *pvDirectDrawHeap;
+    u32  dwMemStartAddress;
+    u32  dwMemEndAddress;
+    u32  dwMemAllocExtra;
+    void *pvReserved1;
+    void *pvReserved2;
+} ds_driver_desc_t;
+
+typedef struct ds_driver_caps {
+    u32 dwFlags;
+    u32 dwMinSecondarySampleRate;
+    u32 dwMaxSecondarySampleRate;
+    u32 dwPrimaryBuffers;
+    u32 dwMaxHwMixingAllBuffers;
+    u32 dwMaxHwMixingStaticBuffers;
+    u32 dwMaxHwMixingStreamingBuffers;
+    u32 dwFreeHwMixingAllBuffers;
+    u32 dwFreeHwMixingStaticBuffers;
+    u32 dwFreeHwMixingStreamingBuffers;
+    u32 dwMaxHw3DAllBuffers;
+    u32 dwMaxHw3DStaticBuffers;
+    u32 dwMaxHw3DStreamingBuffers;
+    u32 dwFreeHw3DAllBuffers;
+    u32 dwFreeHw3DStaticBuffers;
+    u32 dwFreeHw3DStreamingBuffers;
+    u32 dwTotalHwMemBytes;
+    u32 dwFreeHwMemBytes;
+    u32 dwMaxContigFreeHwMemBytes;
+} ds_driver_caps_t;
+
+typedef struct ds_volume_pan {
+    u32 dwTotalLeftAmpFactor;
+    u32 dwTotalRightAmpFactor;
+    s32 lVolume;
+    u32 dwVolAmpFactor;
+    s32 lPan;
+    u32 dwPanLeftAmpFactor;
+    u32 dwPanRightAmpFactor;
+} ds_volume_pan_t;
+#pragma pack(pop)
+
+typedef u32 (__cdecl *dsound_reg_fn_t)(void *pDriver);
 
 static void k_memset(void *dst, u8 val, u32 len) {
     u8 *p = (u8 *)dst;
@@ -155,6 +255,8 @@ typedef struct snd_client {
     u32 w_pos;          /* byte write offset */
     u32 bytes_submitted;/* total bytes pushed by client */
     u32 bytes_played;   /* total bytes confirmed completed by QEMU txq */
+    u8  tail_ticks;     /* consecutive ticks with < 1 full period while DS plays */
+    u8  pad_cl[3];
 } snd_client_t;
 
 typedef struct tx_slot_meta {
@@ -199,13 +301,47 @@ typedef struct viosnd_dev {
     u8 *ctrl_page;
     u32 ctrl_phys;
 
-    /* TX metadata page (headers + status) and 8 * 4 KB PCM period buffers */
+    /* TX metadata page (headers + status) and 8 * 1 KB PCM period slots (on 2 fixed pages) */
     tx_slot_meta_t *meta;
     u32 meta_phys;
+    u32 tx_page_lin[2];
+    u32 tx_page_phys[2];
     s16 *tx_buf[NUM_TX_SLOTS];
     u32  tx_phys[NUM_TX_SLOTS];
     u8   slot_busy[NUM_TX_SLOTS];
     u32  slot_client_bytes[NUM_TX_SLOTS][VIOSND9_MAX_CLIENTS];
+    u32  slot_ds_bytes[NUM_TX_SLOTS];
+
+    /* Native Ring-0 DirectSound VxD HAL (DSOUND.VXD 0x357E) primary buffer state */
+    u8   ds_registered;
+    u8   ds_reg_attempts;
+    u8   ds_open;
+    u8   ds_playing;
+    u8   ds_channels;
+    u8   ds_bits;
+    u16  ds_frame_bytes;
+    u32  ds_rate;
+    u32  ds_step_16;
+    u32  ds_frac_pos;
+    u16  ds_vol_l;
+    u16  ds_vol_r;
+    u8  *ds_buf;            /* 32 KB PR_SHARED fixed/locked user+kernel ring */
+    u32  ds_buf_alloc_lin;  /* base from _PageReserve(PR_SHARED, DS_PRIMARY_PAGES, PR_FIXED) */
+    u32  ds_buf_size;       /* active primary buffer size in bytes (<= DS_PRIMARY_BYTES) */
+    u32  ds_read_pos;       /* byte offset in ds_buf[0..ds_buf_size) */
+    u32  ds_read_total;     /* monotonic bytes consumed into VirtIO TX slots */
+    u32  ds_played_total;   /* monotonic bytes confirmed completed by QEMU txq */
+    u32  ds_last_reported_play;
+    u32  ds_last_reclaim_ms;
+    u32  ds_timer_handle;
+    u32  ds_drv_refs;
+    u32  ds_buf_refs;
+    u32  ds_periods;
+    u32  ds_underruns;
+    u32  ds_timer_ticks;
+    u32  ds_timer_rearms;
+    u32  ds_getpos_calls;
+    dsound_reg_fn_t ds_dereg_fn;
 
     /* 4 simultaneous WaveOut clients */
     snd_client_t clients[VIOSND9_MAX_CLIENTS];
@@ -256,9 +392,10 @@ static int is_range_present(u32 lin, u32 len) {
     return 1;
 }
 
-/* Task-time only (IF=1): unlock any PAGEMAPGLOBAL buffers retired at timer/IRQ time */
+/* Task-time only (IF=1, VMM reenter==0): unlock PAGEMAPGLOBAL buffers retired at timer/IRQ time */
 static void viosnd_flush_unlocks(void) {
     u32 i;
+    if (vmm_GetVmmReenterCount() != 0u) return;
     for (i = 0; i < VIOSND_MAX_LOCKS; i++) {
         u32 glin = 0, np = 0;
         u32 fl = irq_save_disable();
@@ -501,6 +638,11 @@ static void tx_reclaim(void) {
                     g_snd.slot_client_bytes[slot][c] = 0;
                 }
             }
+            if (g_snd.slot_ds_bytes[slot]) {
+                g_snd.ds_played_total += g_snd.slot_ds_bytes[slot];
+                g_snd.ds_last_reclaim_ms = vmm_GetLastUpdatedSystemTime();
+                g_snd.slot_ds_bytes[slot] = 0;
+            }
             g_snd.slot_busy[slot] = 0;
             if (g_snd.in_flight > 0) g_snd.in_flight--;
             g_snd.periods_done++;
@@ -633,10 +775,50 @@ static void ivshm_push_cmd(u32 cmd, u32 sink_idx, u16 vol_l, u16 vol_r, u16 mute
     cpu_mb();
 }
 
-static int mix_one_period(u32 slot) {
+/* Read one stereo sample pair from DirectSound primary buffer at byte offset pos */
+static void read_ds_frame(u32 pos, s32 *out_l, s32 *out_r) {
+    const u8 *r = g_snd.ds_buf;
+    u32 sz = g_snd.ds_buf_size;
+    if (pos >= sz) pos -= sz;
+    if (g_snd.ds_bits == 16u) {
+        u32 p1 = pos + 1u;
+        if (p1 >= sz) p1 -= sz;
+        *out_l = (s32)(s16)((u16)r[pos] | ((u16)r[p1] << 8));
+        if (g_snd.ds_channels == 2u) {
+            u32 p2 = p1 + 1u;
+            u32 p3;
+            if (p2 >= sz) p2 -= sz;
+            p3 = p2 + 1u;
+            if (p3 >= sz) p3 -= sz;
+            *out_r = (s32)(s16)((u16)r[p2] | ((u16)r[p3] << 8));
+        } else {
+            *out_r = *out_l;
+        }
+    } else {
+        s32 sl = ((s32)r[pos] - 128) << 8;
+        *out_l = sl;
+        if (g_snd.ds_channels == 2u) {
+            u32 p1 = pos + 1u;
+            if (p1 >= sz) p1 -= sz;
+            *out_r = ((s32)r[p1] - 128) << 8;
+        } else {
+            *out_r = sl;
+        }
+    }
+}
+
+static u32 client_need_period_bytes(const snd_client_t *cl) {
+    if (cl->sample_rate == OUT_RATE) {
+        return PERIOD_FRAMES * (u32)cl->frame_bytes;
+    }
+    return (((PERIOD_FRAMES * cl->step_16) + 0xFFFFu) >> 16) * (u32)cl->frame_bytes;
+}
+
+static int mix_one_period(u32 slot, int allow_partial) {
     s16 *dst = g_snd.tx_buf[slot];
     u32 c, i;
     int any_data = 0;
+    int any_full = 0;
     u32 gw_l = g_snd.wave_mute ? 0u : (u32)g_snd.wave_vol_l;
     u32 gw_r = g_snd.wave_mute ? 0u : (u32)g_snd.wave_vol_r;
     /* Only apply software master gain when host PipeWire IVSHMEM sync is absent (avoid double attenuation!) */
@@ -649,18 +831,108 @@ static int mix_one_period(u32 slot) {
         }
     }
 
+    /* Mid-stream anti-cutout guard: when in_flight > 0 and DirectSound is not
+     * running, never zero-pad a partial WaveOut tail into a full VirtIO period! */
+    if (!g_snd.ds_playing && !allow_partial) {
+        for (c = 0; c < VIOSND9_MAX_CLIENTS; c++) {
+            snd_client_t *cl = &g_snd.clients[c];
+            if (!cl->in_use || cl->paused || !cl->ring) continue;
+            if ((cl->w_pos - cl->r_pos) >= client_need_period_bytes(cl)) {
+                any_full = 1;
+                break;
+            }
+        }
+        if (!any_full) return 0;
+    }
+
     k_memset(dst, 0, PERIOD_BYTES);
     for (c = 0; c < VIOSND9_MAX_CLIENTS; c++) {
         g_snd.slot_client_bytes[slot][c] = 0;
     }
+    g_snd.slot_ds_bytes[slot] = 0;
 
+    /* 1. Mix Native DirectSound Primary Circular Buffer (if playing) */
+    if (g_snd.ds_playing && g_snd.ds_buf && g_snd.ds_buf_size >= (u32)g_snd.ds_frame_bytes) {
+        u32 vl = (u32)g_snd.ds_vol_l;
+        u32 vr = (u32)g_snd.ds_vol_r;
+        u32 sz = g_snd.ds_buf_size;
+        u32 rpos = g_snd.ds_read_pos;
+        u32 ds_consumed = 0u;
+        if (gw_l < 0xFFFFu) vl = (vl * gw_l) >> 16;
+        if (gw_r < 0xFFFFu) vr = (vr * gw_r) >> 16;
+        any_data = 1;
+
+        if (g_snd.ds_rate == OUT_RATE && g_snd.ds_channels == 2u && g_snd.ds_bits == 16u) {
+            for (i = 0; i < PERIOD_FRAMES; i++) {
+                s32 sl, sr;
+                if (rpos + 4u <= sz) {
+                    const s16 *sp = (const s16 *)(g_snd.ds_buf + rpos);
+                    sl = (s32)sp[0];
+                    sr = (s32)sp[1];
+                } else {
+                    read_ds_frame(rpos, &sl, &sr);
+                }
+                if (vl < 0xFFFFu) sl = (sl * (s32)vl) >> 16;
+                if (vr < 0xFFFFu) sr = (sr * (s32)vr) >> 16;
+                dst[i * 2u + 0u] = (s16)sl;
+                dst[i * 2u + 1u] = (s16)sr;
+                rpos += 4u;
+                if (rpos >= sz) rpos -= sz;
+            }
+            ds_consumed = PERIOD_FRAMES << 2;
+        } else {
+            u32 step = g_snd.ds_step_16;
+            u32 fb   = (u32)g_snd.ds_frame_bytes;
+            for (i = 0; i < PERIOD_FRAMES; i++) {
+                s32 sl0, sr0, sl1, sr1, sl, sr, f15;
+                u32 next_pos, adv_frames;
+                read_ds_frame(rpos, &sl0, &sr0);
+                next_pos = rpos + fb;
+                if (next_pos >= sz) next_pos -= sz;
+                read_ds_frame(next_pos, &sl1, &sr1);
+                f15 = (s32)(g_snd.ds_frac_pos >> 1);
+                sl = sl0 + (((sl1 - sl0) * f15) >> 15);
+                sr = sr0 + (((sr1 - sr0) * f15) >> 15);
+                if (vl < 0xFFFFu) sl = (sl * (s32)vl) >> 16;
+                if (vr < 0xFFFFu) sr = (sr * (s32)vr) >> 16;
+                dst[i * 2u + 0u] = (s16)sl;
+                dst[i * 2u + 1u] = (s16)sr;
+
+                g_snd.ds_frac_pos += step;
+                adv_frames = g_snd.ds_frac_pos >> 16;
+                g_snd.ds_frac_pos &= 0xFFFFu;
+                if (adv_frames) {
+                    u32 adv_bytes = adv_frames * fb;
+                    rpos += adv_bytes;
+                    while (rpos >= sz) rpos -= sz;
+                    ds_consumed += adv_bytes;
+                }
+            }
+        }
+        g_snd.ds_read_pos    = rpos;
+        g_snd.ds_read_total += ds_consumed;
+        g_snd.slot_ds_bytes[slot] = ds_consumed;
+    }
+
+    /* 2. Mix up to 4 simultaneous WaveOut clients */
     for (c = 0; c < VIOSND9_MAX_CLIENTS; c++) {
         snd_client_t *cl = &g_snd.clients[c];
-        u32 avail, consumed = 0;
+        u32 avail, need_b, consumed = 0;
         u32 vl, vr;
         if (!cl->in_use || cl->paused || !cl->ring) continue;
         avail = cl->w_pos - cl->r_pos;
         if (avail < cl->frame_bytes) continue;
+        need_b = client_need_period_bytes(cl);
+        if (avail < need_b && !allow_partial) {
+            /* If DirectSound is continuously keeping in_flight > 0, hold a partial
+             * WaveOut tail briefly (2 ticks = ~8ms) in case more writes arrive, then flush! */
+            if (!g_snd.ds_playing) continue;
+            if (cl->tail_ticks < 2u) {
+                cl->tail_ticks++;
+                continue;
+            }
+        }
+        cl->tail_ticks = 0u;
 
         any_data = 1;
         vl = (u32)cl->vol_l;
@@ -694,14 +966,24 @@ static int mix_one_period(u32 slot) {
             consumed = frames << 2;
             cl->r_pos += consumed;
         } else {
-            /* General resampler (8/11/16/22/32/44/48 kHz, 8/16-bit, mono/stereo -> 44.1k S16 stereo) */
+            /* General 16.16 linear-interpolating resampler -> 44.1k S16 stereo */
             u32 step = cl->step_16;
             u32 fb   = cl->frame_bytes;
             for (i = 0; i < PERIOD_FRAMES; i++) {
-                s32 sl, sr, ml, mr;
-                u32 adv_frames;
-                if ((cl->w_pos - cl->r_pos) < fb) break;
-                read_client_frame(cl, cl->r_pos, &sl, &sr);
+                s32 sl0, sr0, sl1, sr1, sl, sr, ml, mr, f15;
+                u32 adv_frames, rem_now;
+                rem_now = cl->w_pos - cl->r_pos;
+                if (rem_now < fb) break;
+                read_client_frame(cl, cl->r_pos, &sl0, &sr0);
+                if (rem_now >= fb * 2u) {
+                    read_client_frame(cl, cl->r_pos + fb, &sl1, &sr1);
+                } else {
+                    sl1 = sl0;
+                    sr1 = sr0;
+                }
+                f15 = (s32)(cl->frac_pos >> 1);
+                sl = sl0 + (((sl1 - sl0) * f15) >> 15);
+                sr = sr0 + (((sr1 - sr0) * f15) >> 15);
                 if (vl < 0xFFFFu) sl = (sl * (s32)vl) >> 16;
                 if (vr < 0xFFFFu) sr = (sr * (s32)vr) >> 16;
                 ml = (s32)dst[i * 2u + 0u] + sl;
@@ -797,16 +1079,598 @@ static void viosnd_pump(void) {
     flags = irq_save_disable();
     ensure_pci_enabled();
     tx_reclaim();
+    if (g_snd.ds_playing && g_snd.ds_periods > 0u && g_snd.in_flight == 0u) {
+        g_snd.ds_underruns++;
+    }
     while (g_snd.in_flight < MAX_IN_FLIGHT) {
         u32 slot, found = NUM_TX_SLOTS;
+        int allow_partial = (g_snd.in_flight == 0u) ? 1 : 0;
         for (slot = 0; slot < NUM_TX_SLOTS; slot++) {
             if (!g_snd.slot_busy[slot]) { found = slot; break; }
         }
         if (found >= NUM_TX_SLOTS) break;
-        if (!mix_one_period(found)) break;
+        if (!mix_one_period(found, allow_partial)) break;
+        if (g_snd.slot_ds_bytes[found] > 0u) g_snd.ds_periods++;
         submit_tx_slot(found);
     }
     irq_restore(flags);
+}
+
+/* ============================================================================
+ * Native Ring-0 DirectSound VxD HAL (DSOUND.VXD Device ID 0x357E)
+ * Exposes a 32 KB PR_SHARED fixed/locked primary circular ring buffer so
+ * Microsoft DSOUND.VXD mixes all game voices directly in Ring 0 with ~25-40 ms
+ * total latency (bypassing Win98 DirectSound Emulated WaveOut 150-300 ms lag).
+ * ============================================================================ */
+
+static void viosnd_arm_ring0_timer(u32 delay_ms) {
+    u32 fl, h;
+    if (vmm_GetVmmReenterCount() != 0u) return;
+    fl = irq_save_disable();
+    if (g_snd.ds_timer_handle != 0u || !g_snd.ds_playing || !g_snd.initialized) {
+        irq_restore(fl);
+        return;
+    }
+    irq_restore(fl);
+
+    h = vmm_SetGlobalTimeOut(delay_ms, 0u, (u32)viosnd_ring0_timer_cb);
+    if (h != 0u) {
+        fl = irq_save_disable();
+        if (g_snd.ds_timer_handle == 0u && g_snd.ds_playing && g_snd.initialized) {
+            g_snd.ds_timer_handle = h;
+            h = 0u;
+        }
+        irq_restore(fl);
+        if (h != 0u && vmm_GetVmmReenterCount() == 0u) {
+            vmm_CancelTimeOut(h);
+        }
+    }
+}
+
+static void viosnd_cancel_ring0_timer(void) {
+    u32 fl, h;
+    fl = irq_save_disable();
+    h = g_snd.ds_timer_handle;
+    g_snd.ds_timer_handle = 0u;
+    irq_restore(fl);
+    if (h != 0u && vmm_GetVmmReenterCount() == 0u) {
+        vmm_CancelTimeOut(h);
+    }
+}
+
+void __cdecl viosnd_on_ring0_timeout(void) {
+    u32 fl = irq_save_disable();
+    g_snd.ds_timer_handle = 0u;
+    g_snd.ds_timer_ticks++;
+    irq_restore(fl);
+    if (!g_snd.initialized) return;
+    viosnd_pump();
+    if (g_snd.ds_playing) {
+        viosnd_arm_ring0_timer(DS_TIMER_MS);
+    }
+}
+
+static int guid_eq(const u8 *a, const u8 *b) {
+    u32 i;
+    if (!a || !b) return 0;
+    for (i = 0; i < 16u; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static const u8 k_iid_unknown[16] = {
+    0x00,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46
+};
+static const u8 k_iid_ds_driver[16] = {
+    0xC0,0x33,0x42,0x8C, 0xCC,0xB4, 0xCE,0x11, 0x92,0x94, 0x44,0x45,0x53,0x54,0x00,0x00
+};
+static const u8 k_iid_ds_buffer[16] = {
+    0xC1,0x33,0x42,0x8C, 0xCC,0xB4, 0xCE,0x11, 0x92,0x94, 0x44,0x45,0x53,0x54,0x00,0x00
+};
+
+static void str_copy_z(char *dst, const char *src, u32 cap) {
+    u32 i = 0u;
+    if (!dst || cap == 0u) return;
+    while (src && src[i] && i + 1u < cap) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static u32 ds_apply_format(const wave_format_ex_t *pwfx) {
+    u32 rate, fl;
+    u8 ch, bits;
+    if (!pwfx) return DSERR_INVALIDPARAM;
+    if (pwfx->wFormatTag != 1u ||
+        (pwfx->nChannels != 1u && pwfx->nChannels != 2u) ||
+        (pwfx->wBitsPerSample != 8u && pwfx->wBitsPerSample != 16u) ||
+        pwfx->nSamplesPerSec < 4000UL || pwfx->nSamplesPerSec > 48000UL) {
+        return DSERR_BADFORMAT;
+    }
+    rate = pwfx->nSamplesPerSec;
+    ch   = (u8)pwfx->nChannels;
+    bits = (u8)pwfx->wBitsPerSample;
+    fl = irq_save_disable();
+    g_snd.ds_channels    = ch;
+    g_snd.ds_bits        = bits;
+    g_snd.ds_frame_bytes = (u16)(ch * (bits >> 3));
+    g_snd.ds_rate        = rate;
+    g_snd.ds_step_16     = (rate << 16) / OUT_RATE;
+    g_snd.ds_frac_pos    = 0u;
+    if (g_snd.ds_frame_bytes > 1u && g_snd.ds_buf_size > 0u) {
+        g_snd.ds_read_pos -= (g_snd.ds_read_pos % (u32)g_snd.ds_frame_bytes);
+    }
+    irq_restore(fl);
+    return DS_OK;
+}
+
+static u32 ds_one_period_bytes(void) {
+    u32 fb = (u32)(g_snd.ds_frame_bytes ? g_snd.ds_frame_bytes : 4u);
+    if (g_snd.ds_rate == OUT_RATE) return PERIOD_FRAMES * fb;
+    return (((PERIOD_FRAMES * g_snd.ds_step_16) + 0xFFFFu) >> 16) * fb;
+}
+
+/* Forward declaration of COM objects */
+typedef struct ds_buf_vtbl {
+    u32 (__stdcall *QueryInterface)(void *self, const u8 *riid, void **ppv);
+    u32 (__stdcall *AddRef)(void *self);
+    u32 (__stdcall *Release)(void *self);
+    u32 (__stdcall *Lock)(void *self, void **ppv1, u32 *pdw1, void **ppv2, u32 *pdw2,
+                          u32 dwWritePos, u32 dwWriteLen, u32 dwFlags);
+    u32 (__stdcall *Unlock)(void *self, void *pv1, u32 dw1, void *pv2, u32 dw2);
+    u32 (__stdcall *SetFormat)(void *self, wave_format_ex_t *pwfx);
+    u32 (__stdcall *SetFrequency)(void *self, u32 dwFrequency);
+    u32 (__stdcall *SetVolumePan)(void *self, ds_volume_pan_t *pVolPan);
+    u32 (__stdcall *SetPosition)(void *self, u32 dwNewPos);
+    u32 (__stdcall *GetPosition)(void *self, u32 *pPlay, u32 *pWrite);
+    u32 (__stdcall *Play)(void *self, u32 dwRes1, u32 dwRes2, u32 dwFlags);
+    u32 (__stdcall *Stop)(void *self);
+} ds_buf_vtbl_t;
+
+typedef struct ds_buf_obj {
+    const ds_buf_vtbl_t *lpVtbl;
+} ds_buf_obj_t;
+
+typedef struct ds_drv_vtbl {
+    u32 (__stdcall *QueryInterface)(void *self, const u8 *riid, void **ppv);
+    u32 (__stdcall *AddRef)(void *self);
+    u32 (__stdcall *Release)(void *self);
+    u32 (__stdcall *GetDriverDesc)(void *self, ds_driver_desc_t *pDesc);
+    u32 (__stdcall *Open)(void *self);
+    u32 (__stdcall *Close)(void *self);
+    u32 (__stdcall *GetCaps)(void *self, ds_driver_caps_t *pCaps);
+    u32 (__stdcall *CreateSoundBuffer)(void *self, wave_format_ex_t *pwfx, u32 dwFlags,
+                                       u32 dwCardAddress, u32 *pdwcbBufferSize,
+                                       u8 **ppbBuffer, void **ppvObj);
+    u32 (__stdcall *DuplicateSoundBuffer)(void *self, void *pBuf, void **ppvObj);
+} ds_drv_vtbl_t;
+
+typedef struct ds_drv_obj {
+    const ds_drv_vtbl_t *lpVtbl;
+} ds_drv_obj_t;
+
+static ds_buf_obj_t g_ds_primary_buf;
+static ds_drv_obj_t g_ds_driver;
+
+/* --- IDsDriverBuffer methods (COM __stdcall) --- */
+static u32 __stdcall ds_buf_QueryInterface(void *self, const u8 *riid, void **ppv) {
+    if (!ppv) return DSERR_INVALIDPARAM;
+    *ppv = 0;
+    if (guid_eq(riid, k_iid_unknown) || guid_eq(riid, k_iid_ds_buffer)) {
+        g_snd.ds_buf_refs++;
+        *ppv = self;
+        return DS_OK;
+    }
+    return DSERR_NOINTERFACE;
+}
+
+static u32 __stdcall ds_buf_AddRef(void *self) {
+    (void)self;
+    return ++g_snd.ds_buf_refs;
+}
+
+static u32 __stdcall ds_buf_Stop(void *self);
+
+static u32 __stdcall ds_buf_Release(void *self) {
+    if (g_snd.ds_buf_refs > 0u) g_snd.ds_buf_refs--;
+    if (g_snd.ds_buf_refs == 0u) {
+        ds_buf_Stop(self);
+    }
+    return g_snd.ds_buf_refs;
+}
+
+static u32 __stdcall ds_buf_Lock(void *self, void **ppv1, u32 *pdw1,
+                                 void **ppv2, u32 *pdw2,
+                                 u32 dwWritePos, u32 dwWriteLen, u32 dwFlags) {
+    u32 sz = g_snd.ds_buf_size;
+    (void)self; (void)dwFlags;
+    if (!g_snd.ds_buf || sz == 0u || !ppv1 || !pdw1) return DSERR_INVALIDPARAM;
+    if (dwWritePos >= sz) dwWritePos %= sz;
+    if (dwWriteLen > sz) dwWriteLen = sz;
+    *ppv1 = (void *)(g_snd.ds_buf + dwWritePos);
+    if (dwWritePos + dwWriteLen <= sz) {
+        *pdw1 = dwWriteLen;
+        if (ppv2) *ppv2 = 0;
+        if (pdw2) *pdw2 = 0u;
+    } else {
+        u32 first = sz - dwWritePos;
+        *pdw1 = first;
+        if (ppv2) *ppv2 = (void *)g_snd.ds_buf;
+        if (pdw2) *pdw2 = dwWriteLen - first;
+    }
+    return DS_OK;
+}
+
+static u32 __stdcall ds_buf_Unlock(void *self, void *pv1, u32 dw1, void *pv2, u32 dw2) {
+    (void)self; (void)pv1; (void)dw1; (void)pv2; (void)dw2;
+    return DS_OK;
+}
+
+static u32 __stdcall ds_buf_SetFormat(void *self, wave_format_ex_t *pwfx) {
+    (void)self;
+    return ds_apply_format(pwfx);
+}
+
+static u32 __stdcall ds_buf_SetFrequency(void *self, u32 dwFrequency) {
+    u32 fl;
+    (void)self;
+    if (dwFrequency < 4000UL || dwFrequency > 48000UL) return DSERR_INVALIDPARAM;
+    fl = irq_save_disable();
+    g_snd.ds_rate    = dwFrequency;
+    g_snd.ds_step_16 = (dwFrequency << 16) / OUT_RATE;
+    irq_restore(fl);
+    return DS_OK;
+}
+
+static u32 __stdcall ds_buf_SetVolumePan(void *self, ds_volume_pan_t *pVolPan) {
+    u32 vl, vr;
+    (void)self;
+    if (!pVolPan) return DSERR_INVALIDPARAM;
+    vl = pVolPan->dwTotalLeftAmpFactor;
+    vr = pVolPan->dwTotalRightAmpFactor;
+    if (vl > 0xFFFFu) vl = 0xFFFFu;
+    if (vr > 0xFFFFu) vr = 0xFFFFu;
+    g_snd.ds_vol_l = (u16)vl;
+    g_snd.ds_vol_r = (u16)vr;
+    return DS_OK;
+}
+
+static u32 __stdcall ds_buf_SetPosition(void *self, u32 dwNewPos) {
+    u32 fl;
+    (void)self;
+    if (!g_snd.ds_buf_size) return DSERR_INVALIDPARAM;
+    if (dwNewPos >= g_snd.ds_buf_size) dwNewPos %= g_snd.ds_buf_size;
+    if (g_snd.ds_frame_bytes > 1u) dwNewPos -= (dwNewPos % (u32)g_snd.ds_frame_bytes);
+    fl = irq_save_disable();
+    g_snd.ds_read_pos = dwNewPos;
+    g_snd.ds_read_total = dwNewPos;
+    g_snd.ds_played_total = dwNewPos;
+    g_snd.ds_last_reported_play = dwNewPos;
+    g_snd.ds_frac_pos = 0u;
+    irq_restore(fl);
+    return DS_OK;
+}
+
+static u32 __stdcall ds_buf_GetPosition(void *self, u32 *pPlay, u32 *pWrite) {
+    u32 fl, sz, play_pos, write_pos;
+    (void)self;
+    sz = g_snd.ds_buf_size;
+    if (!sz) {
+        if (pPlay) *pPlay = 0u;
+        if (pWrite) *pWrite = 0u;
+        return DS_OK;
+    }
+    if (g_snd.ds_playing) {
+        viosnd_pump();
+        if (g_snd.ds_timer_handle == 0u) {
+            viosnd_arm_ring0_timer(DS_TIMER_MS);
+            if (g_snd.ds_timer_handle != 0u) g_snd.ds_timer_rearms++;
+        }
+    }
+    fl = irq_save_disable();
+    g_snd.ds_getpos_calls++;
+    if (!g_snd.ds_playing) {
+        play_pos  = g_snd.ds_read_pos % sz;
+        write_pos = play_pos;
+    } else {
+        u32 played = g_snd.ds_played_total;
+        u32 read_t = g_snd.ds_read_total;
+        u32 inflight_b = read_t - played;
+        u32 now_ms = vmm_GetLastUpdatedSystemTime();
+        u32 dt_ms  = now_ms - g_snd.ds_last_reclaim_ms;
+        u32 est    = played;
+        u32 fb     = (u32)(g_snd.ds_frame_bytes ? g_snd.ds_frame_bytes : 4u);
+        u32 lead;
+        if (dt_ms > 0u) {
+            u32 cdt = (dt_ms > 32u) ? 32u : dt_ms;
+            u32 extra = (cdt * g_snd.ds_rate * fb) / 1000u;
+            if (fb > 1u) extra -= (extra % fb);
+            if (extra > inflight_b) extra = inflight_b;
+            est = played + extra;
+        }
+        if ((s32)(est - g_snd.ds_last_reported_play) < 0) {
+            est = g_snd.ds_last_reported_play;
+        }
+        g_snd.ds_last_reported_play = est;
+        play_pos = est % sz;
+        /* Keep write cursor 2 periods (11.6ms @ 44.1kHz) ahead of ds_read_pos so a
+         * 512-sample PipeWire reclaim burst can never race past DSOUND.VXD's remix point. */
+        lead = ds_one_period_bytes() * 2u;
+        write_pos = (g_snd.ds_read_pos + lead) % sz;
+        if (fb > 1u) {
+            play_pos  -= (play_pos % fb);
+            write_pos -= (write_pos % fb);
+        }
+    }
+    irq_restore(fl);
+    if (pPlay)  *pPlay  = play_pos;
+    if (pWrite) *pWrite = write_pos;
+    return DS_OK;
+}
+
+static u32 __stdcall ds_buf_Play(void *self, u32 dwRes1, u32 dwRes2, u32 dwFlags) {
+    u32 fl;
+    (void)self; (void)dwRes1; (void)dwRes2; (void)dwFlags;
+    if (!g_snd.initialized || !g_snd.ds_buf) return DSERR_NODRIVER;
+    fl = irq_save_disable();
+    if (!g_snd.ds_playing) {
+        g_snd.ds_playing = 1u;
+        g_snd.ds_played_total = g_snd.ds_read_pos;
+        g_snd.ds_read_total   = g_snd.ds_read_pos;
+        g_snd.ds_last_reported_play = g_snd.ds_read_pos;
+        g_snd.ds_last_reclaim_ms = vmm_GetLastUpdatedSystemTime();
+        g_snd.ds_frac_pos = 0u;
+        g_snd.ds_periods = 0u;
+        g_snd.ds_underruns = 0u;
+        g_snd.ds_timer_ticks = 0u;
+        g_snd.ds_timer_rearms = 0u;
+        g_snd.ds_getpos_calls = 0u;
+    }
+    irq_restore(fl);
+    viosnd_pump();
+    viosnd_arm_ring0_timer(DS_TIMER_MS);
+    dbg_str("[viosnd9] DS Primary PLAY rate="); dbg_dec(g_snd.ds_rate);
+    dbg_str(" ch="); dbg_dec(g_snd.ds_channels);
+    dbg_str(" bits="); dbg_dec(g_snd.ds_bits);
+    dbg_str(" sz="); dbg_dec(g_snd.ds_buf_size); dbg_str("\r\n");
+    return DS_OK;
+}
+
+static u32 __stdcall ds_buf_Stop(void *self) {
+    u32 fl, s;
+    u8 was_playing;
+    u32 per, ur, ticks, rearms, gpos;
+    (void)self;
+    fl = irq_save_disable();
+    was_playing = g_snd.ds_playing;
+    per    = g_snd.ds_periods;
+    ur     = g_snd.ds_underruns;
+    ticks  = g_snd.ds_timer_ticks;
+    rearms = g_snd.ds_timer_rearms;
+    gpos   = g_snd.ds_getpos_calls;
+    g_snd.ds_playing = 0u;
+    for (s = 0; s < NUM_TX_SLOTS; s++) g_snd.slot_ds_bytes[s] = 0u;
+    g_snd.ds_played_total = g_snd.ds_read_total;
+    g_snd.ds_last_reported_play = g_snd.ds_read_total;
+    irq_restore(fl);
+    viosnd_cancel_ring0_timer();
+    if (was_playing) {
+        dbg_str("[viosnd9] DS Primary STOP periods="); dbg_dec(per);
+        dbg_str(" underruns="); dbg_dec(ur);
+        dbg_str(" ticks="); dbg_dec(ticks);
+        dbg_str(" rearms="); dbg_dec(rearms);
+        dbg_str(" getpos="); dbg_dec(gpos); dbg_str("\r\n");
+    }
+    return DS_OK;
+}
+
+static const ds_buf_vtbl_t g_ds_buf_vtbl = {
+    ds_buf_QueryInterface,
+    ds_buf_AddRef,
+    ds_buf_Release,
+    ds_buf_Lock,
+    ds_buf_Unlock,
+    ds_buf_SetFormat,
+    ds_buf_SetFrequency,
+    ds_buf_SetVolumePan,
+    ds_buf_SetPosition,
+    ds_buf_GetPosition,
+    ds_buf_Play,
+    ds_buf_Stop
+};
+
+/* --- IDsDriver methods (COM __stdcall) --- */
+static u32 __stdcall ds_drv_QueryInterface(void *self, const u8 *riid, void **ppv) {
+    if (!ppv) return DSERR_INVALIDPARAM;
+    *ppv = 0;
+    if (guid_eq(riid, k_iid_unknown) || guid_eq(riid, k_iid_ds_driver)) {
+        g_snd.ds_drv_refs++;
+        *ppv = self;
+        return DS_OK;
+    }
+    return DSERR_NOINTERFACE;
+}
+
+static u32 __stdcall ds_drv_AddRef(void *self) {
+    (void)self;
+    return ++g_snd.ds_drv_refs;
+}
+
+static u32 __stdcall ds_drv_Release(void *self) {
+    (void)self;
+    if (g_snd.ds_drv_refs > 0u) g_snd.ds_drv_refs--;
+    return g_snd.ds_drv_refs;
+}
+
+static u32 __stdcall ds_drv_GetDriverDesc(void *self, ds_driver_desc_t *pDesc) {
+    (void)self;
+    if (!pDesc) return DSERR_INVALIDPARAM;
+    k_memset(pDesc, 0, sizeof(*pDesc));
+    pDesc->dwFlags     = DSDDESC_USESYSTEMMEMORY | DSDDESC_DONTNEEDPRIMARYLOCK | DSDDESC_DONTNEEDSECONDARYLOCK;
+    str_copy_z(pDesc->szDesc, "VirtIO-Sound 1.0 Audio", sizeof(pDesc->szDesc));
+    str_copy_z(pDesc->szDrvname, "viosnd9.drv", sizeof(pDesc->szDrvname));
+    pDesc->dnDevNode   = 0u;
+    pDesc->wVxdId      = VIOSND9_DEV_ID;
+    pDesc->wReserved   = 0u;
+    pDesc->ulDeviceNum = 0u;
+    pDesc->dwHeapType  = DSDHEAP_NOHEAP;
+    return DS_OK;
+}
+
+static u32 __stdcall ds_drv_Open(void *self) {
+    (void)self;
+    if (!g_snd.initialized) return DSERR_NODRIVER;
+    ensure_pci_enabled();
+    g_snd.ds_open = 1u;
+    dbg_str("[viosnd9] DS Driver Open()\r\n");
+    return DS_OK;
+}
+
+static u32 __stdcall ds_drv_Close(void *self) {
+    (void)self;
+    ds_buf_Stop(&g_ds_primary_buf);
+    g_snd.ds_open = 0u;
+    return DS_OK;
+}
+
+static u32 __stdcall ds_drv_GetCaps(void *self, ds_driver_caps_t *pCaps) {
+    (void)self;
+    if (!pCaps) return DSERR_INVALIDPARAM;
+    k_memset(pCaps, 0, sizeof(*pCaps));
+    pCaps->dwFlags = DSCAPS_PRIMARYMONO | DSCAPS_PRIMARYSTEREO |
+                     DSCAPS_PRIMARY8BIT | DSCAPS_PRIMARY16BIT |
+                     DSCAPS_CONTINUOUSRATE | DSCAPS_CERTIFIED;
+    pCaps->dwMinSecondarySampleRate = 8000UL;
+    pCaps->dwMaxSecondarySampleRate = 48000UL;
+    pCaps->dwPrimaryBuffers         = 1UL;
+    return DS_OK;
+}
+
+static u32 __stdcall ds_drv_CreateSoundBuffer(void *self, wave_format_ex_t *pwfx,
+                                              u32 dwFlags, u32 dwCardAddress,
+                                              u32 *pdwcbBufferSize, u8 **ppbBuffer,
+                                              void **ppvObj) {
+    u32 rc, req_sz;
+    (void)self; (void)dwCardAddress;
+    if (!pwfx || !pdwcbBufferSize || !ppbBuffer || !ppvObj) return DSERR_INVALIDPARAM;
+    *ppvObj = 0;
+    *ppbBuffer = 0;
+    if (!(dwFlags & DSBCAPS_PRIMARYBUFFER)) {
+        return DSERR_UNSUPPORTED;
+    }
+    if (!g_snd.initialized) return DSERR_NODRIVER;
+
+    /* Lazily allocate 32 KB PR_SHARED fixed/locked buffer once (Ring-0 + Ring-3 accessible!) */
+    if (!g_snd.ds_buf) {
+        u32 lin = vmm_PageReserve(PR_SHARED, DS_PRIMARY_PAGES, PR_FIXED);
+        if (!lin || lin == 0xFFFFFFFFUL) return DSERR_OUTOFMEMORY;
+        if (!vmm_PageCommit(lin >> 12, DS_PRIMARY_PAGES, PD_FIXEDZERO, 0u,
+                            PC_FIXED | PC_LOCKED | PC_WRITEABLE | PC_USER)) {
+            return DSERR_OUTOFMEMORY;
+        }
+        g_snd.ds_buf_alloc_lin = lin;
+        g_snd.ds_buf = (u8 *)lin;
+    }
+
+    rc = ds_apply_format(pwfx);
+    if (rc != DS_OK) return rc;
+
+    req_sz = *pdwcbBufferSize;
+    if (req_sz < 8192u || req_sz > DS_PRIMARY_BYTES) req_sz = DS_PRIMARY_BYTES;
+    if (g_snd.ds_frame_bytes > 1u) req_sz -= (req_sz % (u32)g_snd.ds_frame_bytes);
+    g_snd.ds_buf_size = req_sz;
+    k_memset(g_snd.ds_buf, (g_snd.ds_bits == 8u) ? 0x80u : 0x00u, req_sz);
+
+    ds_buf_Stop(&g_ds_primary_buf);
+    g_snd.ds_read_pos = 0u;
+    g_snd.ds_read_total = 0u;
+    g_snd.ds_played_total = 0u;
+    g_snd.ds_last_reported_play = 0u;
+    g_snd.ds_vol_l = 0xFFFFu;
+    g_snd.ds_vol_r = 0xFFFFu;
+
+    g_ds_primary_buf.lpVtbl = &g_ds_buf_vtbl;
+    g_snd.ds_buf_refs = 1u;
+    *pdwcbBufferSize = req_sz;
+    *ppbBuffer       = g_snd.ds_buf;
+    *ppvObj          = &g_ds_primary_buf;
+    dbg_str("[viosnd9] DS CreateSoundBuffer(PRIMARY) buf="); dbg_hex((u32)g_snd.ds_buf);
+    dbg_str(" sz="); dbg_dec(req_sz);
+    dbg_str(" rate="); dbg_dec(g_snd.ds_rate); dbg_str("\r\n");
+    return DS_OK;
+}
+
+static u32 __stdcall ds_drv_DuplicateSoundBuffer(void *self, void *pBuf, void **ppvObj) {
+    (void)self; (void)pBuf;
+    if (ppvObj) *ppvObj = 0;
+    return DSERR_UNSUPPORTED;
+}
+
+static const ds_drv_vtbl_t g_ds_drv_vtbl = {
+    ds_drv_QueryInterface,
+    ds_drv_AddRef,
+    ds_drv_Release,
+    ds_drv_GetDriverDesc,
+    ds_drv_Open,
+    ds_drv_Close,
+    ds_drv_GetCaps,
+    ds_drv_CreateSoundBuffer,
+    ds_drv_DuplicateSoundBuffer
+};
+
+static void viosnd_try_register_dsound(void) {
+    u32 ddb, svc_cnt, hr;
+    u32 *svc_tbl;
+    if (!g_snd.initialized || g_snd.ds_registered) return;
+    if (g_snd.ds_reg_attempts >= 4u) return;
+    if (vmm_GetVmmReenterCount() != 0u) return;
+    g_snd.ds_reg_attempts++;
+
+    ddb = vmm_GetDDB(DSOUND_VXD_ID, "DSOUND  ");
+    if (!ddb) {
+        if (vmm_GetDDB(VXDLDR_VXD_ID, "VXDLDR  ")) {
+            (void)vxdldr_LoadDevice("DSOUND.VXD");
+            ddb = vmm_GetDDB(DSOUND_VXD_ID, "DSOUND  ");
+        }
+    }
+    if (!ddb) {
+        dbg_str("[viosnd9] DSOUND.VXD not loaded yet (attempt ");
+        dbg_dec(g_snd.ds_reg_attempts); dbg_str(")\r\n");
+        return;
+    }
+    svc_tbl = *(u32 **)(ddb + 0x30u);
+    svc_cnt = *(u32 *)(ddb + 0x34u);
+    if (!svc_tbl || svc_cnt < 3u || !svc_tbl[1]) {
+        dbg_str("[viosnd9] DSOUND.VXD invalid service table\r\n");
+        return;
+    }
+
+    g_ds_driver.lpVtbl = &g_ds_drv_vtbl;
+    g_ds_primary_buf.lpVtbl = &g_ds_buf_vtbl;
+    g_snd.ds_drv_refs = 1u;
+    g_snd.ds_vol_l = 0xFFFFu;
+    g_snd.ds_vol_r = 0xFFFFu;
+
+    hr = ((dsound_reg_fn_t)svc_tbl[1])(&g_ds_driver);
+    if (hr == DS_OK) {
+        g_snd.ds_registered = 1u;
+        g_snd.ds_dereg_fn   = (dsound_reg_fn_t)svc_tbl[2];
+        dbg_str("[viosnd9] Native DirectSound VxD HAL REGISTERED with DSOUND.VXD!\r\n");
+    } else {
+        dbg_str("[viosnd9] DSOUND_RegisterDeviceDriver failed hr=");
+        dbg_hex(hr); dbg_str("\r\n");
+    }
+}
+
+static void viosnd_deregister_dsound(void) {
+    ds_buf_Stop(&g_ds_primary_buf);
+    if (g_snd.ds_registered && g_snd.ds_dereg_fn) {
+        g_snd.ds_dereg_fn(&g_ds_driver);
+    }
+    g_snd.ds_registered = 0u;
+    g_snd.ds_dereg_fn   = 0;
 }
 
 static int init_virtio_snd(void) {
@@ -860,14 +1724,20 @@ static int init_virtio_snd(void) {
     }
     setup_vq(&g_snd.rxq,  VIRTIO_SND_VQ_RX,    8u);
 
-    /* Allocate DMA pages: control page + tx meta page + 8 * 4 KB PCM period pages */
+    /* Allocate DMA pages: control page + tx meta page + 2 fixed pages for 8 * 1 KB TX slots */
     g_snd.ctrl_page = (u8 *)alloc_fixed_page(&g_snd.ctrl_phys);
     g_snd.meta      = (tx_slot_meta_t *)alloc_fixed_page(&g_snd.meta_phys);
     if (!g_snd.ctrl_page || !g_snd.meta) { dbg_str("[viosnd9] DMA page alloc failed\r\n"); return 0; }
 
+    for (i = 0; i < 2u; i++) {
+        g_snd.tx_page_lin[i] = alloc_fixed_page(&g_snd.tx_page_phys[i]);
+        if (!g_snd.tx_page_lin[i]) { dbg_str("[viosnd9] TX DMA alloc failed\r\n"); return 0; }
+    }
     for (i = 0; i < NUM_TX_SLOTS; i++) {
-        g_snd.tx_buf[i] = (s16 *)alloc_fixed_page(&g_snd.tx_phys[i]);
-        if (!g_snd.tx_buf[i]) { dbg_str("[viosnd9] TX DMA alloc failed\r\n"); return 0; }
+        u32 pg = i >> 2;
+        u32 off = (i & 3u) * PERIOD_BYTES;
+        g_snd.tx_buf[i]  = (s16 *)(g_snd.tx_page_lin[pg] + off);
+        g_snd.tx_phys[i] = g_snd.tx_page_phys[pg] + off;
     }
 
     /* Allocate 4 * 64 KB software mixer client input rings outside static OBJ2 */
@@ -937,12 +1807,13 @@ static int init_virtio_snd(void) {
 
     g_snd.stream_started = 1;
     g_snd.initialized    = 1;
-    dbg_str("[viosnd9] Stream 0 ACTIVE: 44100 Hz 16-bit Stereo (4096 B periods)\r\n");
+    dbg_str("[viosnd9] Stream 0 ACTIVE: 44100 Hz 16-bit Stereo (1024 B / 5.8ms periods)\r\n");
     return 1;
 }
 
 static void shutdown_virtio_snd(void) {
     if (!g_snd.initialized) return;
+    viosnd_deregister_dsound();
     viosnd_unlock_client(0xFFu);
     if (g_snd.stream_started) {
         virtio_snd_pcm_hdr_t ph;
@@ -973,6 +1844,11 @@ u32 __cdecl viosnd_control(u32 msg, u32 vm, u32 esi_arg, u32 edx_arg) {
     case DEVICE_INIT:
         if (!g_snd.initialized) init_virtio_snd();
         return 0;
+    case INIT_COMPLETE:
+        if (g_snd.initialized && !g_snd.ds_registered) {
+            viosnd_try_register_dsound();
+        }
+        return 0;
     case SYS_DYNAMIC_DEVICE_EXIT:
     case SYSTEM_EXIT:
     case SYS_VM_TERMINATE:
@@ -993,6 +1869,9 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
 
     switch (fn) {
     case VIOSND_API_GET_INFO:
+        if (g_snd.initialized && !g_snd.ds_registered) {
+            viosnd_try_register_dsound();
+        }
         crs->Client_EAX = g_snd.initialized ? 1u : 0u;
         crs->Client_EBX = VIOSND9_MAX_CLIENTS;
         crs->Client_ECX = OUT_RATE;
@@ -1029,6 +1908,7 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
             cl->w_pos           = 0;
             cl->bytes_submitted = 0;
             cl->bytes_played    = 0;
+            cl->tail_ticks      = 0;
             cl->vol_l           = 0xFFFFu;
             cl->vol_r           = 0xFFFFu;
             cl->in_use          = 1;
@@ -1083,6 +1963,7 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
                 if (cl->in_use && cl->w_pos == w_start) {
                     cl->w_pos += want;
                     cl->bytes_submitted += want;
+                    cl->tail_ticks = 0u;
                 } else {
                     want = 0u;
                 }
@@ -1115,9 +1996,19 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
             irq_restore(fl);
 
             if (want > 0u && lin_src >= 0x10000UL && (lin_src + want) > lin_src) {
+                int locked = 0;
                 u32 first_pg = lin_src >> 12;
                 u32 npages = ((lin_src + want - 1u) >> 12) - first_pg + 1u;
-                if (vmm_LinPageLock(first_pg, npages, 0)) {
+                int can_copy = 0;
+                if (vmm_GetVmmReenterCount() == 0u) {
+                    if (vmm_LinPageLock(first_pg, npages, 0)) {
+                        locked = 1;
+                        can_copy = 1;
+                    }
+                } else if (is_range_present(lin_src, want)) {
+                    can_copy = 1;
+                }
+                if (can_copy) {
                     const u8 *src = (const u8 *)lin_src;
                     u32 woff = w_start & CLIENT_RING_MASK;
                     u32 first = CLIENT_RING_BYTES - woff;
@@ -1126,11 +2017,12 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
                     if (want > first) {
                         k_memcpy(cl->ring, src + first, want - first);
                     }
-                    vmm_LinPageUnLock(first_pg, npages, 0);
+                    if (locked) vmm_LinPageUnLock(first_pg, npages, 0);
                     fl = irq_save_disable();
                     if (cl->in_use && cl->w_pos == w_start) {
                         cl->w_pos += want;
                         cl->bytes_submitted += want;
+                        cl->tail_ticks = 0u;
                     } else {
                         want = 0u;
                     }
@@ -1154,34 +2046,38 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
         viosnd_flush_unlocks();
         if (g_snd.initialized && bx < VIOSND9_MAX_CLIENTS &&
             user_lin >= 0x10000UL && npages >= 1u && npages <= 4096u) {
-            u32 first_pg = user_lin >> 12;
-            u32 off = user_lin & 0xFFFu;
-            u32 gbase = vmm_LinPageLock(first_pg, npages, PAGEMAPGLOBAL);
-            if (gbase) {
-                u32 i, placed = 0;
-                u32 fl = irq_save_disable();
-                for (i = 0; i < VIOSND_MAX_LOCKS; i++) {
-                    if (!g_snd.locks[i].in_use) {
-                        g_snd.locks[i].in_use = 1u;
-                        g_snd.locks[i].pending_unlock = 0u;
-                        g_snd.locks[i].owner_slot = (u8)bx;
-                        g_snd.locks[i].global_lin = gbase + off;
-                        g_snd.locks[i].npages = npages;
-                        placed = 1u;
-                        break;
+            if (vmm_GetVmmReenterCount() != 0u) {
+                if (user_lin >= 0x80000000UL) global_lin = user_lin;
+            } else {
+                u32 first_pg = user_lin >> 12;
+                u32 off = user_lin & 0xFFFu;
+                u32 gbase = vmm_LinPageLock(first_pg, npages, PAGEMAPGLOBAL);
+                if (gbase) {
+                    u32 i, placed = 0;
+                    u32 fl = irq_save_disable();
+                    for (i = 0; i < VIOSND_MAX_LOCKS; i++) {
+                        if (!g_snd.locks[i].in_use) {
+                            g_snd.locks[i].in_use = 1u;
+                            g_snd.locks[i].pending_unlock = 0u;
+                            g_snd.locks[i].owner_slot = (u8)bx;
+                            g_snd.locks[i].global_lin = gbase + off;
+                            g_snd.locks[i].npages = npages;
+                            placed = 1u;
+                            break;
+                        }
                     }
-                }
-                irq_restore(fl);
-                if (placed) {
-                    global_lin = gbase + off;
-                    if (g_snd.lock_log_cnt < 4u) {
-                        g_snd.lock_log_cnt++;
-                        dbg_str("[viosnd9] PAGEMAPGLOBAL lock user="); dbg_hex(user_lin);
-                        dbg_str(" -> global="); dbg_hex(global_lin);
-                        dbg_str(" pages="); dbg_dec(npages); dbg_str("\r\n");
+                    irq_restore(fl);
+                    if (placed) {
+                        global_lin = gbase + off;
+                        if (g_snd.lock_log_cnt < 4u) {
+                            g_snd.lock_log_cnt++;
+                            dbg_str("[viosnd9] PAGEMAPGLOBAL lock user="); dbg_hex(user_lin);
+                            dbg_str(" -> global="); dbg_hex(global_lin);
+                            dbg_str(" pages="); dbg_dec(npages); dbg_str("\r\n");
+                        }
+                    } else {
+                        vmm_LinPageUnLock(gbase >> 12, npages, PAGEMAPGLOBAL);
                     }
-                } else {
-                    vmm_LinPageUnLock(gbase >> 12, npages, PAGEMAPGLOBAL);
                 }
             }
         }
@@ -1212,6 +2108,10 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
     case VIOSND_API_PUMP: {
         u32 played = 0;
         viosnd_pump();
+        if (g_snd.ds_playing && g_snd.ds_timer_handle == 0u) {
+            viosnd_arm_ring0_timer(DS_TIMER_MS);
+            if (g_snd.ds_timer_handle != 0u) g_snd.ds_timer_rearms++;
+        }
         if (bx < VIOSND9_MAX_CLIENTS) {
             played = g_snd.clients[bx].bytes_played;
         }

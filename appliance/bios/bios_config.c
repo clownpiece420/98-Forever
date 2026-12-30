@@ -737,12 +737,12 @@ static const bios_item_spec_t k_bios_items[] = {
         .kind        = BIOS_KIND_ENUM,
         .opt_count   = 3,
         .opts        = {
+            { "512",  "512 (10.7ms Fast)" },
             { "1024", "1024 (21.3ms Bal.)" },
             { "2048", "2048 (42.7ms Safe)" },
-            { "512",  "512 (10.7ms Fast)" },
         },
         .default_idx = 0,
-        .safe_idx    = 1,
+        .safe_idx    = 2,
         .help        = {
             "Sets PipeWire audio",
             "buffer quantum @ 48 kHz.",
