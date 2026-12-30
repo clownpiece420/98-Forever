@@ -20,7 +20,7 @@ portal-hostd: portal_hostd.c xwm_clipboard.c xwm_clipboard.h portal_proto.h stag
 	$(CC) -O2 -Wall -Wextra -o $@ portal_hostd.c xwm_clipboard.c -lX11 -lXext -lXtst -lXfixes -lpng -lz -ldl
 
 portal98.exe: portal98.c portal_proto.h stage3_ipc.h
-	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ portal98.c -lkernel32 -luser32 -lgdi32 -lshell32 -lole32 -lws2_32
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ portal98.c -lkernel32 -luser32 -lgdi32 -lcomdlg32 -lshell32 -lole32 -lws2_32
 
 win98bridge.exe: win98bridge.c bridge_proto.h
 	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ win98bridge.c -lkernel32 -luser32 -lshell32 -ladvapi32 -lws2_32

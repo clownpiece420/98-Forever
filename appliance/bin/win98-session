@@ -135,50 +135,6 @@ audio/ogg=portal-open.desktop
 application/vnd.debian.binary-package=portal-open.desktop
 application/x-deb=portal-open.desktop
 MIMEEOF
-# Seed classic Win98-styled LXTerminal defaults once (never overwrite user Preferences changes)
-mkdir -p "${WIN98_DATA_DIR}/.config/lxterminal" 2>/dev/null || true
-if [[ ! -f "${WIN98_DATA_DIR}/.config/lxterminal/lxterminal.conf" ]]; then
-  cat > "${WIN98_DATA_DIR}/.config/lxterminal/lxterminal.conf" <<'LXTEOF'
-[general]
-fontname=DejaVu Sans Mono 11
-selchars=-A-Za-z0-9,./?%&#:_
-scrollback=10000
-bgcolor=rgb(0,0,0)
-fgcolor=rgb(192,192,192)
-palette_color_0=rgb(0,0,0)
-palette_color_1=rgb(170,0,0)
-palette_color_2=rgb(0,170,0)
-palette_color_3=rgb(170,115,0)
-palette_color_4=rgb(48,108,216)
-palette_color_5=rgb(170,0,170)
-palette_color_6=rgb(0,170,170)
-palette_color_7=rgb(192,192,192)
-palette_color_8=rgb(112,112,112)
-palette_color_9=rgb(255,85,85)
-palette_color_10=rgb(85,255,85)
-palette_color_11=rgb(255,255,85)
-palette_color_12=rgb(85,155,255)
-palette_color_13=rgb(255,85,255)
-palette_color_14=rgb(85,255,255)
-palette_color_15=rgb(255,255,255)
-color_preset=Custom
-disallowbold=false
-boldbright=true
-cursorblinks=true
-cursorunderline=true
-audiblebell=false
-visualbell=false
-geometry_columns=90
-geometry_rows=28
-hidescrollbar=false
-hidemenubar=false
-hideclosebutton=false
-hidepointer=false
-disablef10=false
-disablealt=false
-disableconfirm=false
-LXTEOF
-fi
 if ! grep -q "file://${WIN98_C_MOUNT}" "${WIN98_DATA_DIR}/.config/gtk-3.0/bookmarks" 2>/dev/null; then
   printf 'file://%s Windows 98 (C:)\nfile://%s Shared Folder\n' \
     "${WIN98_C_MOUNT}" "${WIN98_SHARED_DIR}" >> "${WIN98_DATA_DIR}/.config/gtk-3.0/bookmarks"

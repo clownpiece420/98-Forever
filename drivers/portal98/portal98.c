@@ -20,6 +20,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <ole2.h>
+#include <commdlg.h>
 #include <stdint.h>
 
 #include "portal_proto.h"
@@ -135,6 +136,28 @@ typedef struct viogpu_portal_shm {
 #define WM_APP_INPUT_SHAPE  (WM_APP + 21)
 #define WM_APP_CLIP_UTF8    (WM_APP + 22)
 #define WM_APP_SLOT_READY   (WM_APP + 23)
+#define WM_APP_TERM_STATE   (WM_APP + 24)
+
+/* Native Win32 Terminal Menu Bar Command IDs (when hosting Linux Terminal) */
+#define IDM_TERM_NEW_WIN    4001
+#define IDM_TERM_EXIT       4002
+#define IDM_TERM_COPY       4010
+#define IDM_TERM_PASTE      4011
+#define IDM_TERM_CLEAR      4012
+#define IDM_TERM_ZOOM_IN    4020
+#define IDM_TERM_ZOOM_OUT   4021
+#define IDM_TERM_ZOOM_RST   4022
+#define IDM_TERM_SCROLLBAR  4023
+#define IDM_TERM_SCH_BASE   4030  /* 4030..4036 (7 presets) */
+#define IDM_TERM_CUST_FG    4040
+#define IDM_TERM_CUST_BG    4041
+#define IDM_TERM_FONT_BASE  4050  /* 4050..4053 (4 font families) */
+#define IDM_TERM_SIZE_BASE  4060  /* 4060..4066 (7 sizes) */
+#define IDM_TERM_CUR_BLOCK  4070
+#define IDM_TERM_CUR_IBEAM  4071
+#define IDM_TERM_CUR_UNDER  4072
+#define IDM_TERM_CUR_BLINK  4073
+#define IDM_TERM_ABOUT      4080
 
 #define TIMER_RESIZE        1
 #define TIMER_CLIP_PULL     2
@@ -612,6 +635,17 @@ static HWND             g_next_cb_viewer = NULL;
 static int              g_setting_clip   = 0;
 static int              g_cb_dirty       = 0;
 
+/* Native Win32 Terminal Menu State (synced with host portal-term VTE engine) */
+static portal_term_state_t g_term_state = {
+    0u, 11u, 2u, 1u, 1u, 0u, 0u, 0x00C0C0C0u, 0x00000000u, "DejaVu Sans Mono"
+};
+static COLORREF            g_term_custom_pal[16] = {
+    RGB(0,0,0), RGB(192,192,192), RGB(0,16,0), RGB(51,255,51),
+    RGB(20,10,0), RGB(255,176,0), RGB(0,0,128), RGB(232,232,232),
+    RGB(13,17,23), RGB(230,237,243), RGB(255,255,255), RGB(48,108,216),
+    RGB(0,170,170), RGB(170,0,0), RGB(0,170,0), RGB(170,115,0)
+};
+
 /* Static Receive / Tile Buffers (Worker Thread Only) */
 static uint8_t          g_rx_buf[65536];
 static uint32_t         g_tile_px[PORTAL_TILE_SIZE * PORTAL_TILE_SIZE];
@@ -676,6 +710,7 @@ static void drain_app_msgs(HWND h) {
         case WM_APP_SLOT_UPDATE:
         case WM_APP_SIZE_HINTS:
         case WM_APP_INPUT_SHAPE:
+        case WM_APP_TERM_STATE:
             if (m.lParam) HeapFree(GetProcessHeap(), 0, (void *)m.lParam);
             break;
         default:
@@ -1500,7 +1535,7 @@ static void save_window_geometry(portal_win_t *pw) {
         DWORD st  = (DWORD)GetWindowLongA(pw->hwnd, GWL_STYLE) & ~(DWORD)(WS_MINIMIZE | WS_MAXIMIZE);
         DWORD exs = (DWORD)GetWindowLongA(pw->hwnd, GWL_EXSTYLE);
         RECT adj = { 0, 0, 0, 0 };
-        if (AdjustWindowRectEx(&adj, st, FALSE, exs)) {
+        if (AdjustWindowRectEx(&adj, st, GetMenu(pw->hwnd) != NULL, exs)) {
             rw -= (adj.right - adj.left);
             rh -= (adj.bottom - adj.top);
         }
@@ -2307,6 +2342,18 @@ static DWORD WINAPI net_thread_proc(LPVOID param) {
                 break;
             }
 
+            case PMSG_TERM_STATE: {
+                if (hdr.len >= sizeof(portal_term_state_t)) {
+                    portal_term_state_t *ts = (portal_term_state_t *)HeapAlloc(GetProcessHeap(), 0, sizeof(*ts));
+                    if (ts) {
+                        m_memcpy(ts, rx_ptr, sizeof(*ts));
+                        ts->font_name[sizeof(ts->font_name) - 1u] = '\0';
+                        post_app_ptr(WM_APP_TERM_STATE, 0, ts);
+                    }
+                }
+                break;
+            }
+
             default:
                 break;
             }
@@ -2389,7 +2436,7 @@ static void get_nc_overhead(const portal_win_t *pw, int *out_w, int *out_h) {
     DWORD st  = (DWORD)GetWindowLongA(pw->hwnd, GWL_STYLE) & ~(DWORD)(WS_MINIMIZE | WS_MAXIMIZE);
     DWORD exs = (DWORD)GetWindowLongA(pw->hwnd, GWL_EXSTYLE);
     RECT adj = { 0, 0, 0, 0 };
-    if (AdjustWindowRectEx(&adj, st, FALSE, exs)) {
+    if (AdjustWindowRectEx(&adj, st, GetMenu(pw->hwnd) != NULL, exs)) {
         *out_w = (int)(adj.right - adj.left);
         *out_h = (int)(adj.bottom - adj.top);
     }
@@ -3034,7 +3081,7 @@ static void apply_csd_mode(portal_win_t *pw, int enable, int self_mr, uint16_t m
         if (was_zoomed) style |= WS_MAXIMIZE;
         SetWindowLongA(hwnd, GWL_STYLE, style);
         RECT wr = { 0, 0, (LONG)pw->want_w, (LONG)pw->want_h };
-        AdjustWindowRectEx(&wr, (DWORD)(style & ~WS_MAXIMIZE), FALSE, (DWORD)GetWindowLongA(hwnd, GWL_EXSTYLE));
+        AdjustWindowRectEx(&wr, (DWORD)(style & ~WS_MAXIMIZE), GetMenu(hwnd) != NULL, (DWORD)GetWindowLongA(hwnd, GWL_EXSTYLE));
         SetWindowPos(hwnd, NULL, cur_rc.left, cur_rc.top,
                      wr.right - wr.left, wr.bottom - wr.top,
                      SWP_NOZORDER | SWP_FRAMECHANGED | swp_show);
@@ -3287,6 +3334,327 @@ static void reveal_staged_window(portal_win_t *pw) {
     refresh_all_shm_rects();
 }
 
+/* ============================================================================
+ * Native Win32 Terminal Menu Bar & Settings (wraps host libvte-2.91 cleanly)
+ * ============================================================================ */
+static const char *const k_term_fonts[4] = {
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Mono",
+    "Monospace"
+};
+static const uint8_t k_term_sizes[7] = { 9, 10, 11, 12, 14, 16, 18 };
+
+static int m_strieq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return (*a == *b) ? 1 : 0;
+}
+
+static int is_term_app(void) {
+    return (m_strieq(g_app_name, "term") || m_strieq(g_app_name, "portal-term")) ? 1 : 0;
+}
+
+static void sync_term_menu_checks(HMENU hm) {
+    int i;
+    if (!hm) return;
+    CheckMenuItem(hm, IDM_TERM_SCROLLBAR,
+                  MF_BYCOMMAND | (g_term_state.show_scrollbar ? MF_CHECKED : MF_UNCHECKED));
+    for (i = 0; i < 7; i++) {
+        UINT chk = (!g_term_state.use_custom_colors && g_term_state.scheme == (uint8_t)i)
+                   ? MF_CHECKED : MF_UNCHECKED;
+        CheckMenuItem(hm, (UINT)(IDM_TERM_SCH_BASE + i), MF_BYCOMMAND | chk);
+    }
+    for (i = 0; i < 4; i++) {
+        UINT chk = m_strieq(g_term_state.font_name, k_term_fonts[i]) ? MF_CHECKED : MF_UNCHECKED;
+        CheckMenuItem(hm, (UINT)(IDM_TERM_FONT_BASE + i), MF_BYCOMMAND | chk);
+    }
+    for (i = 0; i < 7; i++) {
+        UINT chk = (g_term_state.font_size == k_term_sizes[i]) ? MF_CHECKED : MF_UNCHECKED;
+        CheckMenuItem(hm, (UINT)(IDM_TERM_SIZE_BASE + i), MF_BYCOMMAND | chk);
+    }
+    CheckMenuItem(hm, IDM_TERM_CUR_BLOCK,
+                  MF_BYCOMMAND | (g_term_state.cursor_shape == 0u ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hm, IDM_TERM_CUR_IBEAM,
+                  MF_BYCOMMAND | (g_term_state.cursor_shape == 1u ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hm, IDM_TERM_CUR_UNDER,
+                  MF_BYCOMMAND | (g_term_state.cursor_shape == 2u ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hm, IDM_TERM_CUR_BLINK,
+                  MF_BYCOMMAND | (g_term_state.cursor_blink ? MF_CHECKED : MF_UNCHECKED));
+}
+
+static void sync_all_term_menus(void) {
+    uint16_t i;
+    for (i = 0; i < MAX_PORTAL_WINS; i++) {
+        if (g_wins[i].in_use && g_wins[i].hwnd) {
+            HMENU hm = GetMenu(g_wins[i].hwnd);
+            if (hm) {
+                sync_term_menu_checks(hm);
+                DrawMenuBar(g_wins[i].hwnd);
+            }
+        }
+    }
+}
+
+static HMENU build_term_menu(void) {
+    HMENU hbar  = CreateMenu();
+    HMENU hfile = CreatePopupMenu();
+    HMENU hedit = CreatePopupMenu();
+    HMENU hview = CreatePopupMenu();
+    HMENU hset  = CreatePopupMenu();
+    HMENU hsch  = CreatePopupMenu();
+    HMENU hfont = CreatePopupMenu();
+    HMENU hsz   = CreatePopupMenu();
+    HMENU hcur  = CreatePopupMenu();
+    HMENU hhelp = CreatePopupMenu();
+    if (!hbar || !hfile || !hedit || !hview || !hset || !hsch || !hfont || !hsz || !hcur || !hhelp) {
+        if (hbar)  DestroyMenu(hbar);
+        if (hfile) DestroyMenu(hfile);
+        if (hedit) DestroyMenu(hedit);
+        if (hview) DestroyMenu(hview);
+        if (hset)  DestroyMenu(hset);
+        if (hsch)  DestroyMenu(hsch);
+        if (hfont) DestroyMenu(hfont);
+        if (hsz)   DestroyMenu(hsz);
+        if (hcur)  DestroyMenu(hcur);
+        if (hhelp) DestroyMenu(hhelp);
+        return NULL;
+    }
+
+    AppendMenuA(hfile, MF_STRING, IDM_TERM_NEW_WIN, "&New Window");
+    AppendMenuA(hfile, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(hfile, MF_STRING, IDM_TERM_EXIT,    "E&xit\tAlt+F4");
+
+    AppendMenuA(hedit, MF_STRING, IDM_TERM_COPY,  "&Copy\tCtrl+Shift+C");
+    AppendMenuA(hedit, MF_STRING, IDM_TERM_PASTE, "&Paste\tCtrl+Shift+V");
+    AppendMenuA(hedit, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(hedit, MF_STRING, IDM_TERM_CLEAR, "Clear &Scrollback");
+
+    AppendMenuA(hview, MF_STRING, IDM_TERM_ZOOM_IN,   "Zoom &In\tCtrl++");
+    AppendMenuA(hview, MF_STRING, IDM_TERM_ZOOM_OUT,  "Zoom &Out\tCtrl+-");
+    AppendMenuA(hview, MF_STRING, IDM_TERM_ZOOM_RST,  "&Reset Zoom\tCtrl+0");
+    AppendMenuA(hview, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(hview, MF_STRING, IDM_TERM_SCROLLBAR, "Show &Scrollbar");
+
+    AppendMenuA(hsch, MF_STRING, IDM_TERM_SCH_BASE + 0, "Windows 98 Classic (VGA)");
+    AppendMenuA(hsch, MF_STRING, IDM_TERM_SCH_BASE + 1, "High Contrast White");
+    AppendMenuA(hsch, MF_STRING, IDM_TERM_SCH_BASE + 2, "Green Phosphor CRT");
+    AppendMenuA(hsch, MF_STRING, IDM_TERM_SCH_BASE + 3, "Amber Phosphor CRT");
+    AppendMenuA(hsch, MF_STRING, IDM_TERM_SCH_BASE + 4, "Classic Blue (BIOS / DOS)");
+    AppendMenuA(hsch, MF_STRING, IDM_TERM_SCH_BASE + 5, "Modern Dark");
+    AppendMenuA(hsch, MF_STRING, IDM_TERM_SCH_BASE + 6, "Classic Light (Paper)");
+
+    AppendMenuA(hfont, MF_STRING, IDM_TERM_FONT_BASE + 0, "DejaVu Sans Mono");
+    AppendMenuA(hfont, MF_STRING, IDM_TERM_FONT_BASE + 1, "Liberation Mono");
+    AppendMenuA(hfont, MF_STRING, IDM_TERM_FONT_BASE + 2, "Noto Mono");
+    AppendMenuA(hfont, MF_STRING, IDM_TERM_FONT_BASE + 3, "Monospace (System)");
+
+    AppendMenuA(hsz, MF_STRING, IDM_TERM_SIZE_BASE + 0, "9 pt");
+    AppendMenuA(hsz, MF_STRING, IDM_TERM_SIZE_BASE + 1, "10 pt");
+    AppendMenuA(hsz, MF_STRING, IDM_TERM_SIZE_BASE + 2, "11 pt");
+    AppendMenuA(hsz, MF_STRING, IDM_TERM_SIZE_BASE + 3, "12 pt");
+    AppendMenuA(hsz, MF_STRING, IDM_TERM_SIZE_BASE + 4, "14 pt");
+    AppendMenuA(hsz, MF_STRING, IDM_TERM_SIZE_BASE + 5, "16 pt");
+    AppendMenuA(hsz, MF_STRING, IDM_TERM_SIZE_BASE + 6, "18 pt");
+
+    AppendMenuA(hcur, MF_STRING, IDM_TERM_CUR_UNDER, "Underline (DOS)");
+    AppendMenuA(hcur, MF_STRING, IDM_TERM_CUR_BLOCK, "Block");
+    AppendMenuA(hcur, MF_STRING, IDM_TERM_CUR_IBEAM, "Vertical Bar (I-Beam)");
+    AppendMenuA(hcur, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(hcur, MF_STRING, IDM_TERM_CUR_BLINK, "Blinking Cursor");
+
+    AppendMenuA(hset, MF_POPUP, (UINT_PTR)hsch,  "&Color Scheme");
+    AppendMenuA(hset, MF_STRING, IDM_TERM_CUST_FG, "Custom &Text Color...");
+    AppendMenuA(hset, MF_STRING, IDM_TERM_CUST_BG, "Custom &Background Color...");
+    AppendMenuA(hset, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(hset, MF_POPUP, (UINT_PTR)hfont, "&Font Family");
+    AppendMenuA(hset, MF_POPUP, (UINT_PTR)hsz,   "Font &Size");
+    AppendMenuA(hset, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(hset, MF_POPUP, (UINT_PTR)hcur,  "C&ursor Style");
+
+    AppendMenuA(hhelp, MF_STRING, IDM_TERM_ABOUT, "&About Linux Terminal...");
+
+    AppendMenuA(hbar, MF_POPUP, (UINT_PTR)hfile, "&File");
+    AppendMenuA(hbar, MF_POPUP, (UINT_PTR)hedit, "&Edit");
+    AppendMenuA(hbar, MF_POPUP, (UINT_PTR)hview, "&View");
+    AppendMenuA(hbar, MF_POPUP, (UINT_PTR)hset,  "&Settings");
+    AppendMenuA(hbar, MF_POPUP, (UINT_PTR)hhelp, "&Help");
+
+    sync_term_menu_checks(hbar);
+    return hbar;
+}
+
+static void send_term_cmd(uint8_t op, uint8_t a, uint8_t b, uint32_t color, const char *text) {
+    portal_term_cmd_t tc;
+    if (!g_connected) return;
+    m_memset(&tc, 0, sizeof(tc));
+    tc.op    = op;
+    tc.a     = a;
+    tc.b     = b;
+    tc.color = color;
+    if (text && text[0]) m_strcopy(tc.text, sizeof(tc.text), text);
+    send_msg(PMSG_TERM_CMD, &tc, sizeof(tc));
+}
+
+static const uint32_t k_term_scheme_fg[7] = {
+    0x00C0C0C0u, 0x00FFFFFFu, 0x0033FF33u, 0x00FFB000u,
+    0x00E8E8E8u, 0x00E6EDF3u, 0x00000000u
+};
+static const uint32_t k_term_scheme_bg[7] = {
+    0x00000000u, 0x00000000u, 0x00001000u, 0x00140A00u,
+    0x00000080u, 0x000D1117u, 0x00FFFFFFu
+};
+
+static void handle_term_command(HWND hwnd, WORD id) {
+    portal_win_t *pw = (portal_win_t *)(uintptr_t)GetWindowLongA(hwnd, GWL_USERDATA);
+    if (id == IDM_TERM_NEW_WIN) {
+        char exe_path[260], cmdline[300];
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        if (GetModuleFileNameA(NULL, exe_path, sizeof(exe_path)) > 0) {
+            m_strcopy(cmdline, sizeof(cmdline), "\"");
+            m_strcat(cmdline, sizeof(cmdline), exe_path);
+            m_strcat(cmdline, sizeof(cmdline), "\" term");
+            m_memset(&si, 0, sizeof(si));
+            m_memset(&pi, 0, sizeof(pi));
+            si.cb = sizeof(si);
+            if (CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+        return;
+    }
+    if (id == IDM_TERM_EXIT) {
+        PostMessageA(hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (id == IDM_TERM_COPY) {
+        send_term_cmd(PTERM_COPY, 0, 0, 0, NULL);
+        return;
+    }
+    if (id == IDM_TERM_PASTE) {
+        if (g_connected) push_win98_clipboard_to_linux();
+        send_term_cmd(PTERM_PASTE, 0, 0, 0, NULL);
+        return;
+    }
+    if (id == IDM_TERM_CLEAR) {
+        send_term_cmd(PTERM_CLEAR, 0, 0, 0, NULL);
+        return;
+    }
+    if (id == IDM_TERM_ZOOM_IN)  { send_term_cmd(PTERM_ZOOM_IN, 0, 0, 0, NULL); return; }
+    if (id == IDM_TERM_ZOOM_OUT) { send_term_cmd(PTERM_ZOOM_OUT, 0, 0, 0, NULL); return; }
+    if (id == IDM_TERM_ZOOM_RST) { send_term_cmd(PTERM_ZOOM_RESET, 0, 0, 0, NULL); return; }
+    if (id == IDM_TERM_SCROLLBAR) {
+        g_term_state.show_scrollbar = g_term_state.show_scrollbar ? 0u : 1u;
+        sync_all_term_menus();
+        send_term_cmd(PTERM_SET_SCROLLBAR, g_term_state.show_scrollbar, 0, 0, NULL);
+        return;
+    }
+    if (id >= IDM_TERM_SCH_BASE && id < IDM_TERM_SCH_BASE + 7) {
+        uint8_t idx = (uint8_t)(id - IDM_TERM_SCH_BASE);
+        g_term_state.scheme = idx;
+        g_term_state.use_custom_colors = 0u;
+        sync_all_term_menus();
+        send_term_cmd(PTERM_SET_SCHEME, idx, 0, 0, NULL);
+        return;
+    }
+    if (id == IDM_TERM_CUST_FG || id == IDM_TERM_CUST_BG) {
+        CHOOSECOLORA cc;
+        uint8_t sidx = (g_term_state.scheme < 7u) ? g_term_state.scheme : 0u;
+        uint32_t cur_fg = g_term_state.use_custom_colors ? g_term_state.custom_fg : k_term_scheme_fg[sidx];
+        uint32_t cur_bg = g_term_state.use_custom_colors ? g_term_state.custom_bg : k_term_scheme_bg[sidx];
+        uint32_t cur = (id == IDM_TERM_CUST_FG) ? cur_fg : cur_bg;
+        m_memset(&cc, 0, sizeof(cc));
+        cc.lStructSize  = sizeof(cc);
+        cc.hwndOwner    = hwnd;
+        cc.rgbResult    = RGB((cur >> 16) & 0xFFu, (cur >> 8) & 0xFFu, cur & 0xFFu);
+        cc.lpCustColors = g_term_custom_pal;
+        cc.Flags        = CC_RGBINIT | CC_FULLOPEN;
+        if (pw) {
+            pw->in_menu_loop = 1;
+            refresh_all_shm_rects();
+        }
+        BOOL ok = ChooseColorA(&cc);
+        if (pw) {
+            pw->in_menu_loop = 0;
+            refresh_all_shm_rects();
+        }
+        if (ok) {
+            uint32_t rgb = ((uint32_t)GetRValue(cc.rgbResult) << 16) |
+                           ((uint32_t)GetGValue(cc.rgbResult) << 8)  |
+                           ((uint32_t)GetBValue(cc.rgbResult));
+            if (!g_term_state.use_custom_colors) {
+                g_term_state.custom_fg = cur_fg;
+                g_term_state.custom_bg = cur_bg;
+            }
+            g_term_state.use_custom_colors = 1u;
+            if (id == IDM_TERM_CUST_FG) {
+                g_term_state.custom_fg = rgb;
+                send_term_cmd(PTERM_SET_CUSTOM_FG, 0, 0, rgb, NULL);
+            } else {
+                g_term_state.custom_bg = rgb;
+                send_term_cmd(PTERM_SET_CUSTOM_BG, 0, 0, rgb, NULL);
+            }
+            sync_all_term_menus();
+        }
+        return;
+    }
+    if (id >= IDM_TERM_FONT_BASE && id < IDM_TERM_FONT_BASE + 4) {
+        const char *fn = k_term_fonts[id - IDM_TERM_FONT_BASE];
+        m_strcopy(g_term_state.font_name, sizeof(g_term_state.font_name), fn);
+        sync_all_term_menus();
+        send_term_cmd(PTERM_SET_FONT_NAME, 0, 0, 0, fn);
+        return;
+    }
+    if (id >= IDM_TERM_SIZE_BASE && id < IDM_TERM_SIZE_BASE + 7) {
+        uint8_t sz = k_term_sizes[id - IDM_TERM_SIZE_BASE];
+        g_term_state.font_size = sz;
+        sync_all_term_menus();
+        send_term_cmd(PTERM_SET_FONT_SIZE, sz, 0, 0, NULL);
+        return;
+    }
+    if (id == IDM_TERM_CUR_BLOCK || id == IDM_TERM_CUR_IBEAM || id == IDM_TERM_CUR_UNDER) {
+        g_term_state.cursor_shape = (id == IDM_TERM_CUR_BLOCK) ? 0u : ((id == IDM_TERM_CUR_IBEAM) ? 1u : 2u);
+        sync_all_term_menus();
+        send_term_cmd(PTERM_SET_CURSOR, g_term_state.cursor_shape, g_term_state.cursor_blink, 0, NULL);
+        return;
+    }
+    if (id == IDM_TERM_CUR_BLINK) {
+        g_term_state.cursor_blink = g_term_state.cursor_blink ? 0u : 1u;
+        sync_all_term_menus();
+        send_term_cmd(PTERM_SET_CURSOR, g_term_state.cursor_shape, g_term_state.cursor_blink, 0, NULL);
+        return;
+    }
+    if (id == IDM_TERM_ABOUT) {
+        if (pw) {
+            pw->in_menu_loop = 1;
+            refresh_all_shm_rects();
+        }
+        MessageBoxA(
+            hwnd,
+            "98-Forever Linux Host Terminal\r\n\r\n"
+            "Native Windows 98 SE Win32 chrome & menu bar\r\n"
+            "wrapping Debian 13 libvte-2.91 (UTF-8 / 256-color / TrueColor).\r\n\r\n"
+            "Shortcuts:\r\n"
+            "  Ctrl+Shift+C / V  - Copy / Paste\r\n"
+            "  Ctrl++ / - / 0    - Zoom In / Out / Reset\r\n"
+            "  Settings menu     - Live Font, Color Scheme & Cursor",
+            "About Linux Terminal",
+            MB_OK | MB_ICONINFORMATION
+        );
+        if (pw) {
+            pw->in_menu_loop = 0;
+            refresh_all_shm_rects();
+        }
+        return;
+    }
+}
+
 static void handle_subwin_open(const portal_subwin_open_t *sw) {
     if (!sw || sw->win_id == 0 || sw->win_id >= MAX_PORTAL_WINS) return;
     portal_win_t *pw = &g_wins[sw->win_id];
@@ -3412,6 +3780,7 @@ static void handle_subwin_open(const portal_subwin_open_t *sw) {
         }
     }
 
+    HMENU hmenu = NULL;
     if (pw->fullscreen) {
         int scr_w = GetSystemMetrics(SM_CXSCREEN);
         int scr_h = GetSystemMetrics(SM_CYSCREEN);
@@ -3467,8 +3836,11 @@ static void handle_subwin_open(const portal_subwin_open_t *sw) {
         style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
         if (pw->no_resize) style &= ~(DWORD)(WS_THICKFRAME | WS_MAXIMIZEBOX);
         if (pw->clickthrough) exstyle |= WS_EX_TRANSPARENT;
+        if (!pw->is_transient && is_term_app()) {
+            hmenu = build_term_menu();
+        }
         RECT adj = { 0, 0, ww, wh };
-        AdjustWindowRectEx(&adj, style, FALSE, exstyle);
+        AdjustWindowRectEx(&adj, style, hmenu != NULL, exstyle);
         if (!used_saved_xy) {
             wx += adj.left;
             wy += adj.top;
@@ -3485,9 +3857,10 @@ static void handle_subwin_open(const portal_subwin_open_t *sw) {
         pw->title,
         style,
         wx, wy, ww, wh,
-        hparent, NULL, g_hinst, (LPVOID)pw
+        hparent, hmenu, g_hinst, (LPVOID)pw
     );
     if (!h) {
+        if (hmenu) DestroyMenu(hmenu);
         destroy_subwin_entry(pw);
         return;
     }
@@ -4074,7 +4447,7 @@ static LRESULT CALLBACK portal_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                         DWORD st  = (DWORD)GetWindowLongA(tw->hwnd, GWL_STYLE) & ~(DWORD)(WS_MINIMIZE | WS_MAXIMIZE);
                         DWORD exs = (DWORD)GetWindowLongA(tw->hwnd, GWL_EXSTYLE);
                         RECT adj = { 0, 0, ww, wh };
-                        AdjustWindowRectEx(&adj, st, FALSE, exs);
+                        AdjustWindowRectEx(&adj, st, GetMenu(tw->hwnd) != NULL, exs);
                         wx += adj.left; wy += adj.top;
                         ww = adj.right - adj.left; wh = adj.bottom - adj.top;
                     }
@@ -4831,6 +5204,26 @@ static LRESULT CALLBACK portal_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         refresh_all_shm_rects();
         save_window_geometry(pw);
         return 0;
+
+    case WM_APP_TERM_STATE: {
+        portal_term_state_t *ts = (portal_term_state_t *)lp;
+        if (ts) {
+            m_memcpy(&g_term_state, ts, sizeof(g_term_state));
+            g_term_state.font_name[sizeof(g_term_state.font_name) - 1u] = '\0';
+            HeapFree(GetProcessHeap(), 0, ts);
+            sync_all_term_menus();
+        }
+        return 0;
+    }
+
+    case WM_COMMAND: {
+        WORD cmd_id = LOWORD(wp);
+        if (cmd_id >= 4000 && cmd_id <= 4099) {
+            handle_term_command(hwnd, cmd_id);
+            return 0;
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp);
+    }
 
     case WM_ENTERMENULOOP:
         pw->in_menu_loop = 1;

@@ -813,10 +813,10 @@ def emit_run_wrapper(slug: str, exec_cmd: str, is_terminal: bool) -> str | None:
                 quoted = exec_cmd
             body = (
                 "#!/bin/sh\n"
-                "export TERM=xterm-256color GDK_BACKEND=x11 GTK_CSD=0\n"
-                "if [ -x /usr/bin/lxterminal ]; then\n"
+                "export TERM=xterm-256color COLORTERM=truecolor GDK_BACKEND=x11 GTK_CSD=0\n"
+                "if [ -x /usr/local/bin/portal-term ]; then\n"
                 "  [ -r /usr/share/themes/Win98-Classic/gtk-3.0/gtk.css ] && export GTK_THEME=Win98-Classic\n"
-                f"  exec /usr/bin/lxterminal --no-remote -e {quoted} \"$@\"\n"
+                f"  exec /usr/local/bin/portal-term -e {quoted} \"$@\"\n"
                 "fi\n"
                 "exec xterm -tn xterm-256color -fa 'DejaVu Sans Mono' -fs 11 -bg '#000000' -fg '#c0c0c0' "
                 "-sl 10000 -sb -rightbar -bc -uc "

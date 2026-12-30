@@ -693,6 +693,7 @@ typedef struct session {
     int        broker_fd;
     char       broker_sock_path[128];
     char       broker_info_path[128];
+    char       term_sock_path[128];  /* portal-term live VTE control socket (0600) */
     char       app_norm[256];
     char       browser_profile[512]; /* Chromium --user-data-dir (or Falkon --profile name) */
     int        browser_is_falkon;    /* 1 if explicitly running Falkon or fallback */
@@ -4743,6 +4744,7 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
             }
             int skip_nv550_shim = (sync_disabled ||
                                    strcmp(app_base, "term") == 0 ||
+                                   strcmp(app_base, "portal-term") == 0 ||
                                    strcmp(app_base, "lxterminal") == 0 ||
                                    strcmp(app_base, "xterm") == 0 ||
                                    strcasestr(app_base, "steam") != NULL ||
@@ -4782,18 +4784,25 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
             close(devnull);
         }
 
-        if (strcmp(app, "term") == 0 || strcmp(app, "lxterminal") == 0) {
+        if (s && s->term_sock_path[0]) {
+            setenv("PORTAL_TERM_SOCK", s->term_sock_path, 1);
+        }
+
+        if (strcmp(app, "term") == 0 || strcmp(app, "portal-term") == 0 || strcmp(app, "lxterminal") == 0) {
             setenv("TERM", "xterm-256color", 1);
+            setenv("COLORTERM", "truecolor", 1);
             setenv("GDK_BACKEND", "x11", 1);
             setenv("GTK_CSD", "0", 1);
             if (access("/usr/share/themes/Win98-Classic/gtk-3.0/gtk.css", R_OK) == 0) {
-                setenv("GTK_THEME", "Win98-Classic", 0);
+                setenv("GTK_THEME", "Win98-Classic", 1);
             }
-            if (access("/usr/bin/lxterminal", X_OK) == 0) {
-                execlp("lxterminal", "lxterminal",
-                       "--no-remote",
-                       "--title=Linux Terminal (Host)",
-                       (char *)NULL);
+            if (access("/usr/local/bin/portal-term", X_OK) == 0) {
+                if (s && s->term_sock_path[0]) {
+                    execl("/usr/local/bin/portal-term", "portal-term",
+                          "--ctrl-sock", s->term_sock_path, (char *)NULL);
+                } else {
+                    execl("/usr/local/bin/portal-term", "portal-term", (char *)NULL);
+                }
             }
             execlp("xterm", "xterm",
                    "-tn", "xterm-256color",
@@ -5860,6 +5869,9 @@ static void setup_session_broker(session_t *s, const char *app_name) {
     }
     snprintf(s->broker_sock_path, sizeof(s->broker_sock_path), "/run/win98-appliance/portal-slot-%d.sock", s->slot_idx);
     snprintf(s->broker_info_path, sizeof(s->broker_info_path), "/run/win98-appliance/portal-slot-%d.info", s->slot_idx);
+    snprintf(s->term_sock_path, sizeof(s->term_sock_path), "/run/win98-appliance/portal-term-%d.sock",
+             s->slot_idx >= 0 ? s->slot_idx : (int)getpid());
+    unlink(s->term_sock_path);
 
     unlink(s->broker_sock_path);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -5887,6 +5899,120 @@ static void setup_session_broker(session_t *s, const char *app_name) {
             close(fd);
         }
     }
+}
+
+/* ============================================================================
+ * Native Win32 Terminal Menu Bridge (portal98.exe <-> portal-term VTE engine)
+ * ============================================================================ */
+static int json_read_int_field(const char *buf, const char *key, int defval) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(buf, pat);
+    if (!p) return defval;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':') p++;
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        return (int)strtol(p, NULL, 10);
+    }
+    return defval;
+}
+
+static void json_read_str_field(const char *buf, const char *key, char *out, size_t out_sz) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(buf, pat);
+    if (!p) return;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':') p++;
+    if (*p != '"') return;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"' && n + 1 < out_sz) {
+        if (*p == '\\' && p[1]) p++;
+        out[n++] = *p++;
+    }
+    out[n] = '\0';
+}
+
+static void load_term_state_from_file(portal_term_state_t *ts) {
+    memset(ts, 0, sizeof(*ts));
+    ts->scheme            = 0u;
+    ts->font_size         = 11u;
+    ts->cursor_shape      = 2u; /* classic DOS/Win98 underline */
+    ts->cursor_blink      = 1u;
+    ts->show_scrollbar    = 1u;
+    ts->use_custom_colors = 0u;
+    ts->custom_fg         = 0x00C0C0C0u;
+    ts->custom_bg         = 0x00000000u;
+    snprintf(ts->font_name, sizeof(ts->font_name), "DejaVu Sans Mono");
+
+    const char *home = getenv("WIN98_DATA_DIR");
+    if (!home || !home[0]) home = getenv("HOME");
+    if (!home || !home[0]) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.config/win98-portal/terminal.json", home);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char buf[4096];
+    size_t nr = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[nr] = '\0';
+
+    int v;
+    v = json_read_int_field(buf, "scheme", ts->scheme);
+    if (v < 0) v = 0;
+    if (v > 6) v = 6;
+    ts->scheme = (uint8_t)v;
+
+    v = json_read_int_field(buf, "font_size", ts->font_size);
+    if (v < 7) v = 7;
+    if (v > 32) v = 32;
+    ts->font_size = (uint8_t)v;
+
+    v = json_read_int_field(buf, "cursor_shape", ts->cursor_shape);
+    if (v < 0) v = 0;
+    if (v > 2) v = 2;
+    ts->cursor_shape = (uint8_t)v;
+
+    ts->cursor_blink      = json_read_int_field(buf, "cursor_blink", ts->cursor_blink) ? 1u : 0u;
+    ts->show_scrollbar    = json_read_int_field(buf, "show_scrollbar", ts->show_scrollbar) ? 1u : 0u;
+    ts->use_custom_colors = json_read_int_field(buf, "use_custom_colors", ts->use_custom_colors) ? 1u : 0u;
+    ts->custom_fg         = (uint32_t)json_read_int_field(buf, "custom_fg", (int)ts->custom_fg) & 0x00FFFFFFu;
+    ts->custom_bg         = (uint32_t)json_read_int_field(buf, "custom_bg", (int)ts->custom_bg) & 0x00FFFFFFu;
+    json_read_str_field(buf, "font_name", ts->font_name, sizeof(ts->font_name));
+}
+
+static void send_term_state_to_guest(session_t *s) {
+    if (strcmp(s->app_norm, "term") != 0 && strcmp(s->app_norm, "portal-term") != 0) return;
+    portal_term_state_t ts;
+    load_term_state_from_file(&ts);
+    wbuf_append_msg(&s->wb, PMSG_TERM_STATE, &ts, sizeof(ts));
+}
+
+static void send_term_ctrl_line(session_t *s, const char *line) {
+    if (!s || !s->term_sock_path[0] || !line || !line[0]) return;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 500000;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    snprintf(su.sun_path, sizeof(su.sun_path), "%.*s",
+             (int)(sizeof(su.sun_path) - 1), s->term_sock_path);
+    if (connect(fd, (struct sockaddr *)&su, sizeof(su)) == 0) {
+        size_t len = strlen(line);
+        ssize_t nw = write(fd, line, len);
+        if (nw > 0) {
+            char ack[64];
+            ssize_t nr = read(fd, ack, sizeof(ack));
+            (void)nr;
+        }
+    }
+    close(fd);
 }
 
 /* ============================================================================
@@ -6118,6 +6244,54 @@ static void dispatch_guest_msg(session_t *s, const portal_hdr_t *hdr, const uint
         if (hdr->len < sizeof(portal_focus_t)) break;
         const portal_focus_t *f = (const portal_focus_t *)payload;
         wm_apply_focus(s, win_id, f->focused);
+        break;
+    }
+
+    case PMSG_TERM_CMD: {
+        if (hdr->len < sizeof(portal_term_cmd_t)) break;
+        const portal_term_cmd_t *tc = (const portal_term_cmd_t *)payload;
+        char cmd[128];
+        cmd[0] = '\0';
+        switch (tc->op) {
+        case PTERM_COPY:        snprintf(cmd, sizeof(cmd), "COPY\n"); break;
+        case PTERM_PASTE:       snprintf(cmd, sizeof(cmd), "PASTE\n"); break;
+        case PTERM_CLEAR:       snprintf(cmd, sizeof(cmd), "CLEAR\n"); break;
+        case PTERM_ZOOM_IN:     snprintf(cmd, sizeof(cmd), "ZOOM_IN\n"); break;
+        case PTERM_ZOOM_OUT:    snprintf(cmd, sizeof(cmd), "ZOOM_OUT\n"); break;
+        case PTERM_ZOOM_RESET:  snprintf(cmd, sizeof(cmd), "ZOOM_RESET\n"); break;
+        case PTERM_SET_SCHEME:  snprintf(cmd, sizeof(cmd), "SET_SCHEME\t%u\n", (unsigned)tc->a); break;
+        case PTERM_SET_FONT_SIZE:
+            snprintf(cmd, sizeof(cmd), "SET_FONT_SIZE\t%u\n", (unsigned)tc->a);
+            break;
+        case PTERM_SET_FONT_NAME: {
+            char safe[64];
+            size_t j = 0;
+            for (size_t i = 0; i < sizeof(tc->text) && tc->text[i] && j + 1 < sizeof(safe); i++) {
+                unsigned char ch = (unsigned char)tc->text[i];
+                if (ch >= 0x20u && ch <= 0x7Eu && ch != '\t') {
+                    safe[j++] = (char)ch;
+                }
+            }
+            safe[j] = '\0';
+            if (safe[0]) snprintf(cmd, sizeof(cmd), "SET_FONT_NAME\t%s\n", safe);
+            break;
+        }
+        case PTERM_SET_CUSTOM_FG:
+            snprintf(cmd, sizeof(cmd), "SET_CUSTOM_FG\t%06x\n", (unsigned)(tc->color & 0x00FFFFFFu));
+            break;
+        case PTERM_SET_CUSTOM_BG:
+            snprintf(cmd, sizeof(cmd), "SET_CUSTOM_BG\t%06x\n", (unsigned)(tc->color & 0x00FFFFFFu));
+            break;
+        case PTERM_SET_CURSOR:
+            snprintf(cmd, sizeof(cmd), "SET_CURSOR\t%u\t%u\n", (unsigned)tc->a, (unsigned)(tc->b ? 1u : 0u));
+            break;
+        case PTERM_SET_SCROLLBAR:
+            snprintf(cmd, sizeof(cmd), "SET_SCROLLBAR\t%u\n", (unsigned)(tc->a ? 1u : 0u));
+            break;
+        default:
+            break;
+        }
+        if (cmd[0]) send_term_ctrl_line(s, cmd);
         break;
     }
 
@@ -6694,6 +6868,7 @@ static void run_session(int client_fd, int slot) {
 
     /* Launch requested Linux application (full HW GPU accel in Stage-3!) */
     setup_session_broker(&s, hello.app);
+    send_term_state_to_guest(&s);
     s.app_pid = launch_linux_app(&s, hello.app, hello.url);
     fprintf(stderr, "[portal:%d] Launched app pid=%d on %s (hw_gpu=%d screen=%ux%u evdev=%d xshape=%d xsync=%d)\n",
             s.disp_num, (int)s.app_pid, s.disp_str, s.use_stage3,
@@ -6868,6 +7043,7 @@ cleanup:
     }
     if (s.broker_sock_path[0]) unlink(s.broker_sock_path);
     if (s.broker_info_path[0]) unlink(s.broker_info_path);
+    if (s.term_sock_path[0]) unlink(s.term_sock_path);
     free(s.dnd_uri_list);
     session_destroy_shm(&s);
     free(s.prev_fb);

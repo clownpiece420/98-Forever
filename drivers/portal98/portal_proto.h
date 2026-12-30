@@ -68,6 +68,7 @@
 #define PMSG_WIN98_CURSOR_BITMAP 17u /* portal_cursor_t + w*h*4 premul BGRA of native Win98 HCURSOR (0..11) */
 #define PMSG_WORKAREA       18u  /* portal_workarea_t (real Win98 SPI_GETWORKAREA -> _NET_WORKAREA) */
 #define PMSG_CLIP_UTF8_SET  19u  /* raw UTF-8 bytes from Win98 CF_UNICODETEXT */
+#define PMSG_TERM_CMD       20u  /* portal_term_cmd_t: Win32 terminal menu bar action -> portal-term */
 
 /* Message types: Host -> Guest (hdr.flags carries win_id: 0=main, 1..15=subwin/popup) */
 #define PMSG_FRAME_BEGIN    101u /* portal_frame_begin_t (Stage-1 TCP RLE) */
@@ -95,6 +96,7 @@
 #define PMSG_INPUT_SHAPE    123u /* portal_input_shape_t + count * portal_shape_rect_t (XShape ShapeInput) */
 #define PMSG_CLIP_UTF8_DATA 124u /* raw UTF-8 CRLF bytes -> Win98 CF_UNICODETEXT + CF_TEXT */
 #define PMSG_SLOT_READY     125u /* portal_slot_ready_t: first Stage-3 GPU/SHM frame committed -> safe to show HWND */
+#define PMSG_TERM_STATE     126u /* portal_term_state_t: sync active VTE terminal settings -> Win32 menu checkmarks */
 
 /* Tile encodings (Stage-1 fallback) */
 #define PTILE_RAW32         0u   /* raw w*h 32-bit BGRX pixels */
@@ -183,6 +185,21 @@
 #define PWS_MAXIMIZED           0x01u
 #define PWS_MINIMIZED           0x02u
 #define PWS_FULLSCREEN          0x04u
+
+/* Native Win32 Terminal Menu Bar Actions (PMSG_TERM_CMD) */
+#define PTERM_COPY              1u
+#define PTERM_PASTE             2u
+#define PTERM_CLEAR             3u
+#define PTERM_ZOOM_IN           4u
+#define PTERM_ZOOM_OUT          5u
+#define PTERM_ZOOM_RESET        6u
+#define PTERM_SET_SCHEME        7u   /* a = scheme index (0..6) */
+#define PTERM_SET_FONT_NAME     8u   /* text = font family name */
+#define PTERM_SET_FONT_SIZE     9u   /* a = font size in pt (7..32) */
+#define PTERM_SET_CUSTOM_FG     10u  /* color = 0x00RRGGBB */
+#define PTERM_SET_CUSTOM_BG     11u  /* color = 0x00RRGGBB */
+#define PTERM_SET_CURSOR        12u  /* a = shape (0=block,1=ibeam,2=underline), b = blink (0/1) */
+#define PTERM_SET_SCROLLBAR     13u  /* a = visible (0/1) */
 
 #pragma pack(push, 1)
 
@@ -456,6 +473,28 @@ typedef struct portal_dnd_start {
     uint16_t count;     /* Number of NUL-terminated Win98 paths following header */
     uint16_t pad;
 } portal_dnd_start_t;
+
+typedef struct portal_term_cmd {
+    uint8_t  op;        /* PTERM_* */
+    uint8_t  a;         /* scheme / size / shape / visible */
+    uint8_t  b;         /* blink (0/1) */
+    uint8_t  pad;
+    uint32_t color;     /* 0x00RRGGBB for custom fg/bg */
+    char     text[64];  /* font family name */
+} portal_term_cmd_t;    /* 72 bytes */
+
+typedef struct portal_term_state {
+    uint8_t  scheme;
+    uint8_t  font_size;
+    uint8_t  cursor_shape;      /* 0=block, 1=ibeam, 2=underline */
+    uint8_t  cursor_blink;      /* 0/1 */
+    uint8_t  show_scrollbar;    /* 0/1 */
+    uint8_t  use_custom_colors; /* 0/1 */
+    uint16_t pad;
+    uint32_t custom_fg;         /* 0x00RRGGBB */
+    uint32_t custom_bg;         /* 0x00RRGGBB */
+    char     font_name[48];
+} portal_term_state_t;          /* 64 bytes */
 
 #pragma pack(pop)
 
