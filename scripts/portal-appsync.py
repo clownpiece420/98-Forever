@@ -322,7 +322,7 @@ def resolve_icon_path(icon_name: str) -> str | None:
     if os.path.isabs(icon_name) and os.path.isfile(icon_name):
         if icon_name.lower().endswith((".svg", ".svgz", ".png")):
             return icon_name
-    if icon_name.lower() in ("mini.xterm", "xterm", "utilities-terminal"):
+    if icon_name.lower() in ("mini.xterm", "xterm", "lxterminal", "utilities-terminal"):
         return "builtin:terminal"
     if icon_name.lower() == "discord":
         for p in ("/usr/share/discord/discord.png", "/usr/share/pixmaps/discord.png"):
@@ -813,7 +813,13 @@ def emit_run_wrapper(slug: str, exec_cmd: str, is_terminal: bool) -> str | None:
                 quoted = exec_cmd
             body = (
                 "#!/bin/sh\n"
-                "exec xterm -fa 'DejaVu Sans Mono' -fs 11 -bg '#0d1117' -fg '#e6edf3' "
+                "export TERM=xterm-256color GDK_BACKEND=x11 GTK_CSD=0\n"
+                "if [ -x /usr/bin/lxterminal ]; then\n"
+                "  [ -r /usr/share/themes/Win98-Classic/gtk-3.0/gtk.css ] && export GTK_THEME=Win98-Classic\n"
+                f"  exec /usr/bin/lxterminal --no-remote -e {quoted} \"$@\"\n"
+                "fi\n"
+                "exec xterm -tn xterm-256color -fa 'DejaVu Sans Mono' -fs 11 -bg '#000000' -fg '#c0c0c0' "
+                "-sl 10000 -sb -rightbar -bc -uc "
                 f"-e {quoted} \"$@\"\n"
             )
         else:
@@ -905,7 +911,10 @@ def discover_desktop_apps() -> list[dict]:
                 nice_name = "Steam"
                 slug_hint = "steam"
                 is_browser = False
-            elif app_id in ("debian-xterm", "xterm"):
+            elif app_id in ("lxterminal", "debian-xterm", "xterm"):
+                # Avoid duplicate "Linux Terminal" shortcuts when both lxterminal & xterm are installed
+                if app_id in ("debian-xterm", "xterm") and os.path.isfile("/usr/share/applications/lxterminal.desktop"):
+                    continue
                 portal_app = "term"
                 nice_name = "Linux Terminal"
                 slug_hint = "xterm"
@@ -1270,7 +1279,7 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
          "browser_desk.ico", browser_ico, "generic-app", "Modern Linux Web Browser (Chromium)", False,
          ["Linux Browser.exe"]),
         ("Linux Terminal.lnk", "C:\\TOOLS\\PORTAL98.EXE", "term", "C:\\TOOLS",
-         "term_desk.ico", "builtin:terminal", "terminal", "Linux Host Terminal (xterm)", False,
+         "term_desk.ico", "builtin:terminal", "terminal", "Linux Host Terminal", False,
          ["Linux Terminal.exe"]),
         ("Discord.lnk", "C:\\TOOLS\\PORTAL98.EXE", '"exec discord-portal"', "C:\\TOOLS",
          "discord_desk.ico", discord_ico, "generic-app", "Discord (Stage-3 GPU Portal)", False,

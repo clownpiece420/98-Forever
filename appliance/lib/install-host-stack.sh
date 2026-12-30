@@ -19,7 +19,7 @@ WIN98_RUNTIME_PKGS=(
   libx11-6 libxext6 libxtst6 libxfixes3 libxrender1 libxrandr2 libxi6 libxcursor1
   libxcb1 libxcb-present0 libdrm2 libpng16-16t64 zlib1g libfuse3-4
   pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils
-  xterm chromium adwaita-icon-theme
+  xterm lxterminal chromium adwaita-icon-theme
   fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
   samba socat novnc websockify python3 fuse3 xdg-utils librsvg2-2 libcairo2 usbutils
   dosfstools mtools xorriso cabextract
@@ -86,6 +86,7 @@ win98_install_host_scripts() {
 
   mkdir -p "${rootfs}/usr/local/bin" "${rootfs}/usr/local/share/win98-appliance" \
            "${rootfs}/usr/share/win98-appliance" \
+           "${rootfs}/usr/share/themes/Win98-Classic/gtk-3.0" \
            "${rootfs}/etc/fonts" "${rootfs}/etc/win98-appliance" \
            "${rootfs}/etc/systemd/system" "${rootfs}/usr/share/doc/win98-appliance" \
            "${rootfs}/etc/initramfs-tools/hooks" "${rootfs}/etc/initramfs-tools/scripts/init-top"
@@ -115,6 +116,7 @@ win98_install_host_scripts() {
   install -m 0755 "${lab_root}/appliance/bin/win98-prepare-disk"     "${rootfs}/usr/local/bin/win98-prepare-disk"
   install -m 0755 "${lab_root}/appliance/bin/discord-portal"         "${rootfs}/usr/local/bin/discord-portal"
   install -m 0644 "${lab_root}/appliance/config/fonts-local.conf"    "${rootfs}/etc/fonts/local.conf"
+  install -m 0644 "${lab_root}/appliance/config/win98-classic-gtk.css" "${rootfs}/usr/share/themes/Win98-Classic/gtk-3.0/gtk.css"
   install -m 0644 "${lab_root}/appliance/systemd/cirno-bios.service" "${rootfs}/etc/systemd/system/cirno-bios.service"
   install -m 0644 "${lab_root}/appliance/systemd/win98-appliance.service" "${rootfs}/etc/systemd/system/win98-appliance.service"
   install -m 0755 "${lab_root}/appliance/initramfs/cirno-bios-hook"  "${rootfs}/etc/initramfs-tools/hooks/cirno-bios"

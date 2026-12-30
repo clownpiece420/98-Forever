@@ -4574,6 +4574,18 @@ static void setup_child_env_common(const session_t *s) {
             syscall(SYS_capset, &chdr, cdata);
         }
     }
+    /* Never leak win98-session's debug trace fd env into child shells (bash prints
+     * "BASH_XTRACEFD: 9: invalid value for trace file descriptor" after fd close!) */
+    unsetenv("BASH_XTRACEFD");
+    unsetenv("PS4");
+    /* Start interactive Linux apps/terminals in $HOME rather than systemd's '/' */
+    {
+        char cwd[64];
+        const char *home = getenv("HOME");
+        if (home && home[0] && getcwd(cwd, sizeof(cwd)) && strcmp(cwd, "/") == 0) {
+            if (chdir(home) != 0) { /* best-effort */ }
+        }
+    }
     /* Guarantee valid UTF-8 locale so Qt/Chromium/Electron render CJK & Emoji cleanly (#40) */
     if (!setlocale(LC_CTYPE, "")) {
         setenv("LANG", "C.UTF-8", 1);
@@ -4731,6 +4743,7 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
             }
             int skip_nv550_shim = (sync_disabled ||
                                    strcmp(app_base, "term") == 0 ||
+                                   strcmp(app_base, "lxterminal") == 0 ||
                                    strcmp(app_base, "xterm") == 0 ||
                                    strcasestr(app_base, "steam") != NULL ||
                                    strcasestr(app_base, "wine") != NULL ||
@@ -4769,10 +4782,36 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
             close(devnull);
         }
 
-        if (strcmp(app, "term") == 0 || strcmp(app, "xterm") == 0) {
+        if (strcmp(app, "term") == 0 || strcmp(app, "lxterminal") == 0) {
+            setenv("TERM", "xterm-256color", 1);
+            setenv("GDK_BACKEND", "x11", 1);
+            setenv("GTK_CSD", "0", 1);
+            if (access("/usr/share/themes/Win98-Classic/gtk-3.0/gtk.css", R_OK) == 0) {
+                setenv("GTK_THEME", "Win98-Classic", 0);
+            }
+            if (access("/usr/bin/lxterminal", X_OK) == 0) {
+                execlp("lxterminal", "lxterminal",
+                       "--no-remote",
+                       "--title=Linux Terminal (Host)",
+                       (char *)NULL);
+            }
             execlp("xterm", "xterm",
+                   "-tn", "xterm-256color",
                    "-fa", "DejaVu Sans Mono", "-fs", "11",
-                   "-bg", "#0d1117", "-fg", "#e6edf3",
+                   "-bg", "#000000", "-fg", "#c0c0c0",
+                   "-sl", "10000", "-sb", "-rightbar", "-bc", "-uc",
+                   "-xrm", "XTerm*selectToClipboard: true",
+                   "-title", "Linux Terminal (Host)",
+                   (char *)NULL);
+            _exit(127);
+        } else if (strcmp(app, "xterm") == 0) {
+            setenv("TERM", "xterm-256color", 1);
+            execlp("xterm", "xterm",
+                   "-tn", "xterm-256color",
+                   "-fa", "DejaVu Sans Mono", "-fs", "11",
+                   "-bg", "#000000", "-fg", "#c0c0c0",
+                   "-sl", "10000", "-sb", "-rightbar", "-bc", "-uc",
+                   "-xrm", "XTerm*selectToClipboard: true",
                    "-title", "Linux Terminal (Host)",
                    (char *)NULL);
             _exit(127);
