@@ -87,7 +87,7 @@ assert_has     "default usb ehci" "$OUT" "usb-ehci,id=ehci"
 assert_has     "default usb uhci" "$OUT" "piix3-usb-uhci,id=uhci"
 assert_not_has "default no snap"  "$OUT" "-snapshot"
 assert_not_has "default no ioth"  "$OUT" "iothread=ioth0"
-assert_has     "default audio"    "$OUT" "pipewire,id=snd0,timer-period=5000,out.latency=10667,out.buffer-length=24000"
+assert_has     "default audio"    "$OUT" "pipewire,id=snd0,timer-period=5000,out.frequency=48000,out.latency=21334,out.buffer-length=32001"
 
 # Case 2: Performance tuning (+invtsc, iothread, usb=off, hugepages=off, snapshot, 2048MB)
 cat > "${TMPDIR}/c2.conf" <<'EOF'
@@ -238,21 +238,21 @@ OUT="$(run_dry "${TMPDIR}/c11b.conf")"
 assert_has     "empty cd hd bootindex1" "$OUT" "scsi-hd,bus=vscsi0.0,scsi-id=0,drive=osdisk0,bootindex=1"
 assert_not_has "colon proto rejected"   "$OUT" "nbd:127.0.0.1"
 
-# Case 12: PipeWire buffer-length scales safely across 512 / 1024 / 2048 quanta (never < 2.25x quantum!)
+# Case 12: PipeWire frequency=48000 & latency/buffer-length scale safely across 512 / 1024 / 2048 quanta
 cat > "${TMPDIR}/c12a.conf" <<'EOF'
 WIN98_AUDIO_BACKEND="pipewire"
 WIN98_PW_MIN_QUANTUM="1024"
 WIN98_HOST_CDROM="none"
 EOF
 OUT="$(run_dry "${TMPDIR}/c12a.conf")"
-assert_has     "pw q1024 scaled"  "$OUT" "pipewire,id=snd0,timer-period=5000,out.latency=21334,out.buffer-length=48001"
+assert_has     "pw q1024 scaled"  "$OUT" "pipewire,id=snd0,timer-period=5000,out.frequency=48000,out.latency=42668,out.buffer-length=64002"
 cat > "${TMPDIR}/c12b.conf" <<'EOF'
 WIN98_AUDIO_BACKEND="pipewire"
 WIN98_PW_MIN_QUANTUM="2048"
 WIN98_HOST_CDROM="none"
 EOF
 OUT="$(run_dry "${TMPDIR}/c12b.conf")"
-assert_has     "pw q2048 scaled"  "$OUT" "pipewire,id=snd0,timer-period=5000,out.latency=42667,out.buffer-length=96000"
+assert_has     "pw q2048 scaled"  "$OUT" "pipewire,id=snd0,timer-period=5000,out.frequency=48000,out.latency=85334,out.buffer-length=128001"
 
 # Case 13: win98-ctl never executes shell payloads inside CONF (read_conf_var safety check)
 PWN_MARK="${TMPDIR}/pwned"

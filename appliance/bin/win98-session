@@ -1225,13 +1225,17 @@ if [[ "${AUDIO_DRV}" == "webaudio" ]]; then
     log "Started LAN WebAudio bridge on http://${LAN_IP}:${WIN98_AUDIO_PORT}/ (pid=${AUDIO_BRIDGE_PID})"
   fi
 elif [[ "${AUDIO_DRV}" == "pipewire" ]]; then
-  # Scale QEMU PipeWire latency & SWVoiceOut ring from the active PipeWire quantum:
-  # out.buffer-length MUST be >= 2.25x quantum (and >= 24 ms) or virtio-snd stalls < 1.0x speed!
+  # Match PipeWire's native 48 kHz graph clock (out.frequency=48000) and size QEMU's
+  # pwaudio ring fill target (out.latency = 2x quantum) + SWVoiceOut ring (out.buffer-length
+  # = 3x quantum). With 44.1 kHz or out.latency == 1x quantum, QEMU's qpw_write caps
+  # v->ring at 470 frames while PipeWire requests 471-472 frames (470.4 avg @ 512/48k),
+  # causing an exact 18.75 Hz 1-2 sample zero-dip crackle train!
   PW_Q_EFF="${PW_Q_DEC:-512}"
   PW_Q_US=$(( (PW_Q_EFF * 1000000 + 47999) / 48000 ))
-  PW_BUF_US=$(( (PW_Q_US * 9) / 4 ))
-  (( PW_BUF_US < 24000 )) && PW_BUF_US=24000
-  AUDIO_OPTS=",timer-period=5000,out.latency=${PW_Q_US},out.buffer-length=${PW_BUF_US}"
+  PW_LAT_US=$(( PW_Q_US * 2 ))
+  PW_BUF_US=$(( PW_Q_US * 3 ))
+  (( PW_BUF_US < 32000 )) && PW_BUF_US=32000
+  AUDIO_OPTS=",timer-period=5000,out.frequency=48000,out.latency=${PW_LAT_US},out.buffer-length=${PW_BUF_US}"
 elif [[ "${AUDIO_DRV}" == "pa" || "${AUDIO_DRV}" == "alsa" ]]; then
   AUDIO_OPTS=",timer-period=5000,out.buffer-length=24000"
 fi
