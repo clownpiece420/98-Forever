@@ -171,3 +171,13 @@ See [BUILDING.md](BUILDING.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [applian
 ## License
 
 All code in this repository is original and released under the **MIT License** ([LICENSE](LICENSE)). See [NOTICE.md](NOTICE.md) for external third-party software notes.
+
+## Disclaimer / Reality Check
+
+As you might have noticed, this is AI-assisted. I'm not shying away from that. While I believe this could be the holy grail of pre-NT virtualization, this is still the culmination of one guy slightly over his head with an obsession — I offer no guarantees, no warranty, and it might not even install on your system.
+
+Expect bugs from code that didn't exist 2 weeks ago when this was made public, and expect bugs from almost 30 years ago. As designed, this is a 28-year-old OS given the reins to control a lot of the underlying host; this presents unique security and stability implications. I believe this can be refined into a usable daily OS, but it's not there yet — please install on a separate system or drive.
+
+I welcome contributions, ideas, and bug reports, but the SLA will ultimately be when I feel like it and get to it.
+
+Explore this codebase as you like — break it, fork it, learn from it, or just run it. In the end, have fun as I did making it.
