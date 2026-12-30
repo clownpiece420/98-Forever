@@ -33,7 +33,8 @@ sudo ./appliance/build-installer-iso.sh --offline
 ```
 
 On first boot after Debian finishes installing:
-- If you provided a `win98se.iso`, the host boots straight into **Win98 SE Setup Mode** fullscreen (`512 MB` safe RAM, `deploy.iso` on `E:\`, `patcher9x-boot.ima` on `A:\`). Once Win98SE + Pure-VirtIO drivers are installed, run `sudo win98-ctl finish-install`.
+- **Where to stage your Windows 98 SE ISO:** Place `win98se.iso` (or an existing `.qcow2`) on any `FAT32`/`exFAT`/`NTFS`/`ext4` USB stick (in the root or `/win98/`, `/Win98/`, `/ISOs/`, `/isos/`, `/ISO/`) — including alongside `win98-debian-installer.iso` on the same Ventoy USB — or insert a physical Win98 SE CD-ROM *(note: 25+ year old optical media can be scratched or degraded; ripping to a verified `.iso` first is more reliable)*.
+- If you provided a `win98se.iso` (or CD-ROM), the host boots straight into **Win98 SE Setup Mode** fullscreen (`512 MB` safe RAM, `C:\WIN98\` + `C:\DRIVERS\` pre-staged, `patcher9x-boot.ima` on `A:\`). Once Win98SE + Pure-VirtIO drivers are installed, run `C:\DRIVERS\VIRTIO98.EXE` (or `sudo win98-ctl finish-install`).
 - If you imported an existing VirtIO-ready `.qcow2`, it boots directly into Stage-3 Win98SE.
 
 ## Option 2: Zero-Touch Portable / Hardware-Test Live USB ISO
@@ -86,4 +87,6 @@ sudo ./appliance/build-appliance-image.sh \
 - `win98-ctl usb-list` / `win98-ctl usb-attach <vid:pid>` — hot-plug host USB hardware into Win98SE.
 - `win98-ctl sync-apps` — refresh Linux `.desktop` apps into the Windows 98 Start Menu.
 - `win98-ctl reset-golden` — restore `win98.qcow2` cleanly from `win98-golden.qcow2.bak`.
+- `win98-ctl check-update` / `sudo win98-ctl update` / `sudo win98-ctl rollback` — check GitHub Releases, apply SHA-256 verified host + Win98 guest driver updates with automatic QCOW2 pre-update snapshot, or roll back.
+- `win98-ctl bugreport [--open | --upload --qr]` — collect a privacy-scrubbed crash bundle (`.zip` in `L:\CrashReports\`) and optionally open a pre-filled GitHub Issue or display a scannable phone QR code.
 - `win98-ctl logs` — tail live Ring-0 Port `0xE9` driver logs and session output.

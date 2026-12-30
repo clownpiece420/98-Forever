@@ -133,6 +133,37 @@ All three APIs run directly against our `\\.\VIOGPU9` VirGL 3D transport with ze
 
 > **Media & Legal Note:** Microsoft Windows 98 SE is proprietary and is **not** included in this repository or any builds. Bring your own **original, unmodified Microsoft Windows 98 Second Edition Full** CD/ISO (Retail Full or bootable OEM Full — custom, slipstreamed, Upgrade, or First Edition ISOs are out of scope).
 
+### Installing from the Release ISO (Recommended)
+
+1. **Flash the Installer ISO:** Download `win98-debian-installer.iso` from [GitHub Releases](../../releases) (hybrid BIOS + UEFI) and write it to a USB drive with **Ventoy**, **Rufus**, **BalenaEtcher**, or `dd`:
+   ```bash
+   sudo dd if=win98-debian-installer.iso of=/dev/sdX bs=4M status=progress oflag=sync
+   ```
+   *(Uses Debian 13 `netinst` under the hood — connect Ethernet or Wi-Fi during setup so Debian runtime packages and AMD/Intel/NVIDIA GPU firmware/drivers can install cleanly.)*
+
+2. **Prepare your Windows 98 SE ISO (or real CD-ROM):**
+   - **USB / Drive ISO (Recommended):** Copy your `win98se.iso` (or an existing VirtIO `.qcow2`) onto any `FAT32`, `exFAT`, `NTFS`, or `ext4` USB drive — either in the **root folder** or inside `/win98/`, `/Win98/`, `/ISOs/`, `/isos/`, or `/ISO/`. The installer automatically scans attached drives and lists every matching `.iso` / `.qcow2` for you to pick.
+     - *Ventoy tip:* You can drop `win98-debian-installer.iso` and `win98se.iso` side-by-side on the same Ventoy USB stick — the wizard auto-detects your Win98 ISO and ignores the Debian installer ISO.
+     - You can also enter an `http://` / `https://` URL, or choose **Skip for now** and stage your ISO after reboot with `sudo win98-ctl install-win98 /path/to/win98se.iso`.
+   - **Physical Windows 98 SE CD-ROM (`/dev/sr0`):** The installer automatically detects connected optical drives and reads the exact ISO9660 volume length. **Be mindful of 25+ year old optical media** — scratched, degraded, or disc-rotted 1998 CDs can stall or fail mid-read. Ripping your CD to a verified `.iso` on another machine first is faster and far more reliable.
+
+3. **Run the Installer & First Boot:**
+   - Boot the USB drive on your target machine and select **Graphical install (Win98SE)** (or Text).
+   - Complete the standard Debian 13 prompts (locale, network, user account, disk partitioning — **install on a dedicated drive/system**).
+   - At the end of Debian setup, the **98-Forever Appliance Wizard** launches automatically: pick your virtual disk size (default `32G`), select your Windows 98 SE ISO / CD / `.qcow2`, RAM (`512 MB` safe default for Setup; raised up to `3072 MB` after `patcher9x`), GPU option (NVIDIA is auto-detected; AMD/Intel Mesa + firmware are installed automatically), and MIT `patcher9x`.
+   - Reboot → **CIRNO-9 BIOS** runs → Windows 98 SE **Setup Mode** starts automatically with `C:\WIN98\` and `C:\DRIVERS\` pre-staged. After Setup reaches the desktop, point driver prompts to `C:\DRIVERS\` and run `C:\DRIVERS\VIRTIO98.EXE` (or `sudo win98-ctl finish-install` from `Ctrl+Alt+F2` / SSH) to seal your Golden backup and switch to Pure-VirtIO Stage-3.
+
+### Installing on an Existing Debian 13 Host or Building from Source
+
+Install the prebuilt `.deb` from [GitHub Releases](../../releases) onto an existing Debian 13 (`trixie`) host:
+
+```bash
+sudo apt install ./win98-virtio-appliance_*_amd64.deb
+sudo win98-ctl install-win98 /path/to/win98se.iso   # or: sudo win98-ctl install-win98 cdrom
+```
+
+Or build everything from source (guest drivers, `.deb`, and Installer ISO):
+
 ```bash
 # 1. Build all open-source Win98 guest drivers & pack images/deploy.iso
 ./scripts/fetch-watcom.sh
@@ -145,12 +176,10 @@ make deb
 make installer-iso
 ```
 
-Or install onto an existing Debian 13 (`trixie`) host:
+### Updates & Crash Reporting
 
-```bash
-sudo apt install ./appliance/out/win98-virtio-appliance_*_amd64.deb
-sudo win98-ctl install-win98 /path/to/win98se.iso
-```
+- **Updates:** `win98-ctl check-update` / `sudo win98-ctl update` (or via Win98 System Monitor tray menu / CIRNO-9 BIOS) — downloads SHA-256 verified GitHub Releases, takes an automatic Baka-Proof QCOW2 pre-update snapshot, stages updated Win98 guest drivers via `WININIT.INI`, and supports `sudo win98-ctl rollback`.
+- **Crash / Bug Reports:** `win98-ctl bugreport --open` (or `--upload --qr` / CIRNO-9 BIOS `U` key / TTY1 recovery hold) — collects a privacy-scrubbed `.zip` to `L:\CrashReports\` and optionally generates a phone-scannable GitHub Issue QR code even when Windows 98 will not boot.
 
 See [BUILDING.md](BUILDING.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [appliance/README.md](appliance/README.md) for toolchain setup, Live USB builds, and host commands.
 
