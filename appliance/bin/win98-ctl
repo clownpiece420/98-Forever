@@ -16,6 +16,73 @@ if [[ "${1:-}" == "apply-bios-conf" ]]; then
   exit "${rc}"
 fi
 
+# Handle scoped root .deb package install / removal BEFORE parsing CONF (zero wildcard sudoers!)
+if [[ "${1:-}" == "install-staged-deb" ]]; then
+  if [[ "$(id -u)" -ne 0 ]]; then exec sudo /usr/local/bin/win98-ctl install-staged-deb; fi
+  STAGED="${RUN_DIR}/pending-install.deb"
+  [[ -f "${STAGED}" && ! -L "${STAGED}" && -s "${STAGED}" ]] || {
+    echo "ERROR: Missing or invalid staged .deb file: ${STAGED}" >&2
+    exit 1
+  }
+  TMP_DIR="$(mktemp -d /tmp/win98-deb-XXXXXX)"
+  trap 'rm -rf "${TMP_DIR}"' EXIT
+  chmod 0755 "${TMP_DIR}"
+  TMP_DEB="${TMP_DIR}/package.deb"
+  cp -- "${STAGED}" "${TMP_DEB}"
+  rm -f "${STAGED}" 2>/dev/null || true
+  chown root:root "${TMP_DEB}"
+  chmod 0644 "${TMP_DEB}"
+  if ! dpkg-deb --info "${TMP_DEB}" >/dev/null 2>&1; then
+    echo "ERROR: Staged file is not a valid Debian (.deb) archive." >&2
+    exit 1
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  # Refresh APT lists automatically only if dry-run cannot resolve dependencies (e.g. fresh cache)
+  if ! apt-get install --simulate --no-install-recommends -o DPkg::Lock::Timeout=60 "${TMP_DEB}" </dev/null >/dev/null 2>&1; then
+    echo "Refreshing Debian package lists (apt-get update)..."
+    apt-get update -o DPkg::Lock::Timeout=60 </dev/null || true
+  fi
+  rc=0
+  apt-get install -y --no-install-recommends \
+    -o DPkg::Lock::Timeout=60 \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    "${TMP_DEB}" </dev/null || rc=$?
+  exit "${rc}"
+fi
+
+if [[ "${1:-}" == "remove-staged-pkg" ]]; then
+  if [[ "$(id -u)" -ne 0 ]]; then exec sudo /usr/local/bin/win98-ctl remove-staged-pkg; fi
+  STAGED="${RUN_DIR}/pending-remove.pkg"
+  [[ -f "${STAGED}" && ! -L "${STAGED}" && -s "${STAGED}" ]] || {
+    echo "ERROR: Missing staged package removal request: ${STAGED}" >&2
+    exit 1
+  }
+  PKG="$(head -n 1 "${STAGED}" | tr -d '\r\n ')"
+  rm -f "${STAGED}" 2>/dev/null || true
+  if [[ ! "${PKG}" =~ ^[a-z0-9][a-z0-9+.-]{1,127}$ ]]; then
+    echo "ERROR: Invalid Debian package name: ${PKG}" >&2
+    exit 1
+  fi
+  case "${PKG}" in
+    win98-virtio-appliance|qemu-*|linux-*|systemd|systemd-*|libc6|libc6-*|libgcc-*|libstdc++*| \
+    apt|apt-*|dpkg|dpkg-*|base-files|base-passwd|bash|dash|coreutils|sudo|openssh-*| \
+    xserver-*|xinit|xwayland|cage|seatd|pipewire|pipewire-*|wireplumber|wireplumber-*| \
+    dbus|dbus-*|python3|python3-*|samba|samba-*|fuse3|libfuse3-*|nvidia-*|firmware-*| \
+    mesa-*|libgl*|libegl*|libvirglrenderer*|grub-*|initramfs-tools|initramfs-tools-*| \
+    udev|kmod|iproute2|iwd|network-manager|util-linux|mount|login|passwd|adduser)
+      echo "ERROR: Refusing to remove protected core appliance/OS package: ${PKG}" >&2
+      exit 1
+      ;;
+  esac
+  if ! dpkg-query -W -f='${Status}\n' "${PKG}" 2>/dev/null | grep -q "install ok installed"; then
+    echo "ERROR: Package '${PKG}' is not currently installed." >&2
+    exit 1
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  exec apt-get remove -y -o DPkg::Lock::Timeout=60 "${PKG}" </dev/null
+fi
+
 # Safely read specific KEY=VAL strings from CONF without executing shell syntax as root
 read_conf_var() {
   local key="$1" def="$2" val=""
@@ -79,6 +146,8 @@ Usage: win98-ctl <command> [args]
   usb-list               List host USB devices available for passthrough
   usb-attach <vid:pid>   Hot-plug a host USB device into Win98SE EHCI via QMP
   sync-apps              Discover Linux .desktop apps and refresh Win98 Start Menu/Desktop icons
+  install-deb <file.deb> Install a local .deb package via APT and sync Win98 shortcuts
+  remove-pkg <package>   Remove an installed user Debian package and clean up Win98 shortcuts
   check-update [--prerelease] [--json]
                          Check GitHub Releases for newer 98-Forever updates
   update [--yes] [--version vX.Y.Z] [--prerelease] [--no-restart] [--dry-run]
@@ -462,6 +531,40 @@ PY
       WIN98_STEAM_CEF_GPU="${SYNC_CEF_GPU}" WIN98_ICON_PRIORITY="${SYNC_ICON_PRIO}" \
         /usr/local/bin/portal-appsync "$@"
     fi
+    ;;
+
+  install-deb)
+    DEB_FILE="${1:-}"
+    [[ -f "${DEB_FILE}" && "${DEB_FILE,,}" == *.deb ]] || {
+      echo "Usage: win98-ctl install-deb </path/to/package.deb>" >&2
+      exit 1
+    }
+    mkdir -p "${RUN_DIR}"
+    cp -- "${DEB_FILE}" "${RUN_DIR}/pending-install.deb"
+    chmod 0644 "${RUN_DIR}/pending-install.deb"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      /usr/local/bin/win98-ctl install-staged-deb
+    else
+      sudo /usr/local/bin/win98-ctl install-staged-deb
+    fi
+    /usr/local/bin/win98-ctl sync-apps --force || true
+    ;;
+
+  remove-pkg)
+    PKG_NAME="${1:-}"
+    [[ "${PKG_NAME}" =~ ^[a-z0-9][a-z0-9+.-]{1,127}$ ]] || {
+      echo "Usage: win98-ctl remove-pkg <package-name>" >&2
+      exit 1
+    }
+    mkdir -p "${RUN_DIR}"
+    printf '%s\n' "${PKG_NAME}" > "${RUN_DIR}/pending-remove.pkg"
+    chmod 0644 "${RUN_DIR}/pending-remove.pkg"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      /usr/local/bin/win98-ctl remove-staged-pkg
+    else
+      sudo /usr/local/bin/win98-ctl remove-staged-pkg
+    fi
+    /usr/local/bin/win98-ctl sync-apps --force || true
     ;;
 
   check-update)

@@ -6,6 +6,7 @@
  *         Linux StatusNotifierItem / XEmbed icons + dbusmenu popup menus)
  *   #29 - Desktop Notifications Bridge (org.freedesktop.Notifications -> Toasts)
  *   #32 - Win98 Host System Monitor & Process Manager Utility
+ *   #65 - Seamless .deb Package Installer & Native Win98 Setup Wizard
  *
  * Transport: TCP localhost 127.0.0.1:9900 (Win98 QEMU SLiRP: 10.0.2.2:9900)
  * Byte order: Little-endian, 1-byte packed.
@@ -46,6 +47,8 @@
 #define TMSG_OPEN_DIALOG    8u   /* Host asks tray98 to open Wi-Fi or SysMon dialog */
 #define TMSG_CLIP_IMG       9u   /* Host pushes composited screenshot BGR24 -> Win98 CF_DIB (#50) */
 #define TMSG_GET_FG_RECT    10u  /* Host queries active Win98 window rect + fullscreen state (#50) */
+#define TMSG_DEB_INFO       11u  /* Host opens/populates Win98 .deb Setup Wizard (#65) */
+#define TMSG_DEB_PROGRESS   12u  /* Host streams live APT install/remove progress & log (#65) */
 
 /* Message types: Win98 -> Host */
 #define TMSG_HELLO          100u
@@ -55,6 +58,7 @@
 #define TMSG_WIFI_REQ       104u
 #define TMSG_SYSMON_REQ     105u
 #define TMSG_FG_RECT        106u /* Win98 replies with GetForegroundWindow rect + fullscreen flag */
+#define TMSG_DEB_REQ        107u /* Win98 user confirms Install / Remove / Launch / Cancel (#65) */
 
 /* Click button codes */
 #define TCLICK_LEFT         0u
@@ -98,6 +102,26 @@
 #define TRES_GENERAL        0u
 #define TRES_WIFI           1u
 #define TRES_SYSMON         2u
+
+/* Seamless .deb Package Setup Wizard constants (#65) */
+#define TDEB_MAX_SM_FOLDERS 24u
+#define TDEB_FOLDER_LEN     64u
+
+#define TDEB_ACT_INSTALL    0u   /* Package not currently installed */
+#define TDEB_ACT_UPGRADE    1u   /* Different version already installed */
+#define TDEB_ACT_REINSTALL  2u   /* Exact same version already installed */
+
+#define TDEB_OP_INSTALL     1u
+#define TDEB_OP_REMOVE      2u
+#define TDEB_OP_LAUNCH      3u
+#define TDEB_OP_CANCEL      4u
+
+#define TDEB_FLAG_DESKTOP   0x01u
+#define TDEB_FLAG_STARTMENU 0x02u
+
+#define TDEB_STAGE_RUNNING  0u
+#define TDEB_STAGE_DONE_OK  1u
+#define TDEB_STAGE_DONE_ERR 2u
 
 #pragma pack(push, 1)
 
@@ -279,6 +303,54 @@ typedef struct tray_fg_rect_resp {
     uint8_t  is_fullscreen;   /* 1 = exclusive fullscreen window covering entire screen */
     uint16_t pad;
 } tray_fg_rect_resp_t;
+
+typedef struct tray_deb_info {
+    uint32_t session_id;
+    uint32_t installed_size_kb;
+    uint8_t  action_hint;          /* TDEB_ACT_* */
+    uint8_t  has_gui_app;          /* 1 = package provides GUI .desktop app(s) */
+    uint8_t  default_desktop;      /* 1 = pre-check Desktop shortcut checkbox */
+    uint8_t  default_startmenu;    /* 1 = pre-check Start Menu shortcut checkbox */
+    uint8_t  folder_count;         /* 0..TDEB_MAX_SM_FOLDERS trailing char[64] items */
+    uint8_t  has_icon;             /* 1 = 32x32x4 BGRA pixels (4096 bytes) follow folder list */
+    uint16_t pad;
+    char     pkg_name[64];
+    char     app_title[64];
+    char     pkg_ver[48];
+    char     pkg_arch[24];
+    char     installed_ver[48];
+    char     maintainer[64];
+    char     deb_display[128];
+    char     default_sm_folder[64];
+    char     description[384];
+    /* Followed by:
+     *   folder_count * char[TDEB_FOLDER_LEN]
+     *   optional uint8_t bgra32[4096] when has_icon == 1
+     */
+} tray_deb_info_t;
+
+typedef struct tray_deb_progress {
+    uint32_t session_id;
+    uint8_t  pct;                  /* 0..100 */
+    uint8_t  stage;                /* TDEB_STAGE_* */
+    uint8_t  can_launch;           /* 1 = show "Launch <name> now" on Finish page */
+    uint8_t  is_remove;            /* 1 = operation was package removal */
+    uint16_t log_len;              /* Bytes of CP1252 log text appended immediately after struct */
+    uint16_t pad;
+    char     status_line[96];
+    char     launch_slug[32];
+    char     launch_name[64];
+    /* Followed by log_len bytes of CP1252 text (CRLF line endings) */
+} tray_deb_progress_t;
+
+typedef struct tray_deb_req {
+    uint32_t session_id;
+    uint8_t  op;                   /* TDEB_OP_* */
+    uint8_t  flags;                /* TDEB_FLAG_* */
+    uint16_t pad;
+    char     start_menu_folder[64];
+    char     launch_slug[32];
+} tray_deb_req_t;
 
 #pragma pack(pop)
 

@@ -17,15 +17,19 @@ Provides:
      - Host System Monitor & Process Manager (CPU/RAM/GPU telemetry + process kill)
   4. Binary TCP server on 127.0.0.1:9900 talking to Win98 C:\TOOLS\TRAY98.EXE.
 """
+import configparser
 import ctypes
 import glob
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import zlib
@@ -63,6 +67,8 @@ TMSG_ACTION_RESULT = 7
 TMSG_OPEN_DIALOG = 8
 TMSG_CLIP_IMG = 9
 TMSG_GET_FG_RECT = 10
+TMSG_DEB_INFO = 11
+TMSG_DEB_PROGRESS = 12
 
 TMSG_HELLO = 100
 TMSG_ICON_CLICK = 101
@@ -71,6 +77,7 @@ TMSG_NOTIFY_CLICK = 103
 TMSG_WIFI_REQ = 104
 TMSG_SYSMON_REQ = 105
 TMSG_FG_RECT = 106
+TMSG_DEB_REQ = 107
 
 TCLICK_LEFT = 0
 TCLICK_RIGHT = 1
@@ -107,6 +114,48 @@ TSYSMON_MAX_PROCS = 64
 TRES_GENERAL = 0
 TRES_WIFI = 1
 TRES_SYSMON = 2
+
+# Seamless .deb Setup Wizard wire constants (#65 - match tray_proto.h bit-for-bit!)
+TDEB_MAX_SM_FOLDERS = 24
+TDEB_FOLDER_LEN = 64
+
+TDEB_ACT_INSTALL = 0
+TDEB_ACT_UPGRADE = 1
+TDEB_ACT_REINSTALL = 2
+
+TDEB_OP_INSTALL = 1
+TDEB_OP_REMOVE = 2
+TDEB_OP_LAUNCH = 3
+TDEB_OP_CANCEL = 4
+
+TDEB_FLAG_DESKTOP = 0x01
+TDEB_FLAG_STARTMENU = 0x02
+
+TDEB_STAGE_RUNNING = 0
+TDEB_STAGE_DONE_OK = 1
+TDEB_STAGE_DONE_ERR = 2
+
+DEB_INFO_FMT = "<IIBBBBBBH64s64s48s24s48s64s128s64s384s"
+DEB_PROG_FMT = "<IBBBBHH96s32s64s"
+DEB_REQ_FMT = "<IBBH64s32s"
+assert struct.calcsize(DEB_INFO_FMT) == 904
+assert struct.calcsize(DEB_PROG_FMT) == 204
+assert struct.calcsize(DEB_REQ_FMT) == 104
+
+DEB_PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,127}$")
+DEB_PROTECTED_PREFIXES = (
+    "qemu-", "linux-", "systemd-", "libc6-", "libgcc-", "libstdc++", "apt-", "dpkg-",
+    "openssh-", "xserver-", "pipewire-", "wireplumber-", "dbus-", "python3-",
+    "samba-", "libfuse3-", "nvidia-", "firmware-", "mesa-", "libgl", "libegl",
+    "libvirglrenderer", "grub-", "initramfs-tools-",
+)
+DEB_PROTECTED_EXACT = {
+    "win98-virtio-appliance", "systemd", "libc6", "apt", "dpkg", "base-files",
+    "base-passwd", "bash", "dash", "coreutils", "sudo", "xinit", "xwayland",
+    "cage", "seatd", "pipewire", "wireplumber", "dbus", "python3", "samba",
+    "fuse3", "initramfs-tools", "udev", "kmod", "iproute2", "iwd",
+    "network-manager", "util-linux", "mount", "login", "passwd", "adduser",
+}
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
@@ -500,6 +549,358 @@ SVG_CRASH_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect x="29.5" y="23" width="5" height="14" rx="2" fill="#1f2937"/>
   <circle cx="32" cy="43" r="3" fill="#1f2937"/>
 </svg>"""
+
+SVG_DEB_PKG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <polygon points="32,5 56,16 32,27 8,16" fill="#f2c97d" stroke="#5c3d0e" stroke-width="2.5" stroke-linejoin="round"/>
+  <polygon points="8,16 32,27 32,57 8,46" fill="#d9a452" stroke="#5c3d0e" stroke-width="2.5" stroke-linejoin="round"/>
+  <polygon points="56,16 32,27 32,57 56,46" fill="#b88032" stroke="#5c3d0e" stroke-width="2.5" stroke-linejoin="round"/>
+  <line x1="20" y1="10.5" x2="44" y2="21.5" stroke="#fff3d6" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="45" cy="43" r="14" fill="#c70039" stroke="#ffffff" stroke-width="2.5"/>
+  <path d="M45 34 C50 34 53 38 52 43 C51 47 47 50 43 49 C40 48 39 45 40 42 C41 40 44 39 46 41 C47 42 47 44 45 45" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+</svg>"""
+
+
+# =============================================================================
+# Seamless .deb Package Inspection & Shortcut Preferences Helpers (#65)
+# =============================================================================
+def deb_is_protected_pkg(pkg_name: str) -> bool:
+    p = (pkg_name or "").strip().lower()
+    if p in DEB_PROTECTED_EXACT:
+        return True
+    return any(p.startswith(pfx) for pfx in DEB_PROTECTED_PREFIXES)
+
+
+def deb_sanitize_sm_folder(raw: str) -> str:
+    s = (raw or "").replace("/", "\\").strip().strip("\\")
+    if not s or s.lower() in ("(programs root)", "(root)", "programs", "."):
+        return ""
+    clean_parts: list[str] = []
+    for seg in s.split("\\"):
+        seg = seg.strip().rstrip(".")
+        if not seg or seg in (".", ".."):
+            continue
+        seg = re.sub(r'[<>:"/|?*]+', "_", seg).strip().rstrip(".")
+        if not seg or seg in (".", ".."):
+            continue
+        clean_parts.append(seg[:48])
+        if len(clean_parts) >= 4:
+            break
+    return "\\".join(clean_parts)
+
+
+def deb_map_category(cats_raw: str) -> str:
+    cats = {c.strip().lower() for c in (cats_raw or "").split(";") if c.strip()}
+    if cats & {"game"}:
+        return "Games"
+    if cats & {"webbrowser", "network", "instantmessaging", "email", "chat"}:
+        return "Internet"
+    if cats & {"audiovideo", "audio", "video", "player", "music"}:
+        return "Multimedia"
+    if cats & {"graphics", "2dgraphics", "3dgraphics", "photography"}:
+        return "Graphics"
+    if cats & {"development", "ide", "debugger"}:
+        return "Development"
+    if cats & {"office", "wordprocessor", "spreadsheet", "presentation"}:
+        return "Office"
+    if cats & {"terminalemulator", "system", "utility", "settings", "filemanager"}:
+        return "System Tools"
+    return "Other"
+
+
+def deb_parse_control_fields(raw: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    cur_key = ""
+    for line in (raw or "").splitlines():
+        if line and line[0] in (" ", "\t"):
+            if cur_key:
+                part = line.strip()
+                fields[cur_key] += "\n" if part == "." else ("\n" + part)
+        elif ":" in line:
+            k, v = line.split(":", 1)
+            cur_key = k.strip().lower()
+            fields[cur_key] = v.strip()
+    return fields
+
+
+def deb_shortcut_prefs_path(data_dir: str) -> str:
+    base = data_dir or os.path.expanduser("~") or "/var/lib/win98"
+    return os.path.join(base, ".config", "win98-portal", "shortcut-prefs.json")
+
+
+def deb_load_shortcut_prefs(data_dir: str) -> dict[str, dict]:
+    p = deb_shortcut_prefs_path(data_dir)
+    if not os.path.isfile(p):
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        if isinstance(doc, dict) and isinstance(doc.get("apps"), dict):
+            return {str(k).lower(): v for k, v in doc["apps"].items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def deb_save_shortcut_prefs(data_dir: str, apps_map: dict[str, dict]) -> None:
+    p = deb_shortcut_prefs_path(data_dir)
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = f"{p}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "apps": apps_map}, f, indent=2)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def deb_list_win98_sm_folders(c_mount: str, default_folder: str) -> list[str]:
+    presets = [
+        default_folder,
+        "Linux Apps",
+        "Linux Apps\\Internet",
+        "Linux Apps\\Games",
+        "Linux Apps\\Multimedia",
+        "Linux Apps\\Graphics",
+        "Linux Apps\\Office",
+        "Linux Apps\\Development",
+        "Linux Apps\\System Tools",
+        "Linux Apps\\Other",
+    ]
+    discovered: list[str] = []
+    prog_dir = os.path.join(c_mount or "/mnt/win98/C", "WINDOWS", "Start Menu", "Programs")
+    if os.path.isdir(prog_dir):
+        try:
+            for entry in sorted(os.listdir(prog_dir)):
+                full = os.path.join(prog_dir, entry)
+                if not os.path.isdir(full) or entry.lower() == "startup":
+                    continue
+                discovered.append(entry)
+                try:
+                    for sub in sorted(os.listdir(full)):
+                        sub_full = os.path.join(full, sub)
+                        if os.path.isdir(sub_full):
+                            discovered.append(f"{entry}\\{sub}")
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    seen_ci: set[str] = set()
+    out: list[str] = []
+    for raw in presets + discovered:
+        clean = deb_sanitize_sm_folder(raw)
+        key = clean.lower()
+        if clean and key not in seen_ci:
+            seen_ci.add(key)
+            out.append(clean)
+            if len(out) >= TDEB_MAX_SM_FOLDERS - 1:
+                break
+    # Always include "" sentinel -> "(Programs Root)"
+    if "" not in seen_ci and len(out) < TDEB_MAX_SM_FOLDERS:
+        out.append("")
+    return out[:TDEB_MAX_SM_FOLDERS]
+
+
+def deb_format_win98_display_path(path: str, data_dir: str, c_mount: str) -> str:
+    p = os.path.abspath(path)
+    dd = os.path.abspath(data_dir) if data_dir else ""
+    cm = os.path.abspath(c_mount) if c_mount else ""
+    if cm and (p == cm or p.startswith(cm + os.sep)):
+        rel = p[len(cm):].lstrip(os.sep).replace("/", "\\")
+        return f"C:\\{rel}"
+    if dd and (p == dd or p.startswith(dd + os.sep)):
+        rel = p[len(dd):].lstrip(os.sep).replace("/", "\\")
+        return f"L:\\{rel}"
+    return p
+
+
+def deb_peek_desktop_and_icon(deb_path: str, pkg_name: str, renderer: IconRenderer | None = None) -> dict:
+    """Stream dpkg-deb --fsys-tarfile in memory to extract .desktop metadata & optional 32x32 icon."""
+    desktops: list[dict] = []
+    icon_blobs: list[tuple[str, bytes]] = []
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            ["dpkg-deb", "--fsys-tarfile", deb_path],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        with tarfile.open(fileobj=proc.stdout, mode="r|*") as tf:
+            for member in tf:
+                if not member.isfile():
+                    continue
+                norm = member.name.lstrip("./")
+                low = norm.lower()
+                if ((low.startswith("usr/share/applications/") or low.startswith("usr/local/share/applications/"))
+                        and low.endswith(".desktop") and member.size <= 65536):
+                    fobj = tf.extractfile(member)
+                    if not fobj:
+                        continue
+                    txt = fobj.read(65536).decode("utf-8", errors="replace")
+                    cp = configparser.ConfigParser(interpolation=None, strict=False)
+                    try:
+                        cp.read_string(txt)
+                    except Exception:
+                        continue
+                    if not cp.has_section("Desktop Entry"):
+                        continue
+                    sec = cp["Desktop Entry"]
+                    if sec.get("Type", "").strip() != "Application":
+                        continue
+                    if (sec.get("NoDisplay", "").strip().lower() == "true" or
+                            sec.get("Hidden", "").strip().lower() == "true"):
+                        continue
+                    name = sec.get("Name", "").strip()
+                    if not name:
+                        continue
+                    app_id = os.path.splitext(os.path.basename(norm))[0].lower()
+                    desktops.append({
+                        "id": app_id,
+                        "name": name,
+                        "categories": sec.get("Categories", "").strip(),
+                        "icon": sec.get("Icon", "").strip(),
+                    })
+                elif (len(icon_blobs) < 12 and member.size <= 524288
+                      and low.endswith((".png", ".svg"))
+                      and (low.startswith(("usr/share/icons/", "usr/share/pixmaps/"))
+                           or (pkg_name and low.startswith(f"usr/share/{pkg_name.lower()}/"))
+                           or low.startswith("opt/"))):
+                    fobj = tf.extractfile(member)
+                    if fobj:
+                        icon_blobs.append((norm, fobj.read(524288)))
+        proc.wait(timeout=4.0)
+    except Exception:
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    primary = desktops[0] if desktops else None
+    bgra32 = None
+    if primary and renderer and icon_blobs:
+        want_icon = os.path.basename(primary.get("icon", "")).lower()
+        want_stem = os.path.splitext(want_icon)[0] if want_icon else ""
+        # Rank candidates: exact icon stem match + prefer 32..128px PNG or scalable SVG
+        scored: list[tuple[int, str, bytes]] = []
+        for path_in_deb, blob in icon_blobs:
+            bn = os.path.basename(path_in_deb).lower()
+            stem = os.path.splitext(bn)[0]
+            score = 0
+            if want_stem and (stem == want_stem or bn == want_icon):
+                score += 100
+            elif pkg_name and pkg_name.lower() in stem:
+                score += 40
+            if "/48x48/" in path_in_deb or "/64x64/" in path_in_deb or "/32x32/" in path_in_deb:
+                score += 20
+            elif "/128x128/" in path_in_deb or "/scalable/" in path_in_deb:
+                score += 15
+            if score > 0:
+                scored.append((score, path_in_deb, blob))
+        scored.sort(key=lambda x: -x[0])
+        for _sc, path_in_deb, blob in scored[:3]:
+            low = path_in_deb.lower()
+            if low.endswith(".svg"):
+                bgra32 = renderer.render_svg(blob.decode("utf-8", errors="replace"), 32)
+            elif low.endswith(".png"):
+                tmp_png = None
+                try:
+                    fd, tmp_png = tempfile.mkstemp(prefix="win98-debico-", suffix=".png")
+                    with os.fdopen(fd, "wb") as tf_out:
+                        tf_out.write(blob)
+                    bgra32 = renderer.render_file(tmp_png, 32)
+                except OSError:
+                    bgra32 = None
+                finally:
+                    if tmp_png:
+                        try:
+                            os.unlink(tmp_png)
+                        except OSError:
+                            pass
+            if bgra32 and len(bgra32) == 4096:
+                break
+
+    return {
+        "desktops": desktops,
+        "primary": primary,
+        "bgra32": bgra32,
+    }
+
+
+def deb_inspect_archive(deb_path: str, orig_path: str = "", data_dir: str = "",
+                        c_mount: str = "/mnt/win98/C", renderer: IconRenderer | None = None) -> dict | None:
+    rc, raw_ctrl = run_cmd(["dpkg-deb", "--field", deb_path], timeout=8.0)
+    if rc != 0:
+        return None
+    fields = deb_parse_control_fields(raw_ctrl)
+    pkg_name = fields.get("package", "").strip()
+    if not pkg_name or not DEB_PKG_NAME_RE.match(pkg_name):
+        return None
+    pkg_ver = fields.get("version", "").strip()
+    pkg_arch = fields.get("architecture", "").strip()
+    try:
+        inst_size_kb = max(0, int(fields.get("installed-size", "0").strip() or "0"))
+    except ValueError:
+        inst_size_kb = 0
+    maint = re.sub(r"\s*<[^>]+>", "", fields.get("maintainer", "").strip()).strip()
+    desc_raw = fields.get("description", "").strip()
+    desc_crlf = "\r\n".join(line.rstrip() for line in desc_raw.splitlines())
+
+    # Check if already installed on host
+    installed_ver = ""
+    action_hint = TDEB_ACT_INSTALL
+    q_rc, q_out = run_cmd(["dpkg-query", "-W", "-f=${Status}\t${Version}\n", pkg_name], timeout=4.0)
+    if q_rc == 0 and "install ok installed" in q_out:
+        parts = q_out.strip().split("\t")
+        installed_ver = parts[1].strip() if len(parts) >= 2 else ""
+        if installed_ver:
+            cmp_rc, _ = run_cmd(["dpkg", "--compare-versions", pkg_ver, "eq", installed_ver], timeout=3.0)
+            action_hint = TDEB_ACT_REINSTALL if cmp_rc == 0 else TDEB_ACT_UPGRADE
+
+    peek = deb_peek_desktop_and_icon(deb_path, pkg_name, renderer=renderer)
+    primary = peek["primary"]
+    has_gui = bool(primary)
+    app_title = primary["name"] if primary else pkg_name
+    default_cat = deb_map_category(primary["categories"]) if primary else "Other"
+    default_sm_folder = f"Linux Apps\\{default_cat}" if has_gui else "Linux Apps"
+    default_desktop = 1 if has_gui else 0
+    default_startmenu = 1 if has_gui else 0
+
+    # Pre-populate saved shortcut preferences when upgrading/reinstalling an existing app
+    saved_prefs = deb_load_shortcut_prefs(data_dir)
+    if primary and primary["id"] in saved_prefs:
+        pr = saved_prefs[primary["id"]]
+        default_desktop = 1 if pr.get("desktop", False) else 0
+        default_startmenu = 1 if pr.get("start_menu", True) else 0
+        default_sm_folder = deb_sanitize_sm_folder(str(pr.get("start_menu_folder", default_sm_folder)))
+
+    folders = deb_list_win98_sm_folders(c_mount, default_sm_folder)
+    bgra32 = peek["bgra32"]
+    if (not bgra32 or len(bgra32) != 4096) and renderer:
+        bgra32 = renderer.render_svg(SVG_DEB_PKG, 32)
+
+    disp_path = deb_format_win98_display_path(orig_path or deb_path, data_dir, c_mount)
+    return {
+        "deb_path": deb_path,
+        "deb_display": disp_path,
+        "pkg_name": pkg_name,
+        "app_title": app_title,
+        "pkg_ver": pkg_ver,
+        "pkg_arch": pkg_arch,
+        "installed_size_kb": inst_size_kb,
+        "installed_ver": installed_ver,
+        "action_hint": action_hint,
+        "maintainer": maint,
+        "description": desc_crlf or f"Debian package {pkg_name} ({pkg_ver})",
+        "has_gui_app": 1 if has_gui else 0,
+        "default_desktop": default_desktop,
+        "default_startmenu": default_startmenu,
+        "default_sm_folder": default_sm_folder,
+        "folders": folders,
+        "desktop_ids": [d["id"] for d in peek["desktops"]],
+        "bgra32": bgra32 if (bgra32 and len(bgra32) == 4096) else None,
+    }
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -1785,15 +2186,18 @@ class PortalTrayDaemon:
 
         self.conn_lock = threading.Lock()
         self.client_sock: socket.socket | None = None
+        self._conn_gen = 0
         self.dbus_conn = None
 
         # Active icons: id -> {"kind", "tooltip", "bgra16", ...}
         self.icons_lock = threading.Lock()
         self.icons: dict[int, dict] = {}
+        self.sni_lock = threading.Lock()
         self.sni_items: dict[str, dict] = {}  # key="bus_name|obj_path" -> info
         self.next_linux_id = TRAY_ID_LINUX_BASE
 
         # Notification click routing: nid -> app_name, Win98 path, or custom callback(action)
+        self.notif_lock = threading.Lock()
         self.notif_seq = 1
         self.notif_apps: dict[int, str] = {}
         self.notif_open_paths: dict[int, str] = {}
@@ -1815,7 +2219,14 @@ class PortalTrayDaemon:
         self.fg_seq = 1
         self.fg_waiters: dict[int, tuple[threading.Event, dict]] = {}
 
+        # Seamless .deb Setup Wizard sessions (#65)
+        self._deb_lock = threading.Lock()
+        self._deb_seq = 1
+        self._deb_busy = False
+        self._deb_sessions: dict[int, dict] = {}
+
         # Active host menus (icon_id -> {menu_item_id: (action_type, arg)})
+        self.menu_lock = threading.Lock()
         self.host_menu_actions: dict[int, dict[int, tuple]] = {}
 
         # Live Wi-Fi / SysMon cached state
@@ -1837,10 +2248,15 @@ class PortalTrayDaemon:
                 return True
             except OSError:
                 try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
                     s.close()
                 except OSError:
                     pass
-                self.client_sock = None
+                if self.client_sock is s:
+                    self.client_sock = None
                 return False
 
     def push_icon(self, icon_id: int, kind: int, tooltip: str, bgra16: bytes) -> None:
@@ -1884,12 +2300,13 @@ class PortalTrayDaemon:
 
     def send_notify(self, app: str, title: str, body: str, bgra32: bytes | None = None,
                     timeout_ms: int = 5000, nid: int | None = None) -> int:
-        if nid is None or nid == 0:
-            nid = self.notif_seq
-            self.notif_seq += 1
-        self.notif_apps[nid] = app
-        if len(self.notif_apps) > 64:
-            self.notif_apps.pop(next(iter(self.notif_apps)))
+        with self.notif_lock:
+            if nid is None or nid == 0:
+                nid = self.notif_seq
+                self.notif_seq += 1
+            self.notif_apps[nid] = app
+            if len(self.notif_apps) > 64:
+                self.notif_apps.pop(next(iter(self.notif_apps)))
         if not bgra32 or len(bgra32) != 4096:
             bgra32 = self.renderer.render_svg(SVG_NOTIFY_BELL, 32)
         payload = struct.pack(
@@ -2017,6 +2434,80 @@ class PortalTrayDaemon:
 
     def send_open_dialog(self, dlg_id: int) -> None:
         self.send_msg(TMSG_OPEN_DIALOG, struct.pack("<B3s", dlg_id, b"\x00\x00\x00"))
+
+    def send_deb_info(self, session_id: int, info: dict) -> bool:
+        folders = list(info.get("folders") or [])[:TDEB_MAX_SM_FOLDERS]
+        bgra32 = info.get("bgra32")
+        has_icon = 1 if (bgra32 and len(bgra32) == 4096) else 0
+        buf = bytearray(struct.pack(
+            DEB_INFO_FMT,
+            session_id & 0xFFFFFFFF,
+            int(info.get("installed_size_kb", 0)) & 0xFFFFFFFF,
+            int(info.get("action_hint", TDEB_ACT_INSTALL)) & 0xFF,
+            int(info.get("has_gui_app", 0)) & 0xFF,
+            int(info.get("default_desktop", 0)) & 0xFF,
+            int(info.get("default_startmenu", 0)) & 0xFF,
+            len(folders) & 0xFF,
+            has_icon,
+            0,
+            cp1252_fixed(info.get("pkg_name", ""), 64),
+            cp1252_fixed(info.get("app_title", ""), 64),
+            cp1252_fixed(info.get("pkg_ver", ""), 48),
+            cp1252_fixed(info.get("pkg_arch", ""), 24),
+            cp1252_fixed(info.get("installed_ver", ""), 48),
+            cp1252_fixed(info.get("maintainer", ""), 64),
+            cp1252_fixed(info.get("deb_display", ""), 128),
+            cp1252_fixed(info.get("default_sm_folder", ""), 64),
+            cp1252_fixed(info.get("description", ""), 384),
+        ))
+        for fld in folders:
+            buf += cp1252_fixed(fld, TDEB_FOLDER_LEN)
+        if has_icon:
+            buf += bgra32
+        return self.send_msg(TMSG_DEB_INFO, bytes(buf))
+
+    def send_deb_progress(self, session_id: int, pct: int, stage: int, status_line: str,
+                          log_chunk: str = "", can_launch: bool = False, is_remove: bool = False,
+                          launch_slug: str = "", launch_name: str = "") -> bool:
+        raw_log = b""
+        if log_chunk:
+            norm = log_chunk.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+            raw_log = norm.encode("cp1252", errors="replace")
+        # Send in <= 4096 byte chunks so every frame fits comfortably under TRAY_MAX_PAYLOAD
+        if len(raw_log) <= 4096:
+            payload = struct.pack(
+                DEB_PROG_FMT,
+                session_id & 0xFFFFFFFF,
+                max(0, min(100, int(pct))),
+                stage & 0xFF,
+                1 if can_launch else 0,
+                1 if is_remove else 0,
+                len(raw_log),
+                0,
+                cp1252_fixed(status_line, 96),
+                cp1252_fixed(launch_slug, 32),
+                cp1252_fixed(launch_name, 64),
+            ) + raw_log
+            return self.send_msg(TMSG_DEB_PROGRESS, payload)
+        ok = True
+        for off in range(0, len(raw_log), 4096):
+            chunk = raw_log[off : off + 4096]
+            is_last = (off + 4096 >= len(raw_log))
+            payload = struct.pack(
+                DEB_PROG_FMT,
+                session_id & 0xFFFFFFFF,
+                max(0, min(100, int(pct))),
+                (stage if is_last else TDEB_STAGE_RUNNING) & 0xFF,
+                1 if (can_launch and is_last) else 0,
+                1 if is_remove else 0,
+                len(chunk),
+                0,
+                cp1252_fixed(status_line, 96),
+                cp1252_fixed(launch_slug if is_last else "", 32),
+                cp1252_fixed(launch_name if is_last else "", 64),
+            ) + chunk
+            ok = self.send_msg(TMSG_DEB_PROGRESS, payload) and ok
+        return ok
 
     # -------------------------------------------------------------------------
     # Host Status Polling Loop (2s interval)
@@ -2176,10 +2667,13 @@ class PortalTrayDaemon:
         return self.renderer.render_svg(SVG_NOTIFY_BELL, 16)
 
     def refresh_sni_item(self, key: str) -> None:
-        item = self.sni_items.get(key)
-        if not item or not self.dbus_conn:
+        with self.sni_lock:
+            item = self.sni_items.get(key)
+            if not item:
+                return
+            bus_name, obj_path, iface, icon_id = item["bus"], item["path"], item["iface"], item["icon_id"]
+        if not self.dbus_conn:
             return
-        bus_name, obj_path, iface = item["bus"], item["path"], item["iface"]
 
         title = ""
         v_t = self._dbus_get_prop(bus_name, obj_path, iface, "Title")
@@ -2205,14 +2699,22 @@ class PortalTrayDaemon:
             finally:
                 GLIB.g_variant_unref(v_tt)
 
+        new_menu_path = None
         v_menu = self._dbus_get_prop(bus_name, obj_path, iface, "Menu")
         if v_menu:
-            item["menu_path"] = gv_str(v_menu)
+            new_menu_path = gv_str(v_menu)
             GLIB.g_variant_unref(v_menu)
 
-        item["title"] = title or bus_name
+        final_title = title or bus_name
+        with self.sni_lock:
+            live = self.sni_items.get(key)
+            if not live:
+                return
+            if new_menu_path is not None:
+                live["menu_path"] = new_menu_path
+            live["title"] = final_title
         bgra16 = self._sni_extract_bgra16(bus_name, obj_path, iface)
-        self.push_icon(item["icon_id"], TKIND_LINUX_SNI, item["title"], bgra16)
+        self.push_icon(icon_id, TKIND_LINUX_SNI, final_title, bgra16)
 
     def register_sni(self, sender: str, service: str) -> None:
         if service.startswith("/"):
@@ -2220,27 +2722,34 @@ class PortalTrayDaemon:
         else:
             bus_name, obj_path = service, "/StatusNotifierItem"
         key = f"{bus_name}|{obj_path}"
-        if key not in self.sni_items:
-            iid = self.next_linux_id
-            self.next_linux_id += 1
-            self.sni_items[key] = {
-                "icon_id": iid,
-                "bus": bus_name,
-                "sender": sender,
-                "path": obj_path,
-                "iface": "org.kde.StatusNotifierItem",
-                "menu_path": "/MenuBar",
-                "title": bus_name,
-            }
-            sys.stderr.write(f"[portal-trayd] Registered SNI icon #{iid}: {bus_name} {obj_path}\n")
+        added_id = None
+        with self.sni_lock:
+            if key not in self.sni_items:
+                iid = self.next_linux_id
+                self.next_linux_id += 1
+                self.sni_items[key] = {
+                    "icon_id": iid,
+                    "bus": bus_name,
+                    "sender": sender,
+                    "path": obj_path,
+                    "iface": "org.kde.StatusNotifierItem",
+                    "menu_path": "/MenuBar",
+                    "title": bus_name,
+                }
+                added_id = iid
+        if added_id is not None:
+            sys.stderr.write(f"[portal-trayd] Registered SNI icon #{added_id}: {bus_name} {obj_path}\n")
             sys.stderr.flush()
         self.refresh_sni_item(key)
 
     def unregister_sni_by_owner(self, owner: str) -> None:
-        drop = [k for k, v in self.sni_items.items() if v["bus"] == owner or v["sender"] == owner]
-        for k in drop:
-            iid = self.sni_items[k]["icon_id"]
-            del self.sni_items[k]
+        removed_ids: list[int] = []
+        with self.sni_lock:
+            drop = [k for k, v in self.sni_items.items() if v["bus"] == owner or v["sender"] == owner]
+            for k in drop:
+                removed_ids.append(self.sni_items[k]["icon_id"])
+                del self.sni_items[k]
+        for iid in removed_ids:
             self.remove_icon(iid)
             sys.stderr.write(f"[portal-trayd] Unregistered SNI icon #{iid} (owner {owner} exited)\n")
             sys.stderr.flush()
@@ -2407,7 +2916,8 @@ class PortalTrayDaemon:
                     items.append({"id": mid, "flags": 0, "label": "Scan Wi-Fi Networks"}); acts[mid] = ("wifi_scan", None); mid += 1
                     if st["wifi_connected"]:
                         items.append({"id": mid, "flags": 0, "label": f"Disconnect ({st['wifi_ssid']})"}); acts[mid] = ("wifi_disc", None); mid += 1
-                self.host_menu_actions[icon_id] = acts
+                with self.menu_lock:
+                    self.host_menu_actions[icon_id] = acts
                 self.send_menu(icon_id, x, y, items)
             return
 
@@ -2427,7 +2937,8 @@ class PortalTrayDaemon:
             acts[mid] = ("audio_mute", None); mid += 1
             items.append({"id": mid, "flags": 0, "label": "Open Win98 Volume Control..."})
             acts[mid] = ("audio_sndvol", None); mid += 1
-            self.host_menu_actions[icon_id] = acts
+            with self.menu_lock:
+                self.host_menu_actions[icon_id] = acts
             self.send_menu(icon_id, x, y, items)
             return
 
@@ -2450,7 +2961,8 @@ class PortalTrayDaemon:
                     acts[mid] = ("usb_add", d); mid += 1
             if not att and not plug:
                 items.append({"id": mid, "flags": TMENU_DISABLED, "label": "No pluggable USB devices"}); mid += 1
-            self.host_menu_actions[icon_id] = acts
+            with self.menu_lock:
+                self.host_menu_actions[icon_id] = acts
             self.send_menu(icon_id, x, y, items)
             return
 
@@ -2490,12 +3002,15 @@ class PortalTrayDaemon:
                     items.append({"id": mid, "flags": 0, "label": "Open Crash Reports (L:\\CrashReports)"})
                     acts[mid] = ("open_crashes", None)
                     mid += 1
-                self.host_menu_actions[icon_id] = acts
+                with self.menu_lock:
+                    self.host_menu_actions[icon_id] = acts
                 self.send_menu(icon_id, x, y, items)
             return
 
         # Linux SNI item
-        for item in list(self.sni_items.values()):
+        with self.sni_lock:
+            snap_sni = [dict(v) for v in self.sni_items.values()]
+        for item in snap_sni:
             if item["icon_id"] == icon_id:
                 if button in (TCLICK_LEFT, TCLICK_DBLCLICK):
                     self._sni_activate(item)
@@ -2505,7 +3020,8 @@ class PortalTrayDaemon:
 
     def handle_menu_select(self, icon_id: int, item_id: int) -> None:
         if icon_id < TRAY_ID_LINUX_BASE:
-            act = self.host_menu_actions.get(icon_id, {}).get(item_id)
+            with self.menu_lock:
+                act = self.host_menu_actions.get(icon_id, {}).get(item_id)
             if not act:
                 return
             kind, arg = act
@@ -2555,7 +3071,9 @@ class PortalTrayDaemon:
                 send_unix_cmd(BRIDGE_SOCK, "SHELL_EXEC EXPLORER.EXE\tL:\\CrashReports\t\n")
             return
 
-        for item in list(self.sni_items.values()):
+        with self.sni_lock:
+            snap_sni = [dict(v) for v in self.sni_items.values()]
+        for item in snap_sni:
             if item["icon_id"] == icon_id:
                 self._sni_menu_click(item, item_id)
                 return
@@ -2576,9 +3094,10 @@ class PortalTrayDaemon:
         return self.update_status
 
     def _register_notif_cb(self, nid: int, cb) -> None:
-        self.notif_callbacks[nid] = cb
-        if len(self.notif_callbacks) > 32:
-            self.notif_callbacks.pop(next(iter(self.notif_callbacks)))
+        with self.notif_lock:
+            self.notif_callbacks[nid] = cb
+            if len(self.notif_callbacks) > 32:
+                self.notif_callbacks.pop(next(iter(self.notif_callbacks)))
 
     def _open_url_portal(self, url: str) -> None:
         if not url or not url.startswith(("https://", "http://")):
@@ -2703,7 +3222,8 @@ class PortalTrayDaemon:
                     "Scrubbed .zip saved to L:\\CrashReports. Click here to open folder.",
                     bgra32=ico, timeout_ms=8000,
                 )
-                self.notif_open_paths[nid] = "L:\\CrashReports"
+                with self.notif_lock:
+                    self.notif_open_paths[nid] = "L:\\CrashReports"
             else:
                 self.send_notify("98-Forever Crash Handler", "Bug report failed",
                                  (p.stderr or p.stdout or "Unknown error").strip()[:200], bgra32=ico)
@@ -2800,6 +3320,328 @@ class PortalTrayDaemon:
                         self._register_notif_cb(nid, lambda act, u=rel_url: self._open_url_portal(u) if act == 0 else None)
 
     # -------------------------------------------------------------------------
+    # Seamless .deb Package Setup Wizard Controller (#65)
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _dpkg_list_desktop_ids(pkg_name: str) -> list[str]:
+        rc, out = run_cmd(["dpkg", "-L", pkg_name], timeout=5.0)
+        if rc != 0:
+            return []
+        ids: list[str] = []
+        for line in out.splitlines():
+            p = line.strip()
+            if (p.startswith(("/usr/share/applications/", "/usr/local/share/applications/"))
+                    and p.lower().endswith(".desktop")):
+                app_id = os.path.splitext(os.path.basename(p))[0].lower()
+                if app_id and app_id not in ids:
+                    ids.append(app_id)
+        return ids
+
+    def _find_launchable_app(self, desktop_ids: list[str], pkg_name: str) -> tuple[str, str]:
+        idx_paths = [
+            os.path.join(RUN_DIR, "apps-index.json"),
+            os.path.join(self.data_dir, ".config", "win98-portal", "apps-index.json"),
+        ]
+        apps = []
+        for ip in idx_paths:
+            if os.path.isfile(ip):
+                try:
+                    doc = json.load(open(ip, "r", encoding="utf-8"))
+                    if isinstance(doc, dict) and isinstance(doc.get("apps"), list):
+                        apps = doc["apps"]
+                        break
+                except Exception:
+                    pass
+        want_ids = {d.lower() for d in desktop_ids}
+        for a in apps:
+            if str(a.get("id", "")).lower() in want_ids:
+                return str(a.get("slug", "")), str(a.get("name", ""))
+        pkg_low = pkg_name.lower()
+        for a in apps:
+            if str(a.get("id", "")).lower() == pkg_low or str(a.get("slug", "")).lower() == pkg_low:
+                return str(a.get("slug", "")), str(a.get("name", ""))
+        return "", ""
+
+    def _open_deb_wizard_worker(self, real_path: str, orig_path: str) -> None:
+        info = deb_inspect_archive(
+            real_path, orig_path=orig_path, data_dir=self.data_dir,
+            c_mount=self.c_mount, renderer=self.renderer,
+        )
+        if not info:
+            self.send_notify(
+                "Package Setup", "Invalid Debian Package",
+                f"Could not read Debian metadata from {os.path.basename(orig_path or real_path)}.",
+                bgra32=self.renderer.render_svg(SVG_CRASH_ICON, 32),
+            )
+            return
+        with self._deb_lock:
+            sid = self._deb_seq
+            self._deb_seq = (self._deb_seq + 1) & 0xFFFFFFFF
+            if self._deb_seq == 0:
+                self._deb_seq = 1
+            self._deb_sessions[sid] = info
+            if len(self._deb_sessions) > 8:
+                self._deb_sessions.pop(next(iter(self._deb_sessions)))
+        sys.stderr.write(
+            f"[portal-trayd] Opening Win98 .deb Setup Wizard session #{sid}: "
+            f"{info['pkg_name']} {info['pkg_ver']} ({info['deb_display']})\n"
+        )
+        sys.stderr.flush()
+        self.send_deb_info(sid, info)
+
+    def _stream_ctl_cmd(self, session_id: int, argv: list[str], is_remove: bool) -> int:
+        pct = 12
+        status = "Removing package via Debian APT..." if is_remove else "Resolving dependencies via Debian APT..."
+        self.send_deb_progress(session_id, pct, TDEB_STAGE_RUNNING, status, is_remove=is_remove)
+        try:
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", bufsize=1,
+            )
+        except OSError as e:
+            self.send_deb_progress(session_id, 100, TDEB_STAGE_DONE_ERR, f"Launch error: {e}",
+                                   log_chunk=f"ERROR: {e}\n", is_remove=is_remove)
+            return 1
+
+        assert proc.stdout is not None
+        buf_lines: list[str] = []
+        last_flush = time.monotonic()
+        for raw_line in proc.stdout:
+            clean = strip_ansi(raw_line)
+            low = clean.lower()
+            if "reading package lists" in low:
+                pct, status = max(pct, 18), "Reading Debian package lists..."
+            elif "building dependency tree" in low:
+                pct, status = max(pct, 26), "Resolving package dependencies..."
+            elif "the following additional packages" in low or "get:" in low:
+                pct, status = max(pct, 38), "Downloading required dependencies..."
+            elif "selecting previously unselected" in low or "preparing to unpack" in low:
+                pct, status = max(pct, 52), "Unpacking package files..."
+            elif "removing " in low and is_remove:
+                pct, status = max(pct, 58), "Removing package files..."
+            elif "setting up " in low:
+                pct, status = max(pct, 74), "Configuring installed package..."
+            elif "processing triggers" in low:
+                pct, status = max(pct, 84), "Processing system triggers..."
+            buf_lines.append(clean)
+            now = time.monotonic()
+            if (now - last_flush) >= 0.15 or sum(len(x) for x in buf_lines) >= 1024:
+                self.send_deb_progress(session_id, pct, TDEB_STAGE_RUNNING, status,
+                                       log_chunk="".join(buf_lines), is_remove=is_remove)
+                buf_lines.clear()
+                last_flush = now
+        rc = proc.wait()
+        if buf_lines:
+            self.send_deb_progress(session_id, pct, TDEB_STAGE_RUNNING, status,
+                                   log_chunk="".join(buf_lines), is_remove=is_remove)
+        return rc
+
+    def _run_deb_install(self, session_id: int, sess: dict, flags: int, sm_folder_raw: str) -> None:
+        with self._deb_lock:
+            if self._deb_busy:
+                self.send_deb_progress(session_id, 100, TDEB_STAGE_DONE_ERR,
+                                       "Another package operation is already running.")
+                return
+            self._deb_busy = True
+
+        staged_deb = os.path.join(RUN_DIR, "pending-install.deb")
+        tmp_stage = f"{staged_deb}.tmp.{os.getpid()}"
+        try:
+            deb_path = sess["deb_path"]
+            pkg_name = sess["pkg_name"]
+            want_desk = bool(flags & TDEB_FLAG_DESKTOP)
+            want_sm = bool(flags & TDEB_FLAG_STARTMENU)
+            sm_folder = deb_sanitize_sm_folder(sm_folder_raw)
+
+            self.send_deb_progress(
+                session_id, 6, TDEB_STAGE_RUNNING,
+                "Staging package archive...",
+                log_chunk=f"=== Installing {pkg_name} ({sess['pkg_ver']}) ===\nSource: {sess['deb_display']}\n",
+            )
+            try:
+                if not os.path.isfile(deb_path):
+                    raise OSError(f"File disappeared: {deb_path}")
+                if os.path.getsize(deb_path) > (2 * 1024 * 1024 * 1024):
+                    raise OSError("Package exceeds 2 GiB safety limit.")
+                shutil.copyfile(deb_path, tmp_stage)
+                os.chmod(tmp_stage, 0o644)
+                os.replace(tmp_stage, staged_deb)
+            except OSError as e:
+                try:
+                    os.unlink(tmp_stage)
+                except OSError:
+                    pass
+                self.send_deb_progress(
+                    session_id, 100, TDEB_STAGE_DONE_ERR,
+                    f"Could not read .deb file: {e}",
+                    log_chunk=f"ERROR: {e}\n",
+                )
+                return
+
+            rc = self._stream_ctl_cmd(
+                session_id,
+                ["sudo", "-n", "/usr/local/bin/win98-ctl", "install-staged-deb"],
+                is_remove=False,
+            )
+            if rc != 0:
+                self.send_deb_progress(
+                    session_id, 100, TDEB_STAGE_DONE_ERR,
+                    f"APT installation failed (exit code {rc}).",
+                    log_chunk=f"\n=== APT exited with code {rc} ===\n",
+                )
+                return
+
+            self.send_deb_progress(
+                session_id, 90, TDEB_STAGE_RUNNING,
+                "Creating Windows 98 shortcuts and icons...",
+                log_chunk="\n=== Syncing Windows 98 icons & shortcuts ===\n",
+            )
+            desktop_ids = list(dict.fromkeys(list(sess.get("desktop_ids") or []) + self._dpkg_list_desktop_ids(pkg_name)))
+            if desktop_ids:
+                prefs = deb_load_shortcut_prefs(self.data_dir)
+                for did in desktop_ids:
+                    prefs[did.lower()] = {
+                        "desktop": want_desk,
+                        "start_menu": want_sm,
+                        "start_menu_folder": sm_folder,
+                        "pkg": pkg_name,
+                    }
+                deb_save_shortcut_prefs(self.data_dir, prefs)
+
+            if os.path.isfile("/usr/local/bin/portal-appsync"):
+                sync_rc, sync_out = run_cmd(["/usr/local/bin/portal-appsync", "--force"], timeout=30.0)
+                if sync_out:
+                    self.send_deb_progress(session_id, 96, TDEB_STAGE_RUNNING,
+                                           "Refreshing Windows 98 Shell...", log_chunk=sync_out)
+                if sync_rc != 0:
+                    self.send_deb_progress(session_id, 96, TDEB_STAGE_RUNNING,
+                                           "Shortcut sync returned a warning.",
+                                           log_chunk=f"WARN: portal-appsync exited {sync_rc}\n")
+
+            l_slug, l_name = self._find_launchable_app(desktop_ids, pkg_name)
+            self.send_deb_progress(
+                session_id, 100, TDEB_STAGE_DONE_OK,
+                f"{sess['app_title']} installed successfully!",
+                log_chunk="Done!\n",
+                can_launch=bool(l_slug),
+                is_remove=False,
+                launch_slug=l_slug,
+                launch_name=l_name or sess["app_title"],
+            )
+        finally:
+            try:
+                if os.path.exists(staged_deb):
+                    os.unlink(staged_deb)
+            except OSError:
+                pass
+            with self._deb_lock:
+                self._deb_busy = False
+
+    def _run_deb_remove(self, session_id: int, sess: dict) -> None:
+        with self._deb_lock:
+            if self._deb_busy:
+                self.send_deb_progress(session_id, 100, TDEB_STAGE_DONE_ERR,
+                                       "Another package operation is already running.", is_remove=True)
+                return
+            self._deb_busy = True
+
+        staged_pkg = os.path.join(RUN_DIR, "pending-remove.pkg")
+        try:
+            pkg_name = sess["pkg_name"]
+            if not DEB_PKG_NAME_RE.match(pkg_name) or deb_is_protected_pkg(pkg_name):
+                self.send_deb_progress(
+                    session_id, 100, TDEB_STAGE_DONE_ERR,
+                    f"Cannot remove protected core package '{pkg_name}'.",
+                    log_chunk=f"ERROR: '{pkg_name}' is a protected core appliance/OS package.\n",
+                    is_remove=True,
+                )
+                return
+
+            owned_ids = list(dict.fromkeys(self._dpkg_list_desktop_ids(pkg_name) + list(sess.get("desktop_ids") or [])))
+            self.send_deb_progress(
+                session_id, 8, TDEB_STAGE_RUNNING,
+                f"Removing {pkg_name}...",
+                log_chunk=f"=== Removing Debian package {pkg_name} ===\n",
+                is_remove=True,
+            )
+            tmp_stage = f"{staged_pkg}.tmp.{os.getpid()}"
+            with open(tmp_stage, "w", encoding="utf-8") as f:
+                f.write(pkg_name + "\n")
+            os.chmod(tmp_stage, 0o644)
+            os.replace(tmp_stage, staged_pkg)
+
+            rc = self._stream_ctl_cmd(
+                session_id,
+                ["sudo", "-n", "/usr/local/bin/win98-ctl", "remove-staged-pkg"],
+                is_remove=True,
+            )
+            if rc != 0:
+                self.send_deb_progress(
+                    session_id, 100, TDEB_STAGE_DONE_ERR,
+                    f"APT removal failed (exit code {rc}).",
+                    log_chunk=f"\n=== APT exited with code {rc} ===\n",
+                    is_remove=True,
+                )
+                return
+
+            self.send_deb_progress(
+                session_id, 90, TDEB_STAGE_RUNNING,
+                "Cleaning up Windows 98 shortcuts...",
+                log_chunk="\n=== Removing Windows 98 icons & shortcuts ===\n",
+                is_remove=True,
+            )
+            prefs = deb_load_shortcut_prefs(self.data_dir)
+            changed_prefs = False
+            for did in owned_ids:
+                if prefs.pop(did.lower(), None) is not None:
+                    changed_prefs = True
+            for k in [k for k, v in prefs.items() if str(v.get("pkg", "")).lower() == pkg_name.lower()]:
+                prefs.pop(k, None)
+                changed_prefs = True
+            if changed_prefs:
+                deb_save_shortcut_prefs(self.data_dir, prefs)
+
+            if os.path.isfile("/usr/local/bin/portal-appsync"):
+                _, sync_out = run_cmd(["/usr/local/bin/portal-appsync", "--force"], timeout=30.0)
+                if sync_out:
+                    self.send_deb_progress(session_id, 96, TDEB_STAGE_RUNNING,
+                                           "Refreshing Windows 98 Shell...", log_chunk=sync_out, is_remove=True)
+
+            self.send_deb_progress(
+                session_id, 100, TDEB_STAGE_DONE_OK,
+                f"{sess['app_title']} removed cleanly!",
+                log_chunk="Done!\n",
+                is_remove=True,
+            )
+        finally:
+            try:
+                if os.path.exists(staged_pkg):
+                    os.unlink(staged_pkg)
+            except OSError:
+                pass
+            with self._deb_lock:
+                self._deb_busy = False
+
+    def _run_deb_launch(self, launch_slug: str) -> None:
+        slug = (launch_slug or "").strip().lower()
+        if not slug:
+            return
+        for ip in (os.path.join(RUN_DIR, "apps-index.json"),
+                   os.path.join(self.data_dir, ".config", "win98-portal", "apps-index.json")):
+            if not os.path.isfile(ip):
+                continue
+            try:
+                doc = json.load(open(ip, "r", encoding="utf-8"))
+                for a in doc.get("apps", []):
+                    if str(a.get("slug", "")).lower() == slug or str(a.get("id", "")).lower() == slug:
+                        papp = str(a.get("portal_app", "")).strip()
+                        if papp:
+                            send_unix_cmd(BRIDGE_SOCK, f"LAUNCH_PORTAL {papp}\t\n", timeout=3.0)
+                            return
+            except Exception:
+                pass
+
+    # -------------------------------------------------------------------------
     # Incoming Messages from Win98 tray98.exe
     # -------------------------------------------------------------------------
     def handle_guest_msg(self, mtype: int, payload: bytes) -> None:
@@ -2807,7 +3649,8 @@ class PortalTrayDaemon:
             ver = 1
             if len(payload) >= 4:
                 ver = struct.unpack("<I", payload[:4])[0]
-            self.client_proto_ver = ver
+            with self.conn_lock:
+                self.client_proto_ver = ver
             sys.stderr.write(f"[portal-trayd] Win98 tray98.exe connected (proto v{ver})!\n")
             sys.stderr.flush()
             self.resend_all_icons()
@@ -2822,9 +3665,10 @@ class PortalTrayDaemon:
             threading.Thread(target=self.handle_menu_select, args=(icon_id, item_id), daemon=True).start()
         elif mtype == TMSG_NOTIFY_CLICK and len(payload) >= 8:
             nid, action = struct.unpack("<IB", payload[:5])
-            cb = self.notif_callbacks.pop(nid, None)
-            open_path = self.notif_open_paths.pop(nid, "")
-            app = self.notif_apps.get(nid, "")
+            with self.notif_lock:
+                cb = self.notif_callbacks.pop(nid, None)
+                open_path = self.notif_open_paths.pop(nid, "")
+                app = self.notif_apps.get(nid, "")
             if cb is not None:
                 threading.Thread(target=cb, args=(action,), daemon=True).start()
             elif action == 0:
@@ -2885,6 +3729,26 @@ class PortalTrayDaemon:
                     self.send_action_result(ok, TRES_SYSMON, msg)
                     self.send_sysmon_data()
                 threading.Thread(target=_do_sched, daemon=True).start()
+        elif mtype == TMSG_DEB_REQ and len(payload) >= 104:
+            sid, op, flags, _, sm_raw, l_raw = struct.unpack(DEB_REQ_FMT, payload[:104])
+            sm_folder = sm_raw.split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
+            l_slug = l_raw.split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
+            if op == TDEB_OP_LAUNCH:
+                threading.Thread(target=self._run_deb_launch, args=(l_slug,), daemon=True).start()
+            elif op == TDEB_OP_CANCEL:
+                with self._deb_lock:
+                    self._deb_sessions.pop(sid, None)
+            elif op in (TDEB_OP_INSTALL, TDEB_OP_REMOVE):
+                with self._deb_lock:
+                    sess = self._deb_sessions.get(sid)
+                if not sess:
+                    self.send_deb_progress(sid, 100, TDEB_STAGE_DONE_ERR,
+                                           "Setup session expired; double-click the .deb again.",
+                                           is_remove=(op == TDEB_OP_REMOVE))
+                elif op == TDEB_OP_INSTALL:
+                    threading.Thread(target=self._run_deb_install, args=(sid, sess, flags, sm_folder), daemon=True).start()
+                else:
+                    threading.Thread(target=self._run_deb_remove, args=(sid, sess), daemon=True).start()
 
     # -------------------------------------------------------------------------
     # TCP Server Thread (127.0.0.1:9900) & Unix Control Socket Thread
@@ -2899,6 +3763,47 @@ class PortalTrayDaemon:
             buf += chunk
         return bytes(buf)
 
+    @staticmethod
+    def _configure_client_socket(cli: socket.socket) -> None:
+        cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        cli.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt_name, val in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    cli.setsockopt(socket.IPPROTO_TCP, opt, val)
+                except OSError:
+                    pass
+        # Bound blocking sendall() to 3s without waking up blocking recv()!
+        try:
+            cli.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 3, 0))
+        except OSError:
+            pass
+
+    def _client_reader_loop(self, cli: socket.socket, gen: int) -> None:
+        try:
+            while True:
+                hdr_b = self._recv_exact(cli, 12)
+                if not hdr_b:
+                    break
+                magic, mtype, _, mlen = struct.unpack("<IHHI", hdr_b)
+                if magic != TRAY_MAGIC or mlen > 65536:
+                    break
+                body = self._recv_exact(cli, mlen) if mlen > 0 else b""
+                if body is None:
+                    break
+                self.handle_guest_msg(mtype, body)
+        except OSError:
+            pass
+        finally:
+            try:
+                cli.close()
+            except OSError:
+                pass
+            with self.conn_lock:
+                if self._conn_gen == gen and self.client_sock is cli:
+                    self.client_sock = None
+
     def tcp_server_loop(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2910,35 +3815,26 @@ class PortalTrayDaemon:
         while True:
             try:
                 cli, _ = srv.accept()
-                cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self._configure_client_socket(cli)
+                old_sock = None
                 with self.conn_lock:
-                    if self.client_sock:
-                        try:
-                            self.client_sock.close()
-                        except OSError:
-                            pass
+                    old_sock = self.client_sock
+                    self._conn_gen += 1
+                    gen = self._conn_gen
                     self.client_sock = cli
-                while True:
-                    hdr_b = self._recv_exact(cli, 12)
-                    if not hdr_b:
-                        break
-                    magic, mtype, _, mlen = struct.unpack("<IHHI", hdr_b)
-                    if magic != TRAY_MAGIC or mlen > 65536:
-                        break
-                    body = self._recv_exact(cli, mlen) if mlen > 0 else b""
-                    if body is None:
-                        break
-                    self.handle_guest_msg(mtype, body)
+                    self.client_proto_ver = 1
+                if old_sock is not None:
+                    try:
+                        old_sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        old_sock.close()
+                    except OSError:
+                        pass
+                threading.Thread(target=self._client_reader_loop, args=(cli, gen), daemon=True).start()
             except OSError:
-                pass
-            finally:
-                with self.conn_lock:
-                    if self.client_sock:
-                        try:
-                            self.client_sock.close()
-                        except OSError:
-                            pass
-                        self.client_sock = None
+                time.sleep(0.1)
 
     def query_win98_fg_rect(self, timeout: float = 0.4) -> dict | None:
         with self.conn_lock:
@@ -3048,9 +3944,21 @@ class PortalTrayDaemon:
             body = f"L:\\Pictures\\Screenshots\\{fname} ({out_w}x{out_h})"
             title = f"{kind_label} copied to clipboard" if clip_ok else f"{kind_label} saved"
             nid = self.send_notify("Screenshots", title, body, bgra32=cam_icon, timeout_ms=4500)
-            self.notif_open_paths[nid] = "L:\\Pictures\\Screenshots"
-            if len(self.notif_open_paths) > 32:
-                self.notif_open_paths.pop(next(iter(self.notif_open_paths)))
+            with self.notif_lock:
+                self.notif_open_paths[nid] = "L:\\Pictures\\Screenshots"
+                if len(self.notif_open_paths) > 32:
+                    self.notif_open_paths.pop(next(iter(self.notif_open_paths)))
+
+    @staticmethod
+    def _peer_allowed(conn: socket.socket) -> bool:
+        """Verify Unix socket peer UID matches service user or root via SO_PEERCRED."""
+        so_peercred = getattr(socket, "SO_PEERCRED", 17)
+        try:
+            cred = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+            _pid, uid, _gid = struct.unpack("3i", cred)
+            return uid in (os.getuid(), 0)
+        except OSError:
+            return False
 
     def ctrl_sock_loop(self) -> None:
         try:
@@ -3059,19 +3967,23 @@ class PortalTrayDaemon:
             pass
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(CTRL_SOCK)
-        os.chmod(CTRL_SOCK, 0o666)
+        os.chmod(CTRL_SOCK, 0o660)
         srv.listen(8)
         while True:
             try:
                 c, _ = srv.accept()
                 with c:
                     c.settimeout(2.0)
-                    line = c.recv(1024).decode("utf-8", errors="replace").strip()
+                    if not self._peer_allowed(c):
+                        c.sendall(b"ERR forbidden\n")
+                        continue
+                    line = c.recv(4096).decode("utf-8", errors="replace").strip()
                     if line == "STATUS":
                         with self.conn_lock:
                             conn = 1 if self.client_sock else 0
                         with self.icons_lock:
                             icnt = len(self.icons)
+                        with self.sni_lock:
                             scnt = len(self.sni_items)
                         c.sendall(f"OK connected={conn} icons={icnt} sni={scnt}\n".encode())
                     elif line.startswith("NOTIFY "):
@@ -3112,6 +4024,41 @@ class PortalTrayDaemon:
                                 c.sendall(b"ERR invalid_args\n")
                         else:
                             c.sendall(b"ERR usage\n")
+                    elif line.startswith("DEB_OPEN "):
+                        parts = line[9:].split("\t", 1)
+                        raw_p = parts[0].strip()
+                        opath = parts[1].strip() if len(parts) > 1 else raw_p
+                        rpath = os.path.realpath(raw_p) if raw_p else ""
+                        valid_deb = False
+                        if rpath and rpath.lower().endswith(".deb") and os.path.isfile(rpath):
+                            try:
+                                with open(rpath, "rb") as df:
+                                    valid_deb = (df.read(8) == b"!<arch>\n")
+                            except OSError:
+                                valid_deb = False
+                        with self.conn_lock:
+                            has_cli = bool(self.client_sock)
+                            pver = self.client_proto_ver
+                        with self._deb_lock:
+                            busy = self._deb_busy
+                        if not has_cli:
+                            c.sendall(b"ERR no_client\n")
+                        elif pver < 4:
+                            c.sendall(b"ERR old_tray\n")
+                        elif busy:
+                            self.send_notify("Package Setup", "Setup Wizard Busy",
+                                             "Wait for the current package installation to finish.",
+                                             bgra32=self.renderer.render_svg(SVG_DEB_PKG, 32))
+                            c.sendall(b"ERR busy\n")
+                        elif not valid_deb:
+                            c.sendall(b"ERR invalid_deb\n")
+                        else:
+                            threading.Thread(
+                                target=self._open_deb_wizard_worker,
+                                args=(rpath, opath),
+                                daemon=True,
+                            ).start()
+                            c.sendall(b"OK\n")
                     else:
                         c.sendall(b"ERR unknown\n")
             except OSError:
@@ -3148,7 +4095,9 @@ class PortalTrayDaemon:
         @GET_PROP_CB
         def on_sni_prop(conn, sender, obj_path, iface_name, prop_name, err, ud):
             if prop_name == b"RegisteredStatusNotifierItems":
-                return gv_strv([f"{v['bus']}{v['path']}" for v in self.sni_items.values()])
+                with self.sni_lock:
+                    items_list = [f"{v['bus']}{v['path']}" for v in self.sni_items.values()]
+                return gv_strv(items_list)
             if prop_name == b"IsStatusNotifierHostRegistered":
                 return GLIB.g_variant_new_boolean(1)
             if prop_name == b"ProtocolVersion":
@@ -3268,8 +4217,10 @@ class PortalTrayDaemon:
         def on_sni_item_changed(conn, sender, obj_path, iface_name, sig_name, params, ud):
             snd = sender.decode("utf-8", errors="ignore") if sender else ""
             pth = obj_path.decode("utf-8", errors="ignore") if obj_path else ""
-            for k, v in list(self.sni_items.items()):
-                if (v["bus"] == snd or v["sender"] == snd) and (not pth or v["path"] == pth):
+            with self.sni_lock:
+                snap = [(k, v["bus"], v["sender"], v["path"]) for k, v in self.sni_items.items()]
+            for k, bus, sdr, p in snap:
+                if (bus == snd or sdr == snd) and (not pth or p == pth):
                     threading.Thread(target=self.refresh_sni_item, args=(k,), daemon=True).start()
 
         self._sni_vt = GDBusInterfaceVTable(on_sni_method, on_sni_prop, on_set_prop_noop)

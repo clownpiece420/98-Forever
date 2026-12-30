@@ -91,6 +91,7 @@ win98_install_host_scripts() {
            "${rootfs}/etc/initramfs-tools/hooks" "${rootfs}/etc/initramfs-tools/scripts/init-top"
 
   install -m 0755 "${lab_root}/scripts/portal-open.py"               "${rootfs}/usr/local/bin/portal-open"
+  install -m 0755 "${lab_root}/scripts/portal-deb-install.py"        "${rootfs}/usr/local/bin/portal-deb-install"
   install -m 0755 "${lab_root}/scripts/xdg-open"                     "${rootfs}/usr/local/bin/xdg-open"
   install -m 0755 "${lab_root}/scripts/portal-xdg-openuri.py"        "${rootfs}/usr/local/bin/portal-xdg-openuri"
   install -m 0755 "${lab_root}/scripts/portal-appsync.py"            "${rootfs}/usr/local/bin/portal-appsync"

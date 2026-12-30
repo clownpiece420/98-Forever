@@ -117,7 +117,7 @@ Name=Win98 Portal Open
 Exec=/usr/local/bin/portal-open %u
 Terminal=false
 NoDisplay=true
-MimeType=x-scheme-handler/http;x-scheme-handler/https;application/pdf;video/mp4;video/x-matroska;video/webm;image/webp;image/svg+xml;audio/flac;audio/ogg;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;application/pdf;video/mp4;video/x-matroska;video/webm;image/webp;image/svg+xml;audio/flac;audio/ogg;application/vnd.debian.binary-package;application/x-deb;
 DESKEOF
 cat > "${WIN98_DATA_DIR}/.config/mimeapps.list" <<'MIMEEOF'
 [Default Applications]
@@ -132,6 +132,8 @@ image/webp=portal-open.desktop
 image/svg+xml=portal-open.desktop
 audio/flac=portal-open.desktop
 audio/ogg=portal-open.desktop
+application/vnd.debian.binary-package=portal-open.desktop
+application/x-deb=portal-open.desktop
 MIMEEOF
 if ! grep -q "file://${WIN98_C_MOUNT}" "${WIN98_DATA_DIR}/.config/gtk-3.0/bookmarks" 2>/dev/null; then
   printf 'file://%s Windows 98 (C:)\nfile://%s Shared Folder\n' \

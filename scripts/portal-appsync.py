@@ -34,6 +34,7 @@ BRIDGE_SOCK = os.path.join(RUN_DIR, "win98-bridge.sock")
 HOST_SHIM_TEMPLATE = "/usr/local/share/win98-appliance/portal_open.exe"
 HOST_PORTAL_CFG_DIR = os.path.join(WIN98_HOME, ".config", "win98-portal")
 HOST_ASSOC_BACKUP = os.path.join(HOST_PORTAL_CFG_DIR, "linux-assocs.json")
+HOST_SHORTCUT_PREFS = os.path.join(HOST_PORTAL_CFG_DIR, "shortcut-prefs.json")
 APPS_INDEX_RUN = os.path.join(RUN_DIR, "apps-index.json")
 APPS_INDEX_CFG = os.path.join(HOST_PORTAL_CFG_DIR, "apps-index.json")
 
@@ -86,6 +87,14 @@ BUILTIN_SVGS = {
       <rect x="6" y="6" width="52" height="52" rx="10" fill="#2563eb" stroke="#1e3a8a" stroke-width="3"/>
       <circle cx="32" cy="32" r="15" fill="#ffffff" opacity="0.9"/>
       <polygon points="27,23 43,32 27,41" fill="#2563eb"/>
+    </svg>""",
+    "deb-package": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+      <polygon points="32,5 56,16 32,27 8,16" fill="#f2c97d" stroke="#5c3d0e" stroke-width="2.5" stroke-linejoin="round"/>
+      <polygon points="8,16 32,27 32,57 8,46" fill="#d9a452" stroke="#5c3d0e" stroke-width="2.5" stroke-linejoin="round"/>
+      <polygon points="56,16 32,27 32,57 56,46" fill="#b88032" stroke="#5c3d0e" stroke-width="2.5" stroke-linejoin="round"/>
+      <line x1="20" y1="10.5" x2="44" y2="21.5" stroke="#fff3d6" stroke-width="3.5" stroke-linecap="round"/>
+      <circle cx="45" cy="43" r="14" fill="#c70039" stroke="#ffffff" stroke-width="2.5"/>
+      <path d="M45 34 C50 34 53 38 52 43 C51 47 47 50 43 49 C40 48 39 45 40 42 C41 40 44 39 46 41 C47 42 47 44 45 45" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
     </svg>""",
 }
 
@@ -733,6 +742,38 @@ def sanitize_win_filename(name: str) -> str:
     return s[:64] if s else "LinuxApp"
 
 
+def sanitize_start_menu_folder(raw: str) -> str:
+    """Normalize a Win98 Start Menu\\Programs relative folder path safely (reject traversal/illegal chars)."""
+    s = (raw or "").replace("/", "\\").strip().strip("\\")
+    if not s or s.lower() in ("(programs root)", "(root)", "programs", "."):
+        return ""
+    clean_parts: list[str] = []
+    for seg in s.split("\\"):
+        seg = seg.strip().rstrip(".")
+        if not seg or seg in (".", ".."):
+            continue
+        seg = re.sub(r'[<>:"/|?*]+', "_", seg).strip().rstrip(".")
+        if not seg or seg in (".", ".."):
+            continue
+        clean_parts.append(seg[:48])
+        if len(clean_parts) >= 4:
+            break
+    return "\\".join(clean_parts)
+
+
+def load_shortcut_prefs() -> dict[str, dict]:
+    if not os.path.isfile(HOST_SHORTCUT_PREFS):
+        return {}
+    try:
+        with open(HOST_SHORTCUT_PREFS, "r", encoding="utf-8") as f:
+            doc = json.load(f)
+        if isinstance(doc, dict) and isinstance(doc.get("apps"), dict):
+            return {str(k).lower(): v for k, v in doc["apps"].items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
 def make_stable_83_slug(app_id: str, slug_hint: str, used: set[str]) -> str:
     """Deterministic DOS 8.3-clean slug (<=8 chars [a-z0-9_]) so Win98 NEVER mangles
     C:\\TOOLS\\APPS\\<slug>.exe into ~1 short paths, and uninstalling other apps never shifts slugs."""
@@ -1057,7 +1098,8 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
 
     icons_dir = os.path.join(WIN98_C, "TOOLS", "ICONS")
     apps_dir = os.path.join(WIN98_C, "TOOLS", "APPS")
-    sm_root = os.path.join(WIN98_C, "WINDOWS", "Start Menu", "Programs", "Linux Apps")
+    programs_dir = os.path.join(WIN98_C, "WINDOWS", "Start Menu", "Programs")
+    sm_root = os.path.join(programs_dir, "Linux Apps")
     manifest_path = os.path.join(icons_dir, "appsync-manifest.json")
     was_wiped = force or (not os.path.isfile(manifest_path)) or (not os.path.isdir(apps_dir))
     os.makedirs(icons_dir, exist_ok=True)
@@ -1065,7 +1107,7 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
     os.makedirs(sm_root, exist_ok=True)
 
     old_manifest = {}
-    if not force and os.path.isfile(manifest_path):
+    if os.path.isfile(manifest_path):
         try:
             with open(manifest_path, "r", encoding="utf-8") as f:
                 old_manifest = json.load(f)
@@ -1089,10 +1131,23 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
 
     changed = False
     reg_ok = True
-    managed_lnks = set()
-    managed_icos = set()
+    managed_sm_lnks: set[str] = set()
+    managed_desk_lnks: set[str] = set()
+    managed_icos: set[str] = set()
     managed_shims: set[str] = set()
     active_shim_slugs: set[str] = set()
+
+    # Dedicated crisp .deb package file-type icon (used by HKCR\Portal98.Deb\DefaultIcon)
+    deb_ico_bytes = build_win98_ico(renderer, "builtin:deb-package", fallback_svg_key="deb-package")
+    if write_if_changed(os.path.join(icons_dir, "debpkg.ico"), deb_ico_bytes):
+        changed = True
+    managed_icos.add("debpkg.ico")
+
+    shortcut_prefs = load_shortcut_prefs()
+    core_desktop_names = {
+        "Linux Browser.lnk", "Linux Terminal.lnk", "Discord.lnk",
+        "Linux Drive (L).lnk", "VirGL 3D Demo.lnk",
+    }
 
     # Check live HKCR\Portal98App.* state (detects registry rollback even if files remained)
     live_reg_apps = reg_assoc_list_apps()
@@ -1135,8 +1190,6 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
             changed = True
         managed_icos.add(ico_file)
 
-        lnk_rel = os.path.join(app["category"], app["name"] + ".lnk")
-        lnk_linux = os.path.join(sm_root, lnk_rel)
         lnk_bytes = build_win98_lnk(
             target="C:\\TOOLS\\PORTAL98.EXE",
             args=app["portal_arg"],
@@ -1144,9 +1197,34 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
             icon_path=ico_win,
             desc=app["comment"],
         )
-        if write_if_changed(lnk_linux, lnk_bytes):
-            changed = True
-        managed_lnks.add(lnk_rel)
+
+        # Honor per-app shortcut preferences saved by the .deb Setup Wizard (#65)
+        pref = shortcut_prefs.get(app["id"].lower()) or shortcut_prefs.get(app["slug"].lower())
+        if pref is not None:
+            want_sm = bool(pref.get("start_menu", True))
+            want_desk = bool(pref.get("desktop", False))
+            sm_folder = sanitize_start_menu_folder(
+                str(pref.get("start_menu_folder", f"Linux Apps\\{app['category']}"))
+            )
+        else:
+            want_sm = True
+            want_desk = False
+            sm_folder = f"Linux Apps\\{app['category']}"
+
+        if want_sm:
+            rel_parts = [p for p in sm_folder.split("\\") if p]
+            sm_rel = "/".join(rel_parts + [app["name"] + ".lnk"])
+            lnk_linux = os.path.join(programs_dir, *rel_parts, app["name"] + ".lnk")
+            if write_if_changed(lnk_linux, lnk_bytes):
+                changed = True
+            managed_sm_lnks.add(sm_rel)
+
+        if want_desk:
+            desk_fname = app["name"] + ".lnk"
+            if desk_fname not in core_desktop_names:
+                if write_if_changed(os.path.join(desktop_dir, desk_fname), lnk_bytes):
+                    changed = True
+                managed_desk_lnks.add(desk_fname)
 
         # Stamp native Win98 .EXE shim into C:\TOOLS\APPS\<slug>.exe & register HKCR\Portal98App.<slug>
         if app["accepts_files"] and shim_tpl:
@@ -1238,21 +1316,52 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
         except OSError:
             pass
 
-    # 3) Remove Start Menu launchers, icons, shims & HKCR\Portal98App.* keys for uninstalled Linux apps
-    for old_rel in old_manifest.get("lnks", []):
-        if old_rel not in managed_lnks:
-            p = os.path.join(sm_root, old_rel)
+    # 3) Remove Start Menu & Desktop launchers, icons, shims & HKCR\Portal98App.* keys for uninstalled apps
+    if old_manifest.get("version", 0) >= 4:
+        old_sm_lnks = old_manifest.get("sm_lnks", [])
+    else:
+        old_sm_lnks = [f"Linux Apps/{r.replace(os.sep, '/')}" for r in old_manifest.get("lnks", [])]
+
+    protected_top_sm = {"", "linux apps", "accessories", "startup", "online services", "internet explorer"}
+    for old_rel in old_sm_lnks:
+        norm_rel = str(old_rel).replace("\\", "/").lstrip("/")
+        if norm_rel not in managed_sm_lnks:
+            parts = [seg for seg in norm_rel.split("/") if seg and seg not in (".", "..")]
+            if not parts:
+                continue
+            p = os.path.join(programs_dir, *parts)
             if os.path.isfile(p):
                 try:
                     os.remove(p)
                     changed = True
                 except OSError:
                     pass
-            parent = os.path.dirname(p)
-            if parent != sm_root and os.path.isdir(parent):
+            # Clean empty subdirectories strictly under programs_dir (never built-in Win98 folders!)
+            cur = os.path.dirname(p)
+            while cur and cur != programs_dir and cur.startswith(programs_dir + os.sep):
+                rel_dir = os.path.relpath(cur, programs_dir).replace("\\", "/").lower()
+                if rel_dir in protected_top_sm:
+                    break
+                if os.path.isdir(cur):
+                    try:
+                        if not os.listdir(cur):
+                            os.rmdir(cur)
+                        else:
+                            break
+                    except OSError:
+                        break
+                else:
+                    break
+                cur = os.path.dirname(cur)
+
+    for old_desk in old_manifest.get("desktop_lnks", []):
+        if old_desk not in managed_desk_lnks and old_desk not in core_desktop_names:
+            fname = os.path.basename(str(old_desk))
+            p = os.path.join(desktop_dir, fname)
+            if os.path.isfile(p):
                 try:
-                    if not os.listdir(parent):
-                        os.rmdir(parent)
+                    os.remove(p)
+                    changed = True
                 except OSError:
                     pass
 
@@ -1290,10 +1399,11 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
         snapshot_linux_assocs_to_host(disk_epoch=new_epoch)
 
     new_manifest = {
-        "version": 3,
+        "version": 4,
         "disk_epoch": new_epoch if reg_ok else "",
         "reg_synced": reg_ok,
-        "lnks": sorted(managed_lnks),
+        "sm_lnks": sorted(managed_sm_lnks),
+        "desktop_lnks": sorted(managed_desk_lnks),
         "icos": sorted(managed_icos),
         "shims": sorted(managed_shims),
     }
@@ -1304,8 +1414,8 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
         notify_win98_shell()
     if verbose:
         sys.stderr.write(
-            f"[portal-appsync] Synced {len(apps)} Start Menu apps, {len(managed_shims)} Open-With shims, "
-            f"{len(core_desktop)} Desktop launchers (changed={int(changed)}, reg_ok={int(reg_ok)})\n"
+            f"[portal-appsync] Synced {len(managed_sm_lnks)} Start Menu apps, {len(managed_shims)} Open-With shims, "
+            f"{len(core_desktop) + len(managed_desk_lnks)} Desktop launchers (changed={int(changed)}, reg_ok={int(reg_ok)})\n"
         )
         sys.stderr.flush()
     return reg_ok
@@ -1322,6 +1432,11 @@ def desktop_snapshot_hash() -> str:
                 h.update(f"{p}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
             except OSError:
                 pass
+    try:
+        st = os.stat(HOST_SHORTCUT_PREFS)
+        h.update(f"prefs:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+    except OSError:
+        pass
     return h.hexdigest()
 
 

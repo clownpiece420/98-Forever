@@ -1402,6 +1402,7 @@ static void ensure_registry_setup(void) {
     };
     const char *open_cmd = "\"C:\\TOOLS\\PORTALOP.EXE\" \"%1\"";
     const char *def_ico  = "C:\\TOOLS\\ICONS\\browser_desk.ico,0";
+    const char *deb_ico  = "C:\\TOOLS\\ICONS\\debpkg.ico,0";
     size_t i;
 
     /* 1) Auto-start win98bridge.exe early via RunServices (pre-Explorer so L:\ &
@@ -1443,7 +1444,15 @@ static void ensure_registry_setup(void) {
     seed_progid_once("Portal98.Video", "Modern Video File (Linux Portal)",  def_ico, open_cmd);
     seed_progid_once("Portal98.Audio", "Modern Audio File (Linux Portal)",  def_ico, open_cmd);
     seed_progid_once("Portal98.Image", "Modern Image File (Linux Portal)",  def_ico, open_cmd);
-    seed_progid_once("Portal98.Deb",   "Debian Linux Package",              def_ico, open_cmd);
+    seed_progid_once("Portal98.Deb",   "Debian Linux Package",              deb_ico, open_cmd);
+    {
+        /* Upgrade legacy Portal98.Deb icon once from browser_desk.ico -> debpkg.ico without clobbering user picks */
+        char cur_ico[256];
+        if (reg_get_sz(HKEY_CLASSES_ROOT, "Portal98.Deb\\DefaultIcon", "", cur_ico, sizeof(cur_ico)) > 0 &&
+            s_ieq(cur_ico, def_ico)) {
+            reg_set_sz(HKEY_CLASSES_ROOT, "Portal98.Deb\\DefaultIcon", "", deb_ico);
+        }
+    }
     seed_progid_once("Portal98File",   "Linux Portal Document/Media",       def_ico, open_cmd);
 
     for (i = 0; i < sizeof(modern_exts) / sizeof(modern_exts[0]); i++) {

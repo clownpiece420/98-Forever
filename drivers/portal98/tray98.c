@@ -10,6 +10,7 @@
  *   #29 - Classic Win98-styled stacked notification toasts above clock tray
  *   #32 - Native Win98 Host System Monitor (live green oscilloscope + CPU/RAM/GPU
  *         bars + Linux process manager with Focus / End Task / Force Kill)
+ *   #65 - Native Win98 Setup Wizard for seamless .deb installation & removal
  *
  * Build (MinGW i686, zero CRT):
  *   i686-w64-mingw32-gcc -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib \
@@ -26,6 +27,9 @@
 
 typedef char _chk_tray_sysmon_data_sz[(sizeof(tray_sysmon_data_t) == 196) ? 1 : -1];
 typedef char _chk_tray_proc_info_sz[(sizeof(tray_proc_info_t) == 128) ? 1 : -1];
+typedef char _chk_tray_deb_info_sz[(sizeof(tray_deb_info_t) == 904) ? 1 : -1];
+typedef char _chk_tray_deb_prog_sz[(sizeof(tray_deb_progress_t) == 204) ? 1 : -1];
+typedef char _chk_tray_deb_req_sz[(sizeof(tray_deb_req_t) == 104) ? 1 : -1];
 
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
@@ -42,6 +46,7 @@ typedef char _chk_tray_proc_info_sz[(sizeof(tray_proc_info_t) == 128) ? 1 : -1];
 
 #define WM_TRAY_CB      (WM_APP + 1)
 #define WM_APP_NETMSG   (WM_APP + 2)
+#define WM_APP_NETDISC  (WM_APP + 3)
 
 #define MAX_TRAY_ICONS  32
 #define MAX_TOASTS      4
@@ -88,6 +93,37 @@ typedef char _chk_tray_proc_info_sz[(sizeof(tray_proc_info_t) == 128) ? 1 : -1];
 #define SM_COL_PORTAL       5
 #define SM_COL_NAME         6
 #define SM_COL_CMD          7
+
+/* Debian Package Setup Wizard Control IDs (#65) */
+#define IDC_DEB_DESC        301
+#define IDC_DEB_RAD_INSTALL 302
+#define IDC_DEB_RAD_REMOVE  303
+#define IDC_DEB_GRP_SM      304
+#define IDC_DEB_CHK_SM      305
+#define IDC_DEB_LBL_SM      306
+#define IDC_DEB_CMB_SM      307
+#define IDC_DEB_SM_PREVIEW  308
+#define IDC_DEB_GRP_DESK    309
+#define IDC_DEB_CHK_DESK    310
+#define IDC_DEB_LBL_DESK    311
+#define IDC_DEB_OPT_NOTE    312
+#define IDC_DEB_PROG_STATUS 313
+#define IDC_DEB_PROGRESS    314
+#define IDC_DEB_LBL_LOG     315
+#define IDC_DEB_LOG         316
+#define IDC_DEB_FIN_BODY    317
+#define IDC_DEB_CHK_LAUNCH  318
+#define IDC_DEB_BACK        319
+#define IDC_DEB_NEXT        320
+#define IDC_DEB_CANCEL      321
+
+#define DEB_PAGE_WELCOME    0
+#define DEB_PAGE_OPTIONS    1
+#define DEB_PAGE_INSTALL    2
+#define DEB_PAGE_FINISH     3
+#define DEB_CLIENT_W        500
+#define DEB_CLIENT_H        356
+#define DEB_LOG_MAX_CHARS   24000u
 
 /* =========================================================================
  * Zero-CRT Utility Helpers
@@ -239,6 +275,7 @@ static HWND              g_hwnd = NULL;
 static UINT              g_wm_taskbar_created = 0;
 static HFONT             g_font_ui = NULL;
 static HFONT             g_font_bold = NULL;
+static HFONT             g_font_title = NULL;
 static HFONT             g_font_mono = NULL;
 
 static CRITICAL_SECTION  g_tx_cs;
@@ -270,6 +307,28 @@ static int                g_sm_lv_rows = 0;
 static DWORD              g_sm_sched_hold_until = 0;
 static char               g_sm_cells[TSYSMON_MAX_PROCS][SM_NUM_COLS][76];
 
+/* Debian Package Setup Wizard State (#65) */
+static HWND               g_deb_hwnd = NULL;
+static tray_deb_info_t    g_deb_info;
+static char               g_deb_folders[TDEB_MAX_SM_FOLDERS][TDEB_FOLDER_LEN];
+static uint8_t            g_deb_folder_cnt = 0;
+static HICON              g_deb_icon = NULL;
+static int                g_deb_icon_owned = 0;
+static int                g_deb_page = DEB_PAGE_WELCOME;
+static int                g_deb_running = 0;
+static int                g_deb_confirming = 0;
+static int                g_menu_open = 0;
+static int                g_deb_done_ok = 0;
+static int                g_deb_is_remove = 0;
+static int                g_deb_can_launch = 0;
+static int                g_deb_want_desktop = 1;
+static int                g_deb_want_startmenu = 1;
+static char               g_deb_chosen_folder[TDEB_FOLDER_LEN];
+static char               g_deb_launch_slug[32];
+static char               g_deb_launch_name[64];
+static char               g_deb_last_status[96];
+static uint32_t           g_deb_log_chars = 0;
+
 /* =========================================================================
  * Socket TX/RX Helpers
  * ========================================================================= */
@@ -295,21 +354,25 @@ static int recv_all(SOCKET s, void *buf, uint32_t len) {
     return 1;
 }
 
-static void send_host_msg(uint16_t type, const void *payload, uint32_t len) {
+static int send_host_msg(uint16_t type, const void *payload, uint32_t len) {
     tray_hdr_t h;
+    int ok = 0;
     h.magic = TRAY_MAGIC;
     h.type  = type;
     h.flags = 0;
     h.len   = len;
     EnterCriticalSection(&g_tx_cs);
     if (g_sock != INVALID_SOCKET) {
-        if (!send_all(g_sock, &h, sizeof(h)) ||
-            (len > 0 && !send_all(g_sock, payload, len))) {
+        if (send_all(g_sock, &h, sizeof(h)) &&
+            (len == 0u || send_all(g_sock, payload, len))) {
+            ok = 1;
+        } else {
             closesocket(g_sock);
             g_sock = INVALID_SOCKET;
         }
     }
     LeaveCriticalSection(&g_tx_cs);
+    return ok;
 }
 
 /* =========================================================================
@@ -478,25 +541,36 @@ static void tray_remove_all(void) {
     }
 }
 
-/* Recursive popup menu builder (handles submenus & separators cleanly!) */
-static HMENU build_menu_level(const tray_menu_item_t *items, uint16_t count, uint32_t parent_id) {
-    HMENU hm = CreatePopupMenu();
+/* Recursive popup menu builder (handles submenus & separators cleanly, depth-capped!) */
+static HMENU build_menu_level(const tray_menu_item_t *items, uint16_t count, uint32_t parent_id, int depth) {
+    HMENU hm;
     uint16_t i;
+    if (depth > 8) return NULL;
+    hm = CreatePopupMenu();
     if (!hm) return NULL;
     for (i = 0; i < count; i++) {
+        char lbl[64];
         if (items[i].parent_id != parent_id) continue;
         if (items[i].flags & TMENU_SEP) {
             AppendMenuA(hm, MF_SEPARATOR, 0, NULL);
         } else if (items[i].flags & TMENU_SUBMENU) {
-            HMENU sub = build_menu_level(items, count, items[i].item_id);
-            UINT fl = MF_STRING | MF_POPUP;
+            HMENU sub;
+            UINT fl;
+            if (items[i].item_id == parent_id) continue;
+            sub = build_menu_level(items, count, items[i].item_id, depth + 1);
+            if (!sub) continue;
+            s_copy(lbl, items[i].label, sizeof(lbl));
+            fl = MF_STRING | MF_POPUP;
             if (items[i].flags & TMENU_DISABLED) fl |= MF_GRAYED;
-            AppendMenuA(hm, fl, (UINT_PTR)sub, items[i].label);
+            if (!AppendMenuA(hm, fl, (UINT_PTR)sub, lbl)) {
+                DestroyMenu(sub);
+            }
         } else {
             UINT fl = MF_STRING;
+            s_copy(lbl, items[i].label, sizeof(lbl));
             if (items[i].flags & TMENU_DISABLED) fl |= MF_GRAYED;
             if (items[i].flags & TMENU_CHECKED)  fl |= MF_CHECKED;
-            AppendMenuA(hm, fl, (UINT_PTR)items[i].item_id, items[i].label);
+            AppendMenuA(hm, fl, (UINT_PTR)items[i].item_id, lbl);
         }
     }
     return hm;
@@ -509,22 +583,25 @@ static void tray_handle_menu_show(const uint8_t *buf, uint32_t len) {
     POINT pt;
     UINT sel;
 
+    if (g_menu_open) return;
     if (len < sizeof(*req)) return;
     if (len < sizeof(*req) + (uint32_t)req->count * sizeof(tray_menu_item_t)) return;
     items = (const tray_menu_item_t *)(buf + sizeof(*req));
 
-    hm = build_menu_level(items, req->count, 0);
+    hm = build_menu_level(items, req->count, 0, 0);
     if (!hm) return;
 
     pt.x = req->x;
     pt.y = req->y;
     if (pt.x == 0 && pt.y == 0) GetCursorPos(&pt);
 
+    g_menu_open = 1;
     SetForegroundWindow(g_hwnd);
     sel = (UINT)TrackPopupMenu(hm, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                pt.x, pt.y, 0, g_hwnd, NULL);
     PostMessageA(g_hwnd, WM_NULL, 0, 0);
     DestroyMenu(hm);
+    g_menu_open = 0;
 
     if (sel != 0) {
         tray_menu_select_t resp;
@@ -1539,6 +1616,844 @@ static void tray_handle_get_fg_rect(const uint8_t *buf, uint32_t len) {
 }
 
 /* =========================================================================
+ * Native Win98 Classic .deb Setup Wizard (#65)
+ * ========================================================================= */
+static void deb_format_size_kb(uint32_t kb, char *out, size_t cap) {
+    if (kb == 0u) {
+        s_copy(out, "Unknown", cap);
+    } else if (kb >= 1024u) {
+        uint32_t mb10 = (kb * 10u) / 1024u;
+        out[0] = '\0';
+        s_cat_u32(out, mb10 / 10u, cap);
+        s_cat(out, ".", cap);
+        s_cat_u32(out, mb10 % 10u, cap);
+        s_cat(out, " MB", cap);
+    } else {
+        out[0] = '\0';
+        s_cat_u32(out, kb, cap);
+        s_cat(out, " KB", cap);
+    }
+}
+
+static void deb_trim_folder(const char *in, char *out, size_t cap) {
+    size_t i = 0, j = 0, len;
+    if (!cap) return;
+    while (in && (in[i] == ' ' || in[i] == '\t' || in[i] == '\\' || in[i] == '/')) i++;
+    while (in && in[i] && j + 1 < cap) {
+        char ch = in[i++];
+        if (ch == '/') ch = '\\';
+        out[j++] = ch;
+    }
+    out[j] = '\0';
+    len = s_len(out);
+    while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t' || out[len - 1] == '\\')) {
+        out[--len] = '\0';
+    }
+    if (s_icmp(out, "(Programs Root)") == 0 || s_icmp(out, "(Root)") == 0) {
+        out[0] = '\0';
+    }
+}
+
+static void deb_read_selected_folder(HWND hwnd, int from_selchange, char *out, size_t cap) {
+    char raw[TDEB_FOLDER_LEN];
+    HWND hcb = GetDlgItem(hwnd, IDC_DEB_CMB_SM);
+    raw[0] = '\0';
+    if (hcb) {
+        if (from_selchange) {
+            int sel = (int)SendMessageA(hcb, CB_GETCURSEL, 0, 0);
+            if (sel != CB_ERR) {
+                LRESULT tlen = SendMessageA(hcb, CB_GETLBTEXTLEN, (WPARAM)sel, 0);
+                if (tlen >= 0 && (size_t)tlen < sizeof(raw)) {
+                    SendMessageA(hcb, CB_GETLBTEXT, (WPARAM)sel, (LPARAM)raw);
+                }
+            }
+        } else {
+            GetWindowTextA(hcb, raw, (int)sizeof(raw));
+        }
+    }
+    deb_trim_folder(raw, out, cap);
+}
+
+static void deb_update_sm_preview(HWND hwnd, int from_selchange) {
+    int sm_on;
+    char folder[TDEB_FOLDER_LEN];
+    char line[160];
+    HWND hcb;
+
+    if (!hwnd || !IsWindow(hwnd)) return;
+    sm_on = (IsDlgButtonChecked(hwnd, IDC_DEB_CHK_SM) == BST_CHECKED);
+    hcb = GetDlgItem(hwnd, IDC_DEB_CMB_SM);
+    if (hcb) EnableWindow(hcb, sm_on ? TRUE : FALSE);
+
+    if (!sm_on) {
+        SetDlgItemTextA(hwnd, IDC_DEB_SM_PREVIEW, "Location: (No Start Menu shortcut will be created)");
+        return;
+    }
+    deb_read_selected_folder(hwnd, from_selchange, folder, sizeof(folder));
+    s_copy(line, "Location: C:\\WINDOWS\\Start Menu\\Programs", sizeof(line));
+    if (folder[0]) {
+        s_cat(line, "\\", sizeof(line));
+        s_cat(line, folder, sizeof(line));
+    } else {
+        s_cat(line, "\\", sizeof(line));
+    }
+    SetDlgItemTextA(hwnd, IDC_DEB_SM_PREVIEW, line);
+}
+
+static int deb_send_req(uint8_t op, uint8_t flags, const char *folder, const char *launch_slug) {
+    tray_deb_req_t req;
+    m_zero(&req, sizeof(req));
+    req.session_id = g_deb_info.session_id;
+    req.op         = op;
+    req.flags      = flags;
+    if (folder) s_copy(req.start_menu_folder, folder, sizeof(req.start_menu_folder));
+    if (launch_slug) s_copy(req.launch_slug, launch_slug, sizeof(req.launch_slug));
+    return send_host_msg(TMSG_DEB_REQ, &req, sizeof(req));
+}
+
+static void deb_set_ctrl_vis(HWND hwnd, int id, int vis) {
+    HWND hc = GetDlgItem(hwnd, id);
+    if (hc) ShowWindow(hc, vis ? SW_SHOW : SW_HIDE);
+}
+
+static void deb_update_welcome_next_label(HWND hwnd) {
+    int want_rm = (g_deb_info.installed_ver[0] != '\0' &&
+                   IsDlgButtonChecked(hwnd, IDC_DEB_RAD_REMOVE) == BST_CHECKED);
+    SetDlgItemTextA(hwnd, IDC_DEB_NEXT, want_rm ? "Remove >" : "Next >");
+}
+
+static void deb_apply_page(HWND hwnd, int page) {
+    int is_inst_exist = (g_deb_info.installed_ver[0] != '\0');
+    HWND hdesc;
+
+    g_deb_page = page;
+
+    /* Page 0 controls */
+    deb_set_ctrl_vis(hwnd, IDC_DEB_DESC, page == DEB_PAGE_WELCOME);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_RAD_INSTALL, page == DEB_PAGE_WELCOME && is_inst_exist);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_RAD_REMOVE,  page == DEB_PAGE_WELCOME && is_inst_exist);
+    hdesc = GetDlgItem(hwnd, IDC_DEB_DESC);
+    if (hdesc && page == DEB_PAGE_WELCOME) {
+        MoveWindow(hdesc, 176, 170, 310, is_inst_exist ? 76 : 126, TRUE);
+    }
+
+    /* Page 1 controls */
+    deb_set_ctrl_vis(hwnd, IDC_DEB_GRP_SM,     page == DEB_PAGE_OPTIONS);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_CHK_SM,     page == DEB_PAGE_OPTIONS);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_LBL_SM,     page == DEB_PAGE_OPTIONS);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_CMB_SM,     page == DEB_PAGE_OPTIONS);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_SM_PREVIEW, page == DEB_PAGE_OPTIONS);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_GRP_DESK,   page == DEB_PAGE_OPTIONS);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_CHK_DESK,   page == DEB_PAGE_OPTIONS);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_LBL_DESK,   page == DEB_PAGE_OPTIONS);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_OPT_NOTE,   page == DEB_PAGE_OPTIONS);
+
+    /* Page 2 controls */
+    deb_set_ctrl_vis(hwnd, IDC_DEB_PROG_STATUS, page == DEB_PAGE_INSTALL);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_PROGRESS,    page == DEB_PAGE_INSTALL);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_LBL_LOG,     page == DEB_PAGE_INSTALL);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_LOG,         page == DEB_PAGE_INSTALL);
+
+    /* Page 3 controls */
+    deb_set_ctrl_vis(hwnd, IDC_DEB_FIN_BODY,   page == DEB_PAGE_FINISH);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_CHK_LAUNCH,
+                     page == DEB_PAGE_FINISH && g_deb_done_ok && g_deb_can_launch && !g_deb_is_remove);
+
+    /* Bottom wizard navigation buttons */
+    if (page == DEB_PAGE_WELCOME) {
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_BACK), FALSE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_NEXT), TRUE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_CANCEL), TRUE);
+        SetDlgItemTextA(hwnd, IDC_DEB_CANCEL, "Cancel");
+        deb_update_welcome_next_label(hwnd);
+    } else if (page == DEB_PAGE_OPTIONS) {
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_BACK), TRUE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_NEXT), TRUE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_CANCEL), TRUE);
+        SetDlgItemTextA(hwnd, IDC_DEB_NEXT, "Install");
+        SetDlgItemTextA(hwnd, IDC_DEB_CANCEL, "Cancel");
+        deb_update_sm_preview(hwnd, 0);
+    } else if (page == DEB_PAGE_INSTALL) {
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_BACK), FALSE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_NEXT), g_deb_running ? FALSE : TRUE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_CANCEL), FALSE);
+        SetDlgItemTextA(hwnd, IDC_DEB_NEXT, g_deb_running ? "Next >" : "Summary >");
+        SetDlgItemTextA(hwnd, IDC_DEB_CANCEL, "Cancel");
+    } else {
+        /* Finish page: allow < Back on error so user can review full APT output */
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_BACK), (!g_deb_done_ok) ? TRUE : FALSE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_NEXT), TRUE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_CANCEL), FALSE);
+        SetDlgItemTextA(hwnd, IDC_DEB_NEXT, "Finish");
+        SetDlgItemTextA(hwnd, IDC_DEB_CANCEL, "Cancel");
+    }
+
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
+static void deb_paint_sidebar(HDC hdc, int h) {
+    const int sw = 162;
+    const int bands = 64;
+    int i;
+    RECT r;
+    HBRUSH hbr;
+    HFONT oldf;
+
+    /* Classic Win98 InstallShield navy-to-royal-blue vertical gradient */
+    for (i = 0; i < bands; i++) {
+        int y0 = (i * h) / bands;
+        int y1 = ((i + 1) * h) / bands;
+        int rv = 8  + (i * 28) / bands;
+        int gv = 24 + (i * 92) / bands;
+        int bv = 92 + (i * 108) / bands;
+        r.left = 0; r.top = y0; r.right = sw; r.bottom = y1;
+        hbr = CreateSolidBrush(RGB(rv, gv, bv));
+        FillRect(hdc, &r, hbr);
+        DeleteObject(hbr);
+    }
+
+    /* Subtle retro vertical highlight strip on the left edge */
+    r.left = 10; r.top = 0; r.right = 12; r.bottom = h;
+    hbr = CreateSolidBrush(RGB(74, 152, 232));
+    FillRect(hdc, &r, hbr);
+    DeleteObject(hbr);
+
+    /* Crisp white framed icon box */
+    r.left = 26; r.top = 22; r.right = 74; r.bottom = 70;
+    hbr = CreateSolidBrush(RGB(255, 255, 255));
+    FillRect(hdc, &r, hbr);
+    DeleteObject(hbr);
+    DrawEdge(hdc, &r, EDGE_RAISED, BF_RECT);
+    if (g_deb_icon) {
+        DrawIconEx(hdc, 34, 30, g_deb_icon, 32, 32, 0, NULL, DI_NORMAL);
+    }
+
+    SetBkMode(hdc, TRANSPARENT);
+    oldf = (HFONT)SelectObject(hdc, g_font_title ? g_font_title : g_font_bold);
+    SetTextColor(hdc, RGB(255, 255, 255));
+    {
+        RECT tr = { 24, 84, sw - 12, 136 };
+        DrawTextA(hdc, "98-Forever\nSetup Wizard", -1, &tr, DT_LEFT | DT_WORDBREAK);
+    }
+    SelectObject(hdc, g_font_ui);
+    SetTextColor(hdc, RGB(196, 224, 255));
+    {
+        RECT tr = { 24, 140, sw - 12, 200 };
+        DrawTextA(hdc, "Seamless Debian\nPackage Installer\nfor Windows 98 SE", -1, &tr, DT_LEFT | DT_WORDBREAK);
+    }
+    {
+        RECT tr = { 24, h - 38, sw - 12, h - 10 };
+        SetTextColor(hdc, RGB(160, 200, 240));
+        DrawTextA(hdc, "Debian APT + Portal98", -1, &tr, DT_LEFT | DT_SINGLELINE);
+    }
+    SelectObject(hdc, oldf);
+
+    /* Right etched border separating sidebar from content */
+    r.left = sw; r.top = 0; r.right = sw + 2; r.bottom = h;
+    DrawEdge(hdc, &r, EDGE_ETCHED, BF_LEFT);
+}
+
+static void deb_paint_header(HDC hdc, int w, const char *title, const char *subtitle) {
+    RECT hdr = { 0, 0, w, 58 };
+    RECT div = { 0, 58, w, 60 };
+    HFONT oldf;
+
+    FillRect(hdc, &hdr, GetSysColorBrush(COLOR_WINDOW));
+    DrawEdge(hdc, &div, EDGE_ETCHED, BF_TOP);
+
+    SetBkMode(hdc, TRANSPARENT);
+    oldf = (HFONT)SelectObject(hdc, g_font_bold);
+    SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+    {
+        RECT tr = { 18, 10, w - 64, 28 };
+        DrawTextA(hdc, title, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    SelectObject(hdc, g_font_ui);
+    {
+        RECT sr = { 28, 30, w - 64, 52 };
+        DrawTextA(hdc, subtitle, -1, &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    SelectObject(hdc, oldf);
+
+    if (g_deb_icon) {
+        DrawIconEx(hdc, w - 48, 13, g_deb_icon, 32, 32, 0, NULL, DI_NORMAL);
+    }
+}
+
+static void deb_paint_chrome(HWND hwnd, HDC hdc) {
+    RECT rc, div;
+    HFONT oldf;
+    char title[128], line[192], szbuf[32];
+    const char *app_name = g_deb_info.app_title[0] ? g_deb_info.app_title : g_deb_info.pkg_name;
+
+    GetClientRect(hwnd, &rc);
+    div.left = 0; div.top = 310; div.right = rc.right; div.bottom = 312;
+    DrawEdge(hdc, &div, EDGE_ETCHED, BF_TOP);
+
+    if (g_deb_page == DEB_PAGE_WELCOME) {
+        RECT box = { 176, 86, 486, 162 };
+        deb_paint_sidebar(hdc, 310);
+
+        SetBkMode(hdc, TRANSPARENT);
+        oldf = (HFONT)SelectObject(hdc, g_font_title ? g_font_title : g_font_bold);
+        SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+        s_copy(title, "Welcome to the ", sizeof(title));
+        s_cat(title, app_name[0] ? app_name : "Debian Package", sizeof(title));
+        s_cat(title, " Setup Wizard", sizeof(title));
+        {
+            RECT tr = { 176, 12, 488, 50 };
+            DrawTextA(hdc, title, -1, &tr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        }
+
+        SelectObject(hdc, g_font_ui);
+        {
+            RECT sr = { 176, 52, 488, 82 };
+            const char *sub = (g_deb_info.installed_ver[0] != '\0')
+                ? "This package is already installed. Choose whether to upgrade/reinstall or remove it."
+                : "This wizard will install this Linux package via Debian APT and add shortcuts to Windows 98.";
+            DrawTextA(hdc, sub, -1, &sr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        }
+
+        /* Sunken metadata summary panel */
+        FillRect(hdc, &box, GetSysColorBrush(COLOR_WINDOW));
+        DrawEdge(hdc, &box, EDGE_SUNKEN, BF_RECT);
+
+        /* Package + Arch */
+        s_copy(line, "Package:  ", sizeof(line));
+        s_cat(line, g_deb_info.pkg_name, sizeof(line));
+        if (g_deb_info.pkg_arch[0]) {
+            s_cat(line, " (", sizeof(line));
+            s_cat(line, g_deb_info.pkg_arch, sizeof(line));
+            s_cat(line, ")", sizeof(line));
+        }
+        {
+            RECT r1 = { 184, 92, 480, 108 };
+            DrawTextA(hdc, line, -1, &r1, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+
+        /* Version (+ installed status) */
+        s_copy(line, "Version:  ", sizeof(line));
+        s_cat(line, g_deb_info.pkg_ver, sizeof(line));
+        if (g_deb_info.installed_ver[0]) {
+            s_cat(line, "  [Installed: ", sizeof(line));
+            s_cat(line, g_deb_info.installed_ver, sizeof(line));
+            s_cat(line, "]", sizeof(line));
+        }
+        {
+            RECT r2 = { 184, 109, 480, 125 };
+            DrawTextA(hdc, line, -1, &r2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+
+        /* Installed size + Maintainer */
+        deb_format_size_kb(g_deb_info.installed_size_kb, szbuf, sizeof(szbuf));
+        s_copy(line, "Size:     ", sizeof(line));
+        s_cat(line, szbuf, sizeof(line));
+        if (g_deb_info.maintainer[0]) {
+            s_cat(line, "   Publisher: ", sizeof(line));
+            s_cat(line, g_deb_info.maintainer, sizeof(line));
+        }
+        {
+            RECT r3 = { 184, 126, 480, 142 };
+            DrawTextA(hdc, line, -1, &r3, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+
+        /* Source file path */
+        s_copy(line, "File:     ", sizeof(line));
+        s_cat(line, g_deb_info.deb_display, sizeof(line));
+        {
+            RECT r4 = { 184, 143, 480, 159 };
+            DrawTextA(hdc, line, -1, &r4, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        SelectObject(hdc, oldf);
+    } else if (g_deb_page == DEB_PAGE_OPTIONS) {
+        s_copy(line, "Choose where Setup should place shortcuts for ", sizeof(line));
+        s_cat(line, app_name[0] ? app_name : "this program", sizeof(line));
+        s_cat(line, " in Windows 98.", sizeof(line));
+        deb_paint_header(hdc, rc.right, "Shortcuts & Start Menu Location", line);
+    } else if (g_deb_page == DEB_PAGE_INSTALL) {
+        s_copy(title, g_deb_is_remove ? "Removing " : "Installing ", sizeof(title));
+        s_cat(title, app_name[0] ? app_name : "Debian Package", sizeof(title));
+        deb_paint_header(hdc, rc.right, title,
+                         g_deb_is_remove
+                             ? "Please wait while Debian APT removes the package and cleans up shortcuts."
+                             : "Please wait while Debian APT resolves dependencies and configures shortcuts.");
+    } else {
+        deb_paint_sidebar(hdc, 310);
+        SetBkMode(hdc, TRANSPARENT);
+        oldf = (HFONT)SelectObject(hdc, g_font_title ? g_font_title : g_font_bold);
+        SetTextColor(hdc, g_deb_done_ok ? GetSysColor(COLOR_WINDOWTEXT) : RGB(160, 0, 0));
+        if (g_deb_done_ok) {
+            s_copy(title, "Completing the ", sizeof(title));
+            s_cat(title, app_name[0] ? app_name : "Package", sizeof(title));
+            s_cat(title, " Setup Wizard", sizeof(title));
+        } else {
+            s_copy(title, g_deb_is_remove ? "Package Removal Failed" : "Package Setup Failed", sizeof(title));
+        }
+        {
+            RECT tr = { 176, 16, 488, 60 };
+            DrawTextA(hdc, title, -1, &tr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        }
+        SelectObject(hdc, oldf);
+    }
+}
+
+static void deb_append_log(HWND hwnd, const char *text, uint16_t text_len) {
+    HWND hlog;
+    char *tmp;
+    int cur_len;
+
+    if (!hwnd || !text || text_len == 0u) return;
+    hlog = GetDlgItem(hwnd, IDC_DEB_LOG);
+    if (!hlog) return;
+
+    tmp = (char *)HeapAlloc(GetProcessHeap(), 0, (size_t)text_len + 1u);
+    if (!tmp) return;
+    m_copy(tmp, text, text_len);
+    tmp[text_len] = '\0';
+
+    /* Prevent hitting Win98's 30KB standard EDIT text limit */
+    if (g_deb_log_chars + (uint32_t)text_len > DEB_LOG_MAX_CHARS) {
+        SendMessageA(hlog, EM_SETSEL, 0, (LPARAM)8192);
+        SendMessageA(hlog, EM_REPLACESEL, FALSE, (LPARAM)"...[earlier output trimmed]...\r\n");
+        g_deb_log_chars = (uint32_t)GetWindowTextLengthA(hlog);
+    }
+    cur_len = GetWindowTextLengthA(hlog);
+    SendMessageA(hlog, EM_SETSEL, (WPARAM)cur_len, (LPARAM)cur_len);
+    SendMessageA(hlog, EM_REPLACESEL, FALSE, (LPARAM)tmp);
+    SendMessageA(hlog, EM_SCROLLCARET, 0, 0);
+    g_deb_log_chars += (uint32_t)text_len;
+    HeapFree(GetProcessHeap(), 0, tmp);
+}
+
+static void deb_populate_finish_summary(HWND hwnd);
+
+static void deb_start_operation(HWND hwnd, int is_remove) {
+    uint8_t flags = 0u;
+    g_deb_running = 1;
+    g_deb_done_ok = 0;
+    g_deb_is_remove = is_remove;
+    g_deb_can_launch = 0;
+    g_deb_launch_slug[0] = '\0';
+    g_deb_launch_name[0] = '\0';
+    g_deb_log_chars = 0;
+
+    if (!is_remove) {
+        g_deb_want_desktop = (IsDlgButtonChecked(hwnd, IDC_DEB_CHK_DESK) == BST_CHECKED);
+        g_deb_want_startmenu = (IsDlgButtonChecked(hwnd, IDC_DEB_CHK_SM) == BST_CHECKED);
+        deb_read_selected_folder(hwnd, 0, g_deb_chosen_folder, sizeof(g_deb_chosen_folder));
+        if (g_deb_want_desktop) flags |= TDEB_FLAG_DESKTOP;
+        if (g_deb_want_startmenu) flags |= TDEB_FLAG_STARTMENU;
+    }
+
+    SetDlgItemTextA(hwnd, IDC_DEB_LOG, "");
+    SetDlgItemTextA(hwnd, IDC_DEB_PROG_STATUS,
+                    is_remove ? "Preparing package removal..." : "Preparing package installation...");
+    SendDlgItemMessageA(hwnd, IDC_DEB_PROGRESS, PBM_SETPOS, 4, 0);
+    deb_apply_page(hwnd, DEB_PAGE_INSTALL);
+
+    if (!deb_send_req(is_remove ? TDEB_OP_REMOVE : TDEB_OP_INSTALL,
+                      flags,
+                      is_remove ? "" : g_deb_chosen_folder,
+                      "")) {
+        g_deb_running = 0;
+        g_deb_done_ok = 0;
+        s_copy(g_deb_last_status, "Not connected to host daemon (portal-trayd). Please try again.", sizeof(g_deb_last_status));
+        SetDlgItemTextA(hwnd, IDC_DEB_PROG_STATUS, g_deb_last_status);
+        deb_append_log(hwnd, "ERROR: Lost connection to host portal-trayd before request could be sent.\r\n", 74);
+        deb_populate_finish_summary(hwnd);
+        deb_apply_page(hwnd, DEB_PAGE_FINISH);
+    }
+}
+
+static void deb_handle_net_disconnect(void) {
+    if (!g_deb_running || !g_deb_hwnd || !IsWindow(g_deb_hwnd)) return;
+    g_deb_running = 0;
+    g_deb_done_ok = 0;
+    s_copy(g_deb_last_status,
+           "Connection to host daemon was interrupted; check package status or retry.",
+           sizeof(g_deb_last_status));
+    SetDlgItemTextA(g_deb_hwnd, IDC_DEB_PROG_STATUS, g_deb_last_status);
+    deb_append_log(g_deb_hwnd,
+                   "\r\n[Disconnected from host portal-trayd; operation status unknown]\r\n", 67);
+    deb_populate_finish_summary(g_deb_hwnd);
+    deb_apply_page(g_deb_hwnd, DEB_PAGE_FINISH);
+}
+
+static void deb_populate_finish_summary(HWND hwnd) {
+    char body[512];
+    const char *app_name = g_deb_info.app_title[0] ? g_deb_info.app_title : g_deb_info.pkg_name;
+
+    body[0] = '\0';
+    if (g_deb_done_ok) {
+        if (g_deb_is_remove) {
+            s_copy(body, app_name, sizeof(body));
+            s_cat(body, " has been removed from your Linux host and its Windows 98 shortcuts have been cleaned up.\r\n\r\nClick Finish to close Setup.", sizeof(body));
+        } else {
+            s_copy(body, app_name, sizeof(body));
+            if (g_deb_info.pkg_ver[0]) {
+                s_cat(body, " (", sizeof(body));
+                s_cat(body, g_deb_info.pkg_ver, sizeof(body));
+                s_cat(body, ")", sizeof(body));
+            }
+            s_cat(body, " has been successfully installed.\r\n\r\n", sizeof(body));
+            if (g_deb_want_startmenu) {
+                s_cat(body, "Start Menu: C:\\WINDOWS\\Start Menu\\Programs\\", sizeof(body));
+                if (g_deb_chosen_folder[0]) s_cat(body, g_deb_chosen_folder, sizeof(body));
+                s_cat(body, "\r\n", sizeof(body));
+            } else {
+                s_cat(body, "Start Menu: Not created\r\n", sizeof(body));
+            }
+            s_cat(body, g_deb_want_desktop ? "Desktop shortcut: Created\r\n" : "Desktop shortcut: Not created\r\n", sizeof(body));
+            s_cat(body, "\r\nClick Finish to exit Setup.", sizeof(body));
+        }
+    } else {
+        s_copy(body, g_deb_is_remove
+               ? "Setup could not remove the package.\r\n\r\n"
+               : "Setup could not complete the installation.\r\n\r\n", sizeof(body));
+        if (g_deb_last_status[0]) {
+            s_cat(body, "Details: ", sizeof(body));
+            s_cat(body, g_deb_last_status, sizeof(body));
+            s_cat(body, "\r\n\r\n", sizeof(body));
+        }
+        s_cat(body, "Click '< Back' to inspect the full APT log output, or click Finish to close Setup.", sizeof(body));
+    }
+    SetDlgItemTextA(hwnd, IDC_DEB_FIN_BODY, body);
+
+    if (g_deb_done_ok && g_deb_can_launch && !g_deb_is_remove) {
+        char lbl[96];
+        s_copy(lbl, "Launch ", sizeof(lbl));
+        s_cat(lbl, g_deb_launch_name[0] ? g_deb_launch_name : app_name, sizeof(lbl));
+        s_cat(lbl, " now", sizeof(lbl));
+        SetDlgItemTextA(hwnd, IDC_DEB_CHK_LAUNCH, lbl);
+        CheckDlgButton(hwnd, IDC_DEB_CHK_LAUNCH, BST_CHECKED);
+    }
+}
+
+static LRESULT CALLBACK deb_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            deb_paint_chrome(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_COMMAND: {
+            WORD id = LOWORD(wp);
+            WORD code = HIWORD(wp);
+
+            if (id == IDC_DEB_RAD_INSTALL || id == IDC_DEB_RAD_REMOVE) {
+                deb_update_welcome_next_label(hwnd);
+                return 0;
+            }
+            if (id == IDC_DEB_CHK_SM) {
+                deb_update_sm_preview(hwnd, 0);
+                return 0;
+            }
+            if (id == IDC_DEB_CMB_SM) {
+                if (code == CBN_SELCHANGE) deb_update_sm_preview(hwnd, 1);
+                else if (code == CBN_EDITCHANGE) deb_update_sm_preview(hwnd, 0);
+                return 0;
+            }
+            if (id == IDC_DEB_BACK) {
+                if (g_deb_page == DEB_PAGE_OPTIONS) {
+                    deb_apply_page(hwnd, DEB_PAGE_WELCOME);
+                } else if (g_deb_page == DEB_PAGE_FINISH && !g_deb_done_ok) {
+                    deb_apply_page(hwnd, DEB_PAGE_INSTALL);
+                }
+                return 0;
+            }
+            if (id == IDC_DEB_NEXT || id == IDOK) {
+                if (g_deb_running) return 0;
+                if (g_deb_page == DEB_PAGE_WELCOME) {
+                    int want_rm = (g_deb_info.installed_ver[0] != '\0' &&
+                                   IsDlgButtonChecked(hwnd, IDC_DEB_RAD_REMOVE) == BST_CHECKED);
+                    if (want_rm) {
+                        char q[192];
+                        int mb_res;
+                        s_copy(q, "Remove Debian package '", sizeof(q));
+                        s_cat(q, g_deb_info.pkg_name, sizeof(q));
+                        s_cat(q, "' and its Windows 98 shortcuts?", sizeof(q));
+                        g_deb_confirming = 1;
+                        mb_res = MessageBoxA(hwnd, q, "Confirm Package Removal", MB_YESNO | MB_ICONQUESTION);
+                        g_deb_confirming = 0;
+                        if (mb_res == IDYES) {
+                            deb_start_operation(hwnd, 1);
+                        }
+                    } else {
+                        deb_apply_page(hwnd, DEB_PAGE_OPTIONS);
+                    }
+                } else if (g_deb_page == DEB_PAGE_OPTIONS) {
+                    deb_start_operation(hwnd, 0);
+                } else if (g_deb_page == DEB_PAGE_INSTALL && !g_deb_running) {
+                    deb_apply_page(hwnd, DEB_PAGE_FINISH);
+                } else if (g_deb_page == DEB_PAGE_FINISH) {
+                    if (g_deb_done_ok && g_deb_can_launch && !g_deb_is_remove &&
+                        IsDlgButtonChecked(hwnd, IDC_DEB_CHK_LAUNCH) == BST_CHECKED &&
+                        g_deb_launch_slug[0] != '\0') {
+                        deb_send_req(TDEB_OP_LAUNCH, 0, "", g_deb_launch_slug);
+                    }
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return 0;
+            }
+            if (id == IDC_DEB_CANCEL || id == IDCANCEL) {
+                if (!g_deb_running) {
+                    deb_send_req(TDEB_OP_CANCEL, 0, "", "");
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (!g_deb_running) {
+                deb_send_req(TDEB_OP_CANCEL, 0, "", "");
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static void ensure_deb_wizard_window(void) {
+    RECT wr;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    int sw, sh, dw, dh;
+    HWND hprog;
+
+    if (g_deb_hwnd && IsWindow(g_deb_hwnd)) return;
+
+    wr.left = 0; wr.top = 0; wr.right = DEB_CLIENT_W; wr.bottom = DEB_CLIENT_H;
+    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    dw = wr.right - wr.left;
+    dh = wr.bottom - wr.top;
+    sw = GetSystemMetrics(SM_CXSCREEN);
+    sh = GetSystemMetrics(SM_CYSCREEN);
+
+    g_deb_hwnd = CreateWindowExA(
+        0, "Win98PortalDebWizDlg", "Debian Package Setup Wizard",
+        style, (sw - dw) / 2, (sh - dh) / 2, dw, dh,
+        NULL, NULL, g_hinst, NULL
+    );
+    if (!g_deb_hwnd) return;
+
+    /* Page 0: Welcome / Metadata / Description + optional Install-vs-Remove radios */
+    add_ctrl(g_deb_hwnd, WS_EX_CLIENTEDGE, "EDIT", "",
+             ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_TABSTOP,
+             176, 170, 310, 126, IDC_DEB_DESC, g_font_ui);
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Upgrade / Reinstall package",
+             BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
+             176, 252, 310, 20, IDC_DEB_RAD_INSTALL, g_font_ui);
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Remove (uninstall) this package",
+             BS_AUTORADIOBUTTON | WS_TABSTOP,
+             176, 274, 310, 20, IDC_DEB_RAD_REMOVE, g_font_ui);
+
+    /* Page 1: Shortcuts & Start Menu Folder */
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Start Menu Location",
+             BS_GROUPBOX, 18, 70, 464, 114, IDC_DEB_GRP_SM, g_font_ui);
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Create Start Menu shortcut(s)",
+             BS_AUTOCHECKBOX | WS_TABSTOP, 30, 89, 280, 18, IDC_DEB_CHK_SM, g_font_bold);
+    add_ctrl(g_deb_hwnd, 0, "STATIC", "Select an existing Start Menu folder or type a new folder path:",
+             SS_LEFT, 30, 110, 438, 16, IDC_DEB_LBL_SM, g_font_ui);
+    add_ctrl(g_deb_hwnd, 0, "COMBOBOX", "",
+             CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP,
+             30, 128, 438, 150, IDC_DEB_CMB_SM, g_font_ui);
+    add_ctrl(g_deb_hwnd, 0, "STATIC", "Location: C:\\WINDOWS\\Start Menu\\Programs\\Linux Apps",
+             SS_LEFT | SS_NOPREFIX, 30, 158, 438, 18, IDC_DEB_SM_PREVIEW, g_font_ui);
+
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Desktop Icon",
+             BS_GROUPBOX, 18, 192, 464, 68, IDC_DEB_GRP_DESK, g_font_ui);
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Create a Desktop shortcut",
+             BS_AUTOCHECKBOX | WS_TABSTOP, 30, 212, 280, 18, IDC_DEB_CHK_DESK, g_font_bold);
+    add_ctrl(g_deb_hwnd, 0, "STATIC", "Places a native Windows 98 shortcut on your Desktop (C:\\WINDOWS\\Desktop).",
+             SS_LEFT | SS_NOPREFIX, 48, 233, 420, 18, IDC_DEB_LBL_DESK, g_font_ui);
+
+    add_ctrl(g_deb_hwnd, 0, "STATIC", "",
+             SS_LEFT | SS_NOPREFIX, 18, 268, 464, 34, IDC_DEB_OPT_NOTE, g_font_ui);
+
+    /* Page 2: Installing / Progress Bar + Live APT Output */
+    add_ctrl(g_deb_hwnd, 0, "STATIC", "Installing...",
+             SS_LEFT | SS_NOPREFIX, 18, 70, 464, 18, IDC_DEB_PROG_STATUS, g_font_bold);
+    hprog = add_ctrl(g_deb_hwnd, 0, PROGRESS_CLASSA, "",
+                     PBS_SMOOTH, 18, 92, 464, 20, IDC_DEB_PROGRESS, NULL);
+    if (hprog) {
+        SendMessageA(hprog, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+        SendMessageA(hprog, PBM_SETPOS, 0, 0);
+    }
+    add_ctrl(g_deb_hwnd, 0, "STATIC", "Installation log (Debian APT):",
+             SS_LEFT, 18, 118, 260, 16, IDC_DEB_LBL_LOG, g_font_ui);
+    {
+        HWND hlog = add_ctrl(g_deb_hwnd, WS_EX_CLIENTEDGE, "EDIT", "",
+                             ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
+                             18, 136, 464, 162, IDC_DEB_LOG, g_font_mono);
+        if (hlog) SendMessageA(hlog, EM_LIMITTEXT, 65535, 0);
+    }
+
+    /* Page 3: Finish Summary + Optional Launch Checkbox */
+    add_ctrl(g_deb_hwnd, 0, "STATIC", "",
+             SS_LEFT | SS_NOPREFIX, 176, 66, 310, 166, IDC_DEB_FIN_BODY, g_font_ui);
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Launch application now",
+             BS_AUTOCHECKBOX | WS_TABSTOP, 176, 240, 310, 22, IDC_DEB_CHK_LAUNCH, g_font_bold);
+
+    /* Persistent Bottom Wizard Navigation Bar */
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "< Back",  BS_PUSHBUTTON | WS_TABSTOP,    242, 321, 78, 24, IDC_DEB_BACK, g_font_ui);
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Next >",  BS_DEFPUSHBUTTON | WS_TABSTOP, 324, 321, 80, 24, IDC_DEB_NEXT, g_font_bold);
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Cancel",  BS_PUSHBUTTON | WS_TABSTOP,    412, 321, 76, 24, IDC_DEB_CANCEL, g_font_ui);
+}
+
+static void tray_handle_deb_info(const uint8_t *buf, uint32_t len) {
+    const tray_deb_info_t *di;
+    uint8_t fcnt;
+    uint32_t fbytes, icon_off;
+    char wtitle[96], rtxt[128];
+    const char *app_name;
+    HWND hcb;
+    int i;
+
+    if (g_deb_running || g_deb_confirming) return;
+    if (len < sizeof(*di)) return;
+    di = (const tray_deb_info_t *)buf;
+    fcnt = di->folder_count;
+    if (fcnt > TDEB_MAX_SM_FOLDERS) fcnt = TDEB_MAX_SM_FOLDERS;
+    fbytes = (uint32_t)fcnt * TDEB_FOLDER_LEN;
+    if (len < sizeof(*di) + fbytes) return;
+
+    m_copy(&g_deb_info, di, sizeof(*di));
+    g_deb_info.pkg_name[sizeof(g_deb_info.pkg_name) - 1] = '\0';
+    g_deb_info.app_title[sizeof(g_deb_info.app_title) - 1] = '\0';
+    g_deb_info.pkg_ver[sizeof(g_deb_info.pkg_ver) - 1] = '\0';
+    g_deb_info.pkg_arch[sizeof(g_deb_info.pkg_arch) - 1] = '\0';
+    g_deb_info.installed_ver[sizeof(g_deb_info.installed_ver) - 1] = '\0';
+    g_deb_info.maintainer[sizeof(g_deb_info.maintainer) - 1] = '\0';
+    g_deb_info.deb_display[sizeof(g_deb_info.deb_display) - 1] = '\0';
+    g_deb_info.default_sm_folder[sizeof(g_deb_info.default_sm_folder) - 1] = '\0';
+    g_deb_info.description[sizeof(g_deb_info.description) - 1] = '\0';
+
+    g_deb_folder_cnt = fcnt;
+    for (i = 0; i < (int)fcnt; i++) {
+        m_copy(g_deb_folders[i], buf + sizeof(*di) + (size_t)i * TDEB_FOLDER_LEN, TDEB_FOLDER_LEN);
+        g_deb_folders[i][TDEB_FOLDER_LEN - 1] = '\0';
+    }
+
+    if (g_deb_icon && g_deb_icon_owned) {
+        DestroyIcon(g_deb_icon);
+    }
+    g_deb_icon = NULL;
+    g_deb_icon_owned = 0;
+    icon_off = (uint32_t)sizeof(*di) + fbytes;
+    if (di->has_icon && len >= icon_off + 4096u) {
+        g_deb_icon = create_hicon_from_bgra(buf + icon_off, 32);
+        if (g_deb_icon) g_deb_icon_owned = 1;
+    }
+    if (!g_deb_icon) g_deb_icon = LoadIconA(NULL, IDI_APPLICATION);
+
+    g_deb_running = 0;
+    g_deb_done_ok = 0;
+    g_deb_is_remove = 0;
+    g_deb_can_launch = 0;
+    g_deb_last_status[0] = '\0';
+
+    ensure_deb_wizard_window();
+    if (!g_deb_hwnd) return;
+
+    app_name = g_deb_info.app_title[0] ? g_deb_info.app_title : g_deb_info.pkg_name;
+    s_copy(wtitle, app_name[0] ? app_name : "Debian Package", sizeof(wtitle));
+    s_cat(wtitle, " Setup", sizeof(wtitle));
+    SetWindowTextA(g_deb_hwnd, wtitle);
+    if (g_deb_icon) {
+        SendMessageA(g_deb_hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_deb_icon);
+        SendMessageA(g_deb_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_deb_icon);
+    }
+
+    SetDlgItemTextA(g_deb_hwnd, IDC_DEB_DESC, g_deb_info.description);
+
+    if (g_deb_info.installed_ver[0]) {
+        if (g_deb_info.action_hint == TDEB_ACT_REINSTALL) {
+            s_copy(rtxt, "Reinstall ", sizeof(rtxt));
+        } else {
+            s_copy(rtxt, "Upgrade ", sizeof(rtxt));
+        }
+        s_cat(rtxt, g_deb_info.pkg_name, sizeof(rtxt));
+        s_cat(rtxt, " (", sizeof(rtxt));
+        s_cat(rtxt, g_deb_info.pkg_ver, sizeof(rtxt));
+        s_cat(rtxt, ")", sizeof(rtxt));
+        SetDlgItemTextA(g_deb_hwnd, IDC_DEB_RAD_INSTALL, rtxt);
+
+        s_copy(rtxt, "Remove (uninstall) ", sizeof(rtxt));
+        s_cat(rtxt, g_deb_info.pkg_name, sizeof(rtxt));
+        s_cat(rtxt, " from this computer", sizeof(rtxt));
+        SetDlgItemTextA(g_deb_hwnd, IDC_DEB_RAD_REMOVE, rtxt);
+        CheckRadioButton(g_deb_hwnd, IDC_DEB_RAD_INSTALL, IDC_DEB_RAD_REMOVE, IDC_DEB_RAD_INSTALL);
+    }
+
+    /* Populate Start Menu Folder combo box and checkboxes */
+    CheckDlgButton(g_deb_hwnd, IDC_DEB_CHK_SM,   g_deb_info.default_startmenu ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_deb_hwnd, IDC_DEB_CHK_DESK, g_deb_info.default_desktop   ? BST_CHECKED : BST_UNCHECKED);
+
+    hcb = GetDlgItem(g_deb_hwnd, IDC_DEB_CMB_SM);
+    if (hcb) {
+        SendMessageA(hcb, CB_RESETCONTENT, 0, 0);
+        for (i = 0; i < (int)g_deb_folder_cnt; i++) {
+            const char *entry = g_deb_folders[i][0] ? g_deb_folders[i] : "(Programs Root)";
+            SendMessageA(hcb, CB_ADDSTRING, 0, (LPARAM)entry);
+        }
+        if (g_deb_info.default_sm_folder[0]) {
+            SetWindowTextA(hcb, g_deb_info.default_sm_folder);
+        } else {
+            SetWindowTextA(hcb, "(Programs Root)");
+        }
+    }
+
+    SetDlgItemTextA(g_deb_hwnd, IDC_DEB_OPT_NOTE,
+                    g_deb_info.has_gui_app
+                        ? "Click Install to install via Debian APT (dependencies resolved automatically) and create your selected shortcuts."
+                        : "Note: No GUI (.desktop) launcher was found inside this .deb; shortcuts only apply if post-install creates one.");
+
+    deb_apply_page(g_deb_hwnd, DEB_PAGE_WELCOME);
+    ShowWindow(g_deb_hwnd, SW_SHOWNORMAL);
+    SetForegroundWindow(g_deb_hwnd);
+}
+
+static void tray_handle_deb_progress(const uint8_t *buf, uint32_t len) {
+    const tray_deb_progress_t *pr;
+    uint16_t l_len;
+
+    if (len < sizeof(*pr)) return;
+    pr = (const tray_deb_progress_t *)buf;
+    if (!g_deb_hwnd || !IsWindow(g_deb_hwnd)) return;
+    if (pr->session_id != g_deb_info.session_id) return;
+
+    l_len = pr->log_len;
+    if (len < sizeof(*pr) + (uint32_t)l_len) {
+        l_len = (uint16_t)(len - sizeof(*pr));
+    }
+
+    if (pr->status_line[0]) {
+        s_copy(g_deb_last_status, pr->status_line, sizeof(g_deb_last_status));
+        SetDlgItemTextA(g_deb_hwnd, IDC_DEB_PROG_STATUS, g_deb_last_status);
+    }
+    SendDlgItemMessageA(g_deb_hwnd, IDC_DEB_PROGRESS, PBM_SETPOS,
+                        (WPARAM)(pr->pct > 100u ? 100u : pr->pct), 0);
+
+    if (l_len > 0u) {
+        deb_append_log(g_deb_hwnd, (const char *)(buf + sizeof(*pr)), l_len);
+    }
+
+    if (pr->stage == TDEB_STAGE_DONE_OK || pr->stage == TDEB_STAGE_DONE_ERR) {
+        g_deb_running = 0;
+        g_deb_done_ok = (pr->stage == TDEB_STAGE_DONE_OK);
+        g_deb_is_remove = (pr->is_remove != 0u);
+        g_deb_can_launch = (pr->can_launch != 0u);
+        s_copy(g_deb_launch_slug, pr->launch_slug, sizeof(g_deb_launch_slug));
+        s_copy(g_deb_launch_name, pr->launch_name, sizeof(g_deb_launch_name));
+        deb_populate_finish_summary(g_deb_hwnd);
+        deb_apply_page(g_deb_hwnd, DEB_PAGE_FINISH);
+        SetForegroundWindow(g_deb_hwnd);
+    }
+}
+
+/* =========================================================================
  * Main Hidden Window Procedure & Network Receiver Thread
  * ========================================================================= */
 typedef struct net_msg_pkt {
@@ -1636,6 +2551,12 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
         case TMSG_GET_FG_RECT:
             tray_handle_get_fg_rect(buf, len);
             break;
+        case TMSG_DEB_INFO:
+            tray_handle_deb_info(buf, len);
+            break;
+        case TMSG_DEB_PROGRESS:
+            tray_handle_deb_progress(buf, len);
+            break;
     }
 }
 
@@ -1672,6 +2593,10 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
 
+        case WM_APP_NETDISC:
+            deb_handle_net_disconnect();
+            return 0;
+
         case WM_DESTROY:
             g_quit = 1;
             EnterCriticalSection(&g_tx_cs);
@@ -1698,6 +2623,7 @@ static DWORD WINAPI net_thread_proc(LPVOID unused) {
         s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) { Sleep(1500); continue; }
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&opt, sizeof(opt));
+        setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (const char *)&opt, sizeof(opt));
 
         m_zero(&sa, sizeof(sa));
         sa.sin_family      = AF_INET;
@@ -1714,7 +2640,7 @@ static DWORD WINAPI net_thread_proc(LPVOID unused) {
         g_sock = s;
         LeaveCriticalSection(&g_tx_cs);
 
-        hel.version = 3;
+        hel.version = 4;
         hel.flags   = 0;
         send_host_msg(TMSG_HELLO, &hel, sizeof(hel));
 
@@ -1742,6 +2668,9 @@ static DWORD WINAPI net_thread_proc(LPVOID unused) {
         if (g_sock == s) g_sock = INVALID_SOCKET;
         LeaveCriticalSection(&g_tx_cs);
         closesocket(s);
+        if (!g_quit && g_hwnd) {
+            PostMessageA(g_hwnd, WM_APP_NETDISC, 0, 0);
+        }
         Sleep(1500);
     }
     return 0;
@@ -1802,6 +2731,9 @@ void __stdcall WinMainCRTStartup(void) {
     g_font_bold = CreateFontA(-11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                               ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                               DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, "MS Sans Serif");
+    g_font_title = CreateFontA(-15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                               ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, "MS Sans Serif");
     g_font_mono = CreateFontA(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                               ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                               DEFAULT_QUALITY, FIXED_PITCH | FF_MODERN, "Courier New");
@@ -1838,6 +2770,15 @@ void __stdcall WinMainCRTStartup(void) {
     wc.lpszClassName = "Win98PortalSysMonDlg";
     RegisterClassA(&wc);
 
+    m_zero(&wc, sizeof(wc));
+    wc.lpfnWndProc   = deb_wndproc;
+    wc.hInstance     = g_hinst;
+    wc.hCursor       = LoadCursorA(NULL, IDC_ARROW);
+    wc.hIcon         = LoadIconA(NULL, IDI_APPLICATION);
+    wc.hbrBackground = GetSysColorBrush(COLOR_3DFACE);
+    wc.lpszClassName = "Win98PortalDebWizDlg";
+    RegisterClassA(&wc);
+
     g_wm_taskbar_created = RegisterWindowMessageA("TaskbarCreated");
 
     g_hwnd = CreateWindowExA(0, "Win98PortalTrayMain", "Portal98Tray", 0,
@@ -1848,7 +2789,8 @@ void __stdcall WinMainCRTStartup(void) {
 
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
         if ((g_wifi_hwnd && IsWindowVisible(g_wifi_hwnd) && IsDialogMessageA(g_wifi_hwnd, &msg)) ||
-            (g_sm_hwnd   && IsWindowVisible(g_sm_hwnd)   && IsDialogMessageA(g_sm_hwnd, &msg))) {
+            (g_sm_hwnd   && IsWindowVisible(g_sm_hwnd)   && IsDialogMessageA(g_sm_hwnd, &msg)) ||
+            (g_deb_hwnd  && IsWindowVisible(g_deb_hwnd)  && IsDialogMessageA(g_deb_hwnd, &msg))) {
             continue;
         }
         TranslateMessage(&msg);
