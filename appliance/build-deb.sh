@@ -219,7 +219,7 @@ Architecture: amd64
 Maintainer: Win98 Pure-VirtIO Appliance Maintainers <noreply@localhost>
 Installed-Size: ${INSTALLED_KB}
 Depends: ${DEPS_CSV}, sudo, pciutils, ca-certificates
-Recommends: avahi-daemon, libnss-mdns, iwd, rfkill, firmware-amd-graphics, firmware-intel-graphics, firmware-misc-nonfree
+Recommends: avahi-daemon, libnss-mdns, iwd, rfkill, firmware-amd-graphics, firmware-intel-graphics, firmware-nvidia-graphics, firmware-misc-nonfree
 Description: Windows 98 SE Pure-VirtIO Debian 13 Micro-Host Appliance
  Runs Windows 98 SE over 100% Pure-VirtIO (storage, network, 2D/VirGL 3D GPU,
  PipeWire sound, VirtIO-9P, and seamless/raw FPS mouse) with a custom Stage-3

@@ -48,6 +48,9 @@ else
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends "${WIN98_RUNTIME_PKGS[@]}" "${WIN98_BUILD_PKGS[@]}"
+  # Best-effort bare-metal GPU firmware (available when non-free-firmware is enabled) for seamless GPU swaps
+  apt-get install -y --no-install-recommends \
+    firmware-misc-nonfree firmware-amd-graphics firmware-intel-graphics firmware-nvidia-graphics 2>/dev/null || true
 
   echo "=== [2/6] Building Stage-3 Compositor, Portal XWM, FUSE3, CIRNO-9 BIOS & NV550 Sync Layers ==="
   win98_build_and_install_daemons "${LAB_ROOT}/drivers/portal98" 0 "${LAB_ROOT}/appliance/bios"

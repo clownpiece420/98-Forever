@@ -488,11 +488,9 @@ if [ "${DO_SSH}" = "1" ]; then
   run_in_target systemctl enable ssh || true
 fi
 
-# Always install bare-metal GPU & NIC firmware from non-free-firmware so AMD (amdgpu/radeon,
-# e.g. R9 380 Tonga through RDNA4) and Intel (i915/xe GuC/HuC/DMC) hardware VirGL work on first boot!
-FW_PKGS="firmware-misc-nonfree"
-[ "${HAS_AMD}" = "1" ] && FW_PKGS="${FW_PKGS} firmware-amd-graphics"
-[ "${HAS_INTEL}" = "1" ] && FW_PKGS="${FW_PKGS} firmware-intel-graphics"
+# Always install AMD, Intel, NVIDIA & misc GPU firmware unconditionally from non-free-firmware
+# so bare-metal GPU swaps (e.g. NVIDIA <-> AMD R9 380/RDNA <-> Intel i915/xe) work on first boot!
+FW_PKGS="firmware-misc-nonfree firmware-amd-graphics firmware-intel-graphics firmware-nvidia-graphics"
 step_info "Installing bare-metal GPU & system firmware (${FW_PKGS})"
 if run_in_target apt-get install -y --no-install-recommends ${FW_PKGS}; then
   if [ "${DO_NVIDIA}" != "1" ]; then

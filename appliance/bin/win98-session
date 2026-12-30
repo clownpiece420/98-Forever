@@ -162,7 +162,7 @@ log() {
 hold_on_crash() {
   local reason="$1"
   local logf="${2:-${WIN98_LOG_DIR}/session.log}"
-  local lan_hint bundle_hint=""
+  local lan_hint="" bundle_hint=""
   lan_hint="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')"
   if [[ -x /usr/local/bin/win98-crash-report ]]; then
     /usr/local/bin/win98-crash-report collect --reason "hold-on-crash" --log-dir "${WIN98_LOG_DIR}" --quiet 2>/dev/null || true
@@ -803,7 +803,7 @@ detect_lan_ip() {
     echo "${WIN98_LAN_BIND}"
     return
   fi
-  local ip
+  local ip=""
   ip="$(ip -4 -o addr show scope global 2>/dev/null | awk '
     $2 !~ /^(tailscale|wg|tun|docker|br-|virbr)/ {
       split($4, a, "/");
@@ -829,7 +829,7 @@ has_connected_monitor() {
 # Detect human-readable host GPU model name & silicon codename for Win98 Display/DxDiag (#7)
 # On multi-GPU hosts (e.g. Intel iGPU + AMD/NVIDIA dGPU), prefers the GPU with an active connected monitor.
 detect_primary_gpu_bdf() {
-  local st card dev bdf
+  local st="" card="" dev="" bdf=""
   if [[ "${WIN98_GPU_NODE:-auto}" =~ ^renderD1(28|29|30|31)$ ]] && \
      [[ -e "/sys/class/drm/${WIN98_GPU_NODE}/device" ]]; then
     basename "$(readlink -f "/sys/class/drm/${WIN98_GPU_NODE}/device")"
@@ -851,7 +851,7 @@ detect_primary_gpu_bdf() {
 }
 
 detect_gpu_name() {
-  local line clean bdf vendor bracket
+  local line="" clean="" bdf="" vendor="" bracket=""
   bdf="$(detect_primary_gpu_bdf)"
   if [[ -n "${bdf}" ]]; then
     line="$(lspci -s "${bdf}" 2>/dev/null | head -n1 || true)"
@@ -897,7 +897,7 @@ detect_gpu_name() {
 }
 
 detect_gpu_chip() {
-  local line clean pre bdf
+  local line="" clean="" pre="" bdf=""
   bdf="$(detect_primary_gpu_bdf)"
   if [[ -n "${bdf}" ]]; then
     line="$(lspci -s "${bdf}" 2>/dev/null | head -n1 || true)"
@@ -920,7 +920,7 @@ detect_gpu_chip() {
 
 # Detect primary DRM kernel driver (honors explicit WIN98_GPU_NODE, else prefers the card with a connected monitor!)
 detect_gpu_driver() {
-  local st card drv
+  local st="" card="" drv=""
   if [[ "${WIN98_GPU_NODE:-auto}" =~ ^renderD1(28|29|30|31)$ ]] && \
      [[ -e "/sys/class/drm/${WIN98_GPU_NODE}/device/driver" ]]; then
     basename "$(readlink -f "/sys/class/drm/${WIN98_GPU_NODE}/device/driver")"
@@ -956,7 +956,7 @@ detect_gpu_driver() {
 
 # Detect hardware GPU render node (honors WIN98_GPU_NODE, else prefers the render node backing the connected display!)
 detect_render_node() {
-  local rn st card cdev rdev
+  local rn="" st="" card="" cdev="" rdev=""
   if [[ "${WIN98_GPU_NODE:-auto}" =~ ^renderD1(28|29|30|31)$ ]]; then
     rn="/dev/dri/${WIN98_GPU_NODE}"
     if [[ -r "${rn}" && -w "${rn}" ]]; then

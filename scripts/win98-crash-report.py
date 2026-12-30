@@ -329,6 +329,7 @@ def collect_crash_bundle(
         "qemu-stage3.log",
         "qemu-stage3.prev.log",
         "session.log",
+        "session-debug.log",
         "portal-hostd.log",
         "portal-hostd.prev.log",
         "portal-trayd.log",
@@ -344,6 +345,15 @@ def collect_crash_bundle(
         p = os.path.join(log_dir, fname)
         if os.path.isfile(p) and os.path.getsize(p) > 0:
             collected_logs[fname] = scrub_text(read_tail_text(p, MAX_LOG_TAIL_BYTES), extra_scrub)
+
+    # Best-effort kernel GPU / DRM / firmware log lines (works when dmesg or journalctl -k is readable)
+    raw_klog = run_cmd_capture(["dmesg", "--notime"]) or run_cmd_capture(["journalctl", "-k", "-b", "--no-pager", "-n", "400"])
+    klog_gpu = "\n".join(
+        [
+            ln for ln in raw_klog.splitlines()
+            if any(k in ln.lower() for k in ("drm", "amdgpu", "radeon", "nvidia", "i915", "xe ", "firmware", "nvrm", "kvm"))
+        ][-40:]
+    )[:4096]
 
     # Hardware & system snapshot
     hw_sections = [
@@ -364,7 +374,12 @@ def collect_crash_bundle(
             "dpkg-query", "-W", "-f=${Package}\t${Version}\n",
             "win98-virtio-appliance", "qemu-system-x86", "libvirglrenderer1",
             "libgl1-mesa-dri", "nvidia-driver", "pipewire", "xserver-xorg-core",
+            "firmware-amd-graphics", "firmware-intel-graphics",
+            "firmware-nvidia-graphics", "firmware-misc-nonfree",
         ]) or "(dpkg-query unavailable)",
+        "",
+        "=== Kernel GPU / DRM / Firmware Messages ===",
+        klog_gpu or "(kernel log restricted or empty)",
         "",
         "=== PCI Devices (GPU / Audio / NIC) ===",
         "\n".join(
@@ -438,6 +453,7 @@ def collect_crash_bundle(
         ("debugcon.log", 32000),
         ("debugcon.prev.log", 16000),
         ("session.log", 24000),
+        ("session-debug.log", 6000),
         ("compositor.log", 24000),
         ("compositor.prev.log", 12000),
         ("qemu-stage3.log", 20000),
@@ -628,7 +644,13 @@ def build_github_issue_url(
     stays Version 7-9 (45x45..53x53) and scans effortlessly on any smartphone camera.
     """
     short_sig = re.sub(r"\s+", " ", signature).strip()[:48]
-    short_gpu = re.sub(r"\s+", " ", gpu).strip()[:36]
+    short_gpu = re.sub(r"\s+", " ", gpu).strip()
+    short_gpu = re.sub(r"\s*\(rev [^)]+\)$", "", short_gpu)
+    short_gpu = re.sub(r"^Advanced Micro Devices, Inc\.\s*\[AMD/ATI\]\s*", "AMD ", short_gpu)
+    short_gpu = re.sub(r"^Advanced Micro Devices, Inc\.\s*", "AMD ", short_gpu)
+    short_gpu = re.sub(r"^NVIDIA Corporation\s*", "NVIDIA ", short_gpu)
+    short_gpu = re.sub(r"^Intel Corporation\s*", "Intel ", short_gpu)
+    short_gpu = short_gpu[:40]
     title = f"[Crash] v{version}: {short_sig}"
 
     if compact_for_qr:
