@@ -91,6 +91,36 @@ All three APIs run directly against our `\\.\VIOGPU9` VirGL 3D transport with ze
 
 ---
 
+## Screenshots & Benchmarks
+
+| 3dfx Glide 2.60 — *Unreal Tournament (1999)* Facing Worlds (`1600×1200`) | 3dfx Glide 2.60 — *Unreal Tournament (1999)* Dual-TMU Lightmaps (`1600×1200`) |
+|---|---|
+| ![UT99 Facing Worlds on native glide2x.dll](docs/images/ut99-facing-worlds-glide.jpg) | ![UT99 Indoor Lighting on native glide2x.dll](docs/images/ut99-indoor-glide.jpg) |
+
+| OpenGL 1.5 ICD — *Quake III Arena* (`1600×1200×32`) | OpenGL 1.5 ICD — *Quake III Arena* Driver Info (`viogpugl.dll`) |
+|---|---|
+| ![Quake III Arena on native OpenGL 1.5 ICD](docs/images/q3-opengl-icd-gameplay.jpg) | ![Quake III Arena 98-Forever OpenGL 1.5 ICD Driver Info](docs/images/q3-opengl-driver-info.png) |
+
+| DirectX 8.1 HAL — *Halo: Combat Evolved* Blood Gulch (`1600×1200`) | DirectX 9.0c HAL — *Touhou 20* (2025) Windowed on Win98 SE (`60.1 FPS`) |
+|---|---|
+| ![Halo CE Blood Gulch on native DirectX 8.1 HAL](docs/images/halo-ce-blood-gulch-dx8.jpg) | ![Touhou 20 running windowed on Windows 98 SE at 60 FPS](docs/images/touhou20-win98-dx9.jpg) |
+
+| CIRNO-9 (`⑨-BIOS`) Early-Boot POST | CIRNO-9 CMOS Setup Utility (40+ Tunables & Snapshot Manager) |
+|---|---|
+| ![CIRNO-9 Early-Boot BIOS POST](docs/images/cirno-bios-post.png) | ![CIRNO-9 CMOS Setup Utility](docs/images/cirno-bios-setup.png) |
+
+### 3D Benchmark Highlights
+
+*3DMark2001 SE optimization progression from **7,970 → 83,789** (`10.51×`) on bare-metal Celeron G5905 + GTX 1080 Ti (vs ~28K real 2004 Win98 peak hardware):*
+
+![3DMark2001 SE Historical Progression (7,970 to 83,789)](docs/images/3dmark2001se-progression-83k.png)
+
+*3DMark03 Professional Edition (DirectX 9.0c SM 2.0) running on Windows 98 SE (`80,592` run shown; `81,275` peak after final tuning):*
+
+![3DMark03 Professional Score on Windows 98 SE](docs/images/3dmark03-win98-dx9-score.jpg)
+
+---
+
 ## Quick Start
 
 > [!IMPORTANT]
