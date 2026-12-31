@@ -5,7 +5,7 @@
 # Sourced by install-on-debian.sh, build-deb.sh, build-installer-iso.sh,
 # build-live-iso.sh, and build-appliance-image.sh.
 
-WIN98_APPLIANCE_VERSION="${WIN98_APPLIANCE_VERSION:-1.1.0}"
+WIN98_APPLIANCE_VERSION="${WIN98_APPLIANCE_VERSION:-1.2.0~rc1}"
 
 WIN98_RUNTIME_PKGS=(
   qemu-system-x86 qemu-system-gui qemu-system-modules-opengl qemu-utils
