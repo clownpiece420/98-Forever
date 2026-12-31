@@ -31,6 +31,11 @@
 #define CLIENT_RING_PAGES   16u     /* 64 KB per client (dynamically allocated via _PageAllocate) */
 #define CLIENT_RING_BYTES   (CLIENT_RING_PAGES * 4096u)
 #define CLIENT_RING_MASK    (CLIENT_RING_BYTES - 1u)
+#define NUM_RX_SLOTS        4u      /* 4 * 1024 = 4096 B VirtIO RX DMA page (1 fixed page) */
+#define RX_PERIOD_BYTES     1024u   /* 256 stereo S16 frames (~5.80 ms @ 44.1 kHz) */
+#define RX_RING_PAGES       8u      /* 32 KB S16 Stereo capture ring (~185 ms @ 44.1 kHz) */
+#define RX_RING_BYTES       (RX_RING_PAGES * 4096u)
+#define RX_RING_MASK        (RX_RING_BYTES - 1u)
 #define PAGEMAPGLOBAL       0x40000000UL
 #define PCI_CMD_INTX_DISABLE 0x0400u
 #define VIOSND_MAX_LOCKS    64u
@@ -262,6 +267,8 @@ typedef struct snd_client {
 typedef struct tx_slot_meta {
     virtio_snd_pcm_xfer_t   xfer[NUM_TX_SLOTS];
     virtio_snd_pcm_status_t status[NUM_TX_SLOTS];
+    virtio_snd_pcm_xfer_t   rx_xfer[NUM_RX_SLOTS];
+    virtio_snd_pcm_status_t rx_status[NUM_RX_SLOTS];
 } tx_slot_meta_t;
 
 typedef struct locked_buf {
@@ -348,6 +355,33 @@ typedef struct viosnd_dev {
     u32 periods_sent;
     u32 periods_done;
     u32 err_count;
+
+    /* On-demand VirtIO-Sound 1.2 RX PCM Capture (WaveIn / Microphone) */
+    u8   rx_avail;
+    u8   rx_open;
+    u8   rx_running;
+    u8   rx_hw_channels;
+    u8   rx_hw_rate_code;
+    u8   rx_channels;
+    u8   rx_bits;
+    u8   rx_pad0;
+    u32  rx_stream_id;
+    u32  rx_hw_rate;
+    u16  rx_in_flight;
+    u16  rx_frame_bytes;
+    u32  rx_page_lin;
+    u32  rx_page_phys;
+    s16 *rx_buf[NUM_RX_SLOTS];
+    u32  rx_phys[NUM_RX_SLOTS];
+    u8   rx_slot_busy[NUM_RX_SLOTS];
+    u8  *rx_ring;
+    u32  rx_r_pos;
+    u32  rx_w_pos;
+    u32  rx_rate;
+    u32  rx_step_16;
+    u32  rx_frac_pos;
+    u32  rx_bytes_recorded;
+    u32  rx_periods_done;
 
     /* Win98 WaveOut mixer fader + standalone fallback master fader */
     u16 wave_vol_l;
@@ -1097,6 +1131,383 @@ static void viosnd_pump(void) {
 }
 
 /* ============================================================================
+ * VirtIO-Sound 1.2 RX PCM Capture Stream (WaveIn / Host PipeWire Microphone)
+ * Stream 1 is opened/started on demand when a Win98 app calls waveInOpen/Start
+ * and stopped/released on waveInClose so PipeWire mic stays idle otherwise.
+ * ============================================================================ */
+
+static void submit_rx_slot(u32 slot) {
+    vio_vq_t *vq = &g_snd.rxq;
+    u16 d0 = (u16)(slot * 3u);
+    u16 aidx;
+    u32 xfer_off   = (u32)((u8 *)&g_snd.meta->rx_xfer[slot]   - (u8 *)g_snd.meta);
+    u32 status_off = (u32)((u8 *)&g_snd.meta->rx_status[slot] - (u8 *)g_snd.meta);
+
+    g_snd.meta->rx_xfer[slot].stream_id     = g_snd.rx_stream_id;
+    g_snd.meta->rx_status[slot].status      = 0u;
+    g_snd.meta->rx_status[slot].latency_bytes = 0u;
+
+    vq->desc[d0 + 0u].addr  = g_snd.meta_phys + xfer_off;
+    vq->desc[d0 + 0u].len   = sizeof(virtio_snd_pcm_xfer_t);
+    vq->desc[d0 + 0u].flags = VRING_DESC_F_NEXT;
+    vq->desc[d0 + 0u].next  = (u16)(d0 + 1u);
+
+    vq->desc[d0 + 1u].addr  = g_snd.rx_phys[slot];
+    vq->desc[d0 + 1u].len   = RX_PERIOD_BYTES;
+    vq->desc[d0 + 1u].flags = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE;
+    vq->desc[d0 + 1u].next  = (u16)(d0 + 2u);
+
+    vq->desc[d0 + 2u].addr  = g_snd.meta_phys + status_off;
+    vq->desc[d0 + 2u].len   = sizeof(virtio_snd_pcm_status_t);
+    vq->desc[d0 + 2u].flags = VRING_DESC_F_WRITE;
+    vq->desc[d0 + 2u].next  = 0;
+
+    g_snd.rx_slot_busy[slot] = 1u;
+    g_snd.rx_in_flight++;
+
+    aidx = vq->avail_idx;
+    vq->avail_ring[aidx % vq->size] = d0;
+    cpu_mb();
+    vq->avail_idx = (u16)(aidx + 1u);
+    *vq->avail_idx_ptr = vq->avail_idx;
+    cpu_mb();
+    *vq->notify_addr = vq->index;
+}
+
+/* Must be called with interrupts disabled (CLI) */
+static void rx_push_stereo_bytes(const u8 *src, u32 bytes) {
+    u32 woff, first, used;
+    if (!g_snd.rx_ring || bytes == 0u) return;
+    if (bytes > RX_RING_BYTES) {
+        src   += (bytes - RX_RING_BYTES);
+        bytes  = RX_RING_BYTES;
+    }
+    used = g_snd.rx_w_pos - g_snd.rx_r_pos;
+    if (used + bytes > RX_RING_BYTES) {
+        u32 drop = (used + bytes) - RX_RING_BYTES;
+        drop = (drop + 3u) & ~3u;
+        g_snd.rx_r_pos += drop;
+    }
+    woff  = g_snd.rx_w_pos & RX_RING_MASK;
+    first = RX_RING_BYTES - woff;
+    if (first > bytes) first = bytes;
+    k_memcpy(g_snd.rx_ring + woff, src, first);
+    if (bytes > first) {
+        k_memcpy(g_snd.rx_ring, src + first, bytes - first);
+    }
+    g_snd.rx_w_pos += bytes;
+}
+
+/* Must be called with interrupts disabled (CLI) */
+static void rx_harvest_used_locked(int resubmit) {
+    vio_vq_t *vq = &g_snd.rxq;
+    u32 hw_fb;
+    if (!g_snd.rx_avail || !vq->size) return;
+    hw_fb = (g_snd.rx_hw_channels == 1u) ? 2u : 4u;
+    while (vq->last_used_idx != *vq->used_idx_ptr) {
+        u16 uidx = (u16)(vq->last_used_idx % vq->size);
+        u32 head = vq->used_ring[uidx].id;
+        u32 ulen = vq->used_ring[uidx].len;
+        u32 slot = head / 3u;
+        vq->last_used_idx++;
+        if (slot < NUM_RX_SLOTS && g_snd.rx_slot_busy[slot]) {
+            u32 st = g_snd.meta->rx_status[slot].status;
+            u32 dlen = (ulen > sizeof(virtio_snd_pcm_status_t))
+                           ? (ulen - sizeof(virtio_snd_pcm_status_t)) : 0u;
+            g_snd.rx_slot_busy[slot] = 0u;
+            if (g_snd.rx_in_flight > 0u) g_snd.rx_in_flight--;
+            if (dlen > RX_PERIOD_BYTES) dlen = RX_PERIOD_BYTES;
+            dlen -= (dlen % hw_fb);
+            if (g_snd.rx_running && st == VIRTIO_SND_S_OK && dlen >= hw_fb) {
+                if (g_snd.rx_hw_channels == 2u) {
+                    rx_push_stereo_bytes((const u8 *)g_snd.rx_buf[slot], dlen);
+                } else {
+                    /* Expand mono S16 hardware capture to stereo S16 inside rx_ring */
+                    u32 frames = dlen >> 1;
+                    u32 i;
+                    const s16 *sp = g_snd.rx_buf[slot];
+                    for (i = 0; i < frames; i++) {
+                        s16 pair[2];
+                        pair[0] = sp[i];
+                        pair[1] = sp[i];
+                        rx_push_stereo_bytes((const u8 *)pair, 4u);
+                    }
+                }
+                g_snd.rx_periods_done++;
+            }
+            if (resubmit && g_snd.rx_running) {
+                submit_rx_slot(slot);
+            }
+        }
+    }
+}
+
+static void rx_read_ring_frame(u32 pos, s32 *out_l, s32 *out_r) {
+    const u8 *r = g_snd.rx_ring;
+    u32 p = pos & RX_RING_MASK;
+    if (p + 4u <= RX_RING_BYTES) {
+        const s16 *sp = (const s16 *)(r + p);
+        *out_l = (s32)sp[0];
+        *out_r = (s32)sp[1];
+    } else {
+        u32 p1 = (pos + 1u) & RX_RING_MASK;
+        u32 p2 = (pos + 2u) & RX_RING_MASK;
+        u32 p3 = (pos + 3u) & RX_RING_MASK;
+        *out_l = (s32)(s16)((u16)r[p]  | ((u16)r[p1] << 8));
+        *out_r = (s32)(s16)((u16)r[p2] | ((u16)r[p3] << 8));
+    }
+}
+
+static u32 rx_open_stream(u32 rate, u8 ch, u8 bits) {
+    virtio_snd_pcm_set_params_t sp;
+    virtio_snd_pcm_hdr_t ph;
+    u32 rc, fl;
+
+    if (!g_snd.initialized || !g_snd.rx_avail || !g_snd.rx_ring) return 1u;
+    if (g_snd.rx_open) return 2u;
+    if (rate < 4000u || rate > 48000u) return 3u;
+    if (ch != 1u && ch != 2u) return 3u;
+    if (bits != 8u && bits != 16u) return 3u;
+
+    viosnd_flush_unlocks();
+    ensure_pci_enabled();
+
+    k_memset(&sp, 0, sizeof(sp));
+    sp.hdr.hdr.code  = VIRTIO_SND_R_PCM_SET_PARAMS;
+    sp.hdr.stream_id = g_snd.rx_stream_id;
+    sp.buffer_bytes  = NUM_RX_SLOTS * RX_PERIOD_BYTES;
+    sp.period_bytes  = RX_PERIOD_BYTES;
+    sp.features      = 0u;
+    sp.channels      = g_snd.rx_hw_channels;
+    sp.format        = VIRTIO_SND_PCM_FMT_S16;
+    sp.rate          = g_snd.rx_hw_rate_code;
+    rc = ctrl_exec(&sp, sizeof(sp), 0, sizeof(virtio_snd_hdr_t));
+    if (rc != VIRTIO_SND_S_OK) {
+        dbg_str("[viosnd9] RX SET_PARAMS failed rc="); dbg_hex(rc); dbg_str("\r\n");
+        return 4u;
+    }
+
+    ph.hdr.code  = VIRTIO_SND_R_PCM_PREPARE;
+    ph.stream_id = g_snd.rx_stream_id;
+    rc = ctrl_exec(&ph, sizeof(ph), 0, sizeof(virtio_snd_hdr_t));
+    if (rc != VIRTIO_SND_S_OK) {
+        dbg_str("[viosnd9] RX PREPARE failed rc="); dbg_hex(rc); dbg_str("\r\n");
+        return 5u;
+    }
+
+    fl = irq_save_disable();
+    g_snd.rx_rate           = rate;
+    g_snd.rx_channels       = ch;
+    g_snd.rx_bits           = bits;
+    g_snd.rx_frame_bytes    = (u16)(ch * (bits >> 3));
+    g_snd.rx_step_16        = (g_snd.rx_hw_rate << 16) / rate;
+    g_snd.rx_frac_pos       = 0u;
+    g_snd.rx_r_pos          = 0u;
+    g_snd.rx_w_pos          = 0u;
+    g_snd.rx_bytes_recorded = 0u;
+    g_snd.rx_periods_done   = 0u;
+    g_snd.rx_running        = 0u;
+    g_snd.rx_open           = 1u;
+    irq_restore(fl);
+
+    dbg_str("[viosnd9] RX Open stream="); dbg_dec(g_snd.rx_stream_id);
+    dbg_str(" guest="); dbg_dec(rate); dbg_str("Hz/"); dbg_dec(ch);
+    dbg_str("ch/"); dbg_dec(bits); dbg_str("b\r\n");
+    return 0u;
+}
+
+static u32 rx_start_stream(void) {
+    virtio_snd_pcm_hdr_t ph;
+    u32 rc, fl, s;
+
+    if (!g_snd.initialized || !g_snd.rx_open) return 1u;
+    if (g_snd.rx_running) return 0u;
+    ensure_pci_enabled();
+
+    ph.hdr.code  = VIRTIO_SND_R_PCM_START;
+    ph.stream_id = g_snd.rx_stream_id;
+    rc = ctrl_exec(&ph, sizeof(ph), 0, sizeof(virtio_snd_hdr_t));
+    if (rc != VIRTIO_SND_S_OK) {
+        dbg_str("[viosnd9] RX START failed rc="); dbg_hex(rc); dbg_str("\r\n");
+        return 2u;
+    }
+
+    fl = irq_save_disable();
+    g_snd.rx_running = 1u;
+    rx_harvest_used_locked(0);
+    for (s = 0; s < NUM_RX_SLOTS; s++) {
+        if (!g_snd.rx_slot_busy[s]) {
+            submit_rx_slot(s);
+        }
+    }
+    irq_restore(fl);
+    return 0u;
+}
+
+static void rx_stop_stream(void) {
+    virtio_snd_pcm_hdr_t ph;
+    u32 fl;
+
+    if (!g_snd.initialized || !g_snd.rx_open || !g_snd.rx_running) return;
+    ensure_pci_enabled();
+
+    fl = irq_save_disable();
+    rx_harvest_used_locked(0);
+    g_snd.rx_running = 0u;
+    irq_restore(fl);
+
+    ph.hdr.code  = VIRTIO_SND_R_PCM_STOP;
+    ph.stream_id = g_snd.rx_stream_id;
+    ctrl_exec(&ph, sizeof(ph), 0, sizeof(virtio_snd_hdr_t));
+
+    fl = irq_save_disable();
+    rx_harvest_used_locked(0);
+    irq_restore(fl);
+}
+
+static void rx_reset_stream(void) {
+    u32 fl;
+    if (!g_snd.initialized || !g_snd.rx_open) return;
+    rx_stop_stream();
+    fl = irq_save_disable();
+    g_snd.rx_r_pos          = 0u;
+    g_snd.rx_w_pos          = 0u;
+    g_snd.rx_frac_pos       = 0u;
+    g_snd.rx_bytes_recorded = 0u;
+    irq_restore(fl);
+    viosnd_unlock_client(VIOSND9_IN_OWNER_SLOT);
+}
+
+static void rx_close_stream(void) {
+    virtio_snd_pcm_hdr_t ph;
+    u32 fl, s;
+    u32 p_done, b_rec;
+
+    if (!g_snd.rx_open) return;
+    rx_stop_stream();
+    if (g_snd.initialized) {
+        ensure_pci_enabled();
+        ph.hdr.code  = VIRTIO_SND_R_PCM_RELEASE;
+        ph.stream_id = g_snd.rx_stream_id;
+        ctrl_exec(&ph, sizeof(ph), 0, sizeof(virtio_snd_hdr_t));
+    }
+
+    fl = irq_save_disable();
+    rx_harvest_used_locked(0);
+    for (s = 0; s < NUM_RX_SLOTS; s++) g_snd.rx_slot_busy[s] = 0u;
+    g_snd.rx_in_flight = 0u;
+    p_done = g_snd.rx_periods_done;
+    b_rec  = g_snd.rx_bytes_recorded;
+    g_snd.rx_open    = 0u;
+    g_snd.rx_running = 0u;
+    g_snd.rx_r_pos   = 0u;
+    g_snd.rx_w_pos   = 0u;
+    irq_restore(fl);
+
+    viosnd_unlock_client(VIOSND9_IN_OWNER_SLOT);
+    dbg_str("[viosnd9] RX Close periods="); dbg_dec(p_done);
+    dbg_str(" bytes="); dbg_dec(b_rec); dbg_str("\r\n");
+}
+
+static u32 rx_read_resampled(u32 dst_lin, u32 max_bytes) {
+    u32 fl, s, fb, written = 0u;
+    if (!g_snd.initialized || !g_snd.rx_open || !g_snd.rx_ring) return 0u;
+    if (max_bytes > 8192u) max_bytes = 8192u;
+    fb = (u32)g_snd.rx_frame_bytes;
+    if (fb == 0u) return 0u;
+    max_bytes -= (max_bytes % fb);
+
+    if (max_bytes > 0u && !is_range_present(dst_lin, max_bytes)) {
+        max_bytes = 0u;
+    }
+
+    fl = irq_save_disable();
+    ensure_pci_enabled();
+    rx_harvest_used_locked(1);
+    if (g_snd.rx_running) {
+        for (s = 0; s < NUM_RX_SLOTS; s++) {
+            if (!g_snd.rx_slot_busy[s]) submit_rx_slot(s);
+        }
+    }
+
+    if (max_bytes > 0u) {
+        u8 *dst = (u8 *)dst_lin;
+        if (g_snd.rx_rate == g_snd.rx_hw_rate &&
+            g_snd.rx_channels == 2u && g_snd.rx_bits == 16u) {
+            /* Fast 1:1 44.1 kHz 16-bit Stereo copy */
+            u32 avail = g_snd.rx_w_pos - g_snd.rx_r_pos;
+            u32 want = (avail < max_bytes) ? avail : max_bytes;
+            want &= ~3u;
+            if (want > 0u) {
+                u32 roff  = g_snd.rx_r_pos & RX_RING_MASK;
+                u32 first = RX_RING_BYTES - roff;
+                if (first > want) first = want;
+                k_memcpy(dst, g_snd.rx_ring + roff, first);
+                if (want > first) {
+                    k_memcpy(dst + first, g_snd.rx_ring, want - first);
+                }
+                g_snd.rx_r_pos          += want;
+                g_snd.rx_bytes_recorded += want;
+                written = want;
+            }
+        } else {
+            /* General 16.16 linear-interpolating resampler -> guest PCM format */
+            u32 step = g_snd.rx_step_16;
+            u8  ch   = g_snd.rx_channels;
+            u8  bits = g_snd.rx_bits;
+            while (written + fb <= max_bytes) {
+                u32 avail_frames = (g_snd.rx_w_pos - g_snd.rx_r_pos) >> 2;
+                u32 need_adv = (g_snd.rx_frac_pos + step) >> 16;
+                u32 req_frames = (need_adv >= 2u) ? need_adv : 2u;
+                s32 sl0, sr0, sl1, sr1, sl, sr, f15;
+                u32 adv;
+
+                if (avail_frames < req_frames) break;
+                rx_read_ring_frame(g_snd.rx_r_pos, &sl0, &sr0);
+                rx_read_ring_frame(g_snd.rx_r_pos + 4u, &sl1, &sr1);
+                f15 = (s32)(g_snd.rx_frac_pos >> 1);
+                sl = sl0 + (((sl1 - sl0) * f15) >> 15);
+                sr = sr0 + (((sr1 - sr0) * f15) >> 15);
+                if (sl > 32767) sl = 32767; else if (sl < -32768) sl = -32768;
+                if (sr > 32767) sr = 32767; else if (sr < -32768) sr = -32768;
+
+                if (ch == 1u) {
+                    s32 mono = (sl + sr) >> 1;
+                    if (bits == 16u) {
+                        u16 u = (u16)(s16)mono;
+                        dst[written + 0u] = (u8)(u & 0xFFu);
+                        dst[written + 1u] = (u8)((u >> 8) & 0xFFu);
+                    } else {
+                        dst[written] = (u8)((mono >> 8) + 128);
+                    }
+                } else {
+                    if (bits == 16u) {
+                        u16 ul = (u16)(s16)sl;
+                        u16 ur = (u16)(s16)sr;
+                        dst[written + 0u] = (u8)(ul & 0xFFu);
+                        dst[written + 1u] = (u8)((ul >> 8) & 0xFFu);
+                        dst[written + 2u] = (u8)(ur & 0xFFu);
+                        dst[written + 3u] = (u8)((ur >> 8) & 0xFFu);
+                    } else {
+                        dst[written + 0u] = (u8)((sl >> 8) + 128);
+                        dst[written + 1u] = (u8)((sr >> 8) + 128);
+                    }
+                }
+                written += fb;
+
+                g_snd.rx_frac_pos += step;
+                adv = g_snd.rx_frac_pos >> 16;
+                g_snd.rx_frac_pos &= 0xFFFFu;
+                g_snd.rx_r_pos += (adv << 2);
+            }
+            g_snd.rx_bytes_recorded += written;
+        }
+    }
+    irq_restore(fl);
+    return written;
+}
+
+/* ============================================================================
  * Native Ring-0 DirectSound VxD HAL (DSOUND.VXD Device ID 0x357E)
  * Exposes a 32 KB PR_SHARED fixed/locked primary circular ring buffer so
  * Microsoft DSOUND.VXD mixes all game voices directly in Ring 0 with ~25-40 ms
@@ -1722,7 +2133,7 @@ static int init_virtio_snd(void) {
         dbg_str("[viosnd9] VQ2 failed or too small\r\n");
         return 0;
     }
-    setup_vq(&g_snd.rxq,  VIRTIO_SND_VQ_RX,    8u);
+    setup_vq(&g_snd.rxq,  VIRTIO_SND_VQ_RX,   32u);
 
     /* Allocate DMA pages: control page + tx meta page + 2 fixed pages for 8 * 1 KB TX slots */
     g_snd.ctrl_page = (u8 *)alloc_fixed_page(&g_snd.ctrl_phys);
@@ -1808,12 +2219,73 @@ static int init_virtio_snd(void) {
     g_snd.stream_started = 1;
     g_snd.initialized    = 1;
     dbg_str("[viosnd9] Stream 0 ACTIVE: 44100 Hz 16-bit Stereo (1024 B / 5.8ms periods)\r\n");
+
+    /* Probe VirtIO-Sound 1.2 RX Input stream (WaveIn / Microphone capture, started on demand) */
+    if (streams >= 2u && g_snd.rxq.size >= NUM_RX_SLOTS * 3u) {
+        virtio_snd_query_info_t qi;
+        u32 qcnt = (streams > 8u) ? 8u : streams;
+        u32 resp_sz = sizeof(virtio_snd_hdr_t) + qcnt * sizeof(virtio_snd_pcm_info_t);
+        u32 found_rx = 0u, rx_id = 1u;
+        u8  rx_hw_ch = 2u;
+        u32 rx_hw_rate = OUT_RATE;
+        u8  rx_hw_code = VIRTIO_SND_PCM_RATE_44100;
+
+        k_memset(&qi, 0, sizeof(qi));
+        qi.hdr.code = VIRTIO_SND_R_PCM_INFO;
+        qi.start_id = 0u;
+        qi.count    = qcnt;
+        qi.size     = sizeof(virtio_snd_pcm_info_t);
+        rc = ctrl_exec(&qi, sizeof(qi), 0, resp_sz);
+        if (rc == VIRTIO_SND_S_OK) {
+            const virtio_snd_pcm_info_t *infos =
+                (const virtio_snd_pcm_info_t *)(g_snd.ctrl_page + 512u + sizeof(virtio_snd_hdr_t));
+            for (i = 0; i < qcnt; i++) {
+                if (infos[i].direction == VIRTIO_SND_D_INPUT) {
+                    rx_id = i;
+                    found_rx = 1u;
+                    rx_hw_ch = (infos[i].channels_max == 1u) ? 1u : 2u;
+                    if (!(infos[i].rates_lo & (1UL << VIRTIO_SND_PCM_RATE_44100)) &&
+                         (infos[i].rates_lo & (1UL << VIRTIO_SND_PCM_RATE_48000))) {
+                        rx_hw_rate = 48000u;
+                        rx_hw_code = VIRTIO_SND_PCM_RATE_48000;
+                    }
+                    break;
+                }
+            }
+        } else {
+            /* Fallback: QEMU virtio-sound-pci exposes Stream 1 as VIRTIO_SND_D_INPUT */
+            found_rx = 1u;
+            rx_id    = 1u;
+        }
+
+        if (found_rx) {
+            g_snd.rx_page_lin = alloc_fixed_page(&g_snd.rx_page_phys);
+            g_snd.rx_ring = (u8 *)vmm_PageAllocate(RX_RING_PAGES, PG_SYS, 0, 0, 0, 0, 0,
+                                                   PAGEZEROINIT | PAGEFIXED);
+            if (g_snd.rx_page_lin && g_snd.rx_ring) {
+                for (i = 0; i < NUM_RX_SLOTS; i++) {
+                    u32 off = i * RX_PERIOD_BYTES;
+                    g_snd.rx_buf[i]  = (s16 *)(g_snd.rx_page_lin + off);
+                    g_snd.rx_phys[i] = g_snd.rx_page_phys + off;
+                }
+                g_snd.rx_stream_id    = rx_id;
+                g_snd.rx_hw_channels  = rx_hw_ch;
+                g_snd.rx_hw_rate      = rx_hw_rate;
+                g_snd.rx_hw_rate_code = rx_hw_code;
+                g_snd.rx_avail        = 1u;
+                dbg_str("[viosnd9] RX Input READY: stream="); dbg_dec(rx_id);
+                dbg_str(" hw="); dbg_dec(rx_hw_rate); dbg_str("Hz/");
+                dbg_dec(rx_hw_ch); dbg_str("ch (on-demand WaveIn)\r\n");
+            }
+        }
+    }
     return 1;
 }
 
 static void shutdown_virtio_snd(void) {
     if (!g_snd.initialized) return;
     viosnd_deregister_dsound();
+    if (g_snd.rx_open) rx_close_stream();
     viosnd_unlock_client(0xFFu);
     if (g_snd.stream_started) {
         virtio_snd_pcm_hdr_t ph;
@@ -2044,7 +2516,7 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
         u32 npages = (u32)si;
         u32 global_lin = 0;
         viosnd_flush_unlocks();
-        if (g_snd.initialized && bx < VIOSND9_MAX_CLIENTS &&
+        if (g_snd.initialized && (bx < VIOSND9_MAX_CLIENTS || bx == VIOSND9_IN_OWNER_SLOT) &&
             user_lin >= 0x10000UL && npages >= 1u && npages <= 4096u) {
             if (vmm_GetVmmReenterCount() != 0u) {
                 if (user_lin >= 0x80000000UL) global_lin = user_lin;
@@ -2338,6 +2810,48 @@ void __cdecl viosnd_pm_api(u32 vm, client_reg_struc_t *crs) {
         crs->Client_EDX = (seq >> 16) & 0xFFFFu;
         break;
     }
+
+    case VIOSND_API_IN_CAPS:
+        crs->Client_EAX = (g_snd.initialized && g_snd.rx_avail) ? 1u : 0u;
+        crs->Client_EBX = g_snd.rx_avail ? g_snd.rx_hw_rate : 0u;
+        crs->Client_ECX = g_snd.rx_avail ? g_snd.rx_hw_channels : 0u;
+        break;
+
+    case VIOSND_API_IN_OPEN:
+        crs->Client_EAX = rx_open_stream((u32)bx, (u8)cx, (u8)dx);
+        break;
+
+    case VIOSND_API_IN_CLOSE:
+        rx_close_stream();
+        crs->Client_EAX = 0u;
+        break;
+
+    case VIOSND_API_IN_START:
+        crs->Client_EAX = rx_start_stream();
+        break;
+
+    case VIOSND_API_IN_STOP:
+        rx_stop_stream();
+        crs->Client_EAX = 0u;
+        break;
+
+    case VIOSND_API_IN_READ: {
+        u32 lin_dst = ((u32)cx << 16) | (u32)dx;
+        crs->Client_EAX = rx_read_resampled(lin_dst, (u32)si);
+        break;
+    }
+
+    case VIOSND_API_IN_GETPOS: {
+        u32 rec = g_snd.rx_open ? g_snd.rx_bytes_recorded : 0u;
+        crs->Client_EAX = rec & 0xFFFFu;
+        crs->Client_EDX = (rec >> 16) & 0xFFFFu;
+        break;
+    }
+
+    case VIOSND_API_IN_RESET:
+        rx_reset_stream();
+        crs->Client_EAX = 0u;
+        break;
 
     default:
         crs->Client_EAX = 0xFFFFu;

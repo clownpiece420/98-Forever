@@ -55,6 +55,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
+#include <X11/XF86keysym.h>
 #include <X11/cursorfont.h>
 #include <X11/extensions/Xrender.h>
 #include <X11/extensions/Xrandr.h>
@@ -703,6 +704,7 @@ typedef struct compositor {
     uint8_t         shot_req_mode;        /* PrintScreen (#50): 0=none, 1=full screen, 2=active window (Alt+PrintScreen) */
     int             shot_crop_x, shot_crop_y, shot_crop_w, shot_crop_h; /* Guarded by c->lock */
     uint64_t        last_shot_ms;         /* Main Thread only: 250 ms PrintScreen debounce */
+    uint64_t        last_media_key_ms;    /* Main Thread only: media key repeat throttle */
     uint32_t        shot_seq;             /* Render Thread only: unique /dev/shm shot sequence */
     uint64_t        last_slot_commit_ms;  /* Last Stage-3 portal commit timestamp (Guarded by c->lock) */
     uint64_t        last_swap_ms;         /* Last eglSwapBuffers completion timestamp (Guarded by c->lock) */
@@ -2932,6 +2934,26 @@ static void *shot_worker_fn(void *arg) {
     }
     free(job);
     return NULL;
+}
+
+/* Non-blocking fire-and-forget media key handoff to portal-trayd (#52) */
+static void dispatch_media_key_nonblock(const char *action) {
+    if (!action || !action[0]) return;
+    int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (sfd < 0) return;
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    snprintf(su.sun_path, sizeof(su.sun_path), "/run/win98-appliance/portal-tray.sock");
+    if (connect(sfd, (struct sockaddr *)&su, sizeof(su)) == 0) {
+        char cmd[64];
+        int n = snprintf(cmd, sizeof(cmd), "MEDIA_KEY %s\n", action);
+        if (n > 0) {
+            ssize_t _ign = send(sfd, cmd, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL);
+            (void)_ign;
+        }
+    }
+    close(sfd);
 }
 
 static void *render_thread_fn(void *arg) {
@@ -13213,6 +13235,34 @@ static gboolean on_x11_fd(gint fd, GIOCondition cond, gpointer user_data) {
                     pthread_mutex_unlock(&c->lock);
                 }
                 break;
+            }
+
+            /* Global Host Media Keys -> PipeWire Volume/Mute + MPRIS Playback (#52) */
+            {
+                const char *media_act = NULL;
+                uint64_t min_gap_ms = 200ULL;
+                if (ks == XF86XK_AudioRaiseVolume)      { media_act = "vol_up";   min_gap_ms = 45ULL; }
+                else if (ks == XF86XK_AudioLowerVolume) { media_act = "vol_down"; min_gap_ms = 45ULL; }
+                else if (ks == XF86XK_AudioMute)        { media_act = "mute";     min_gap_ms = 180ULL; }
+#ifdef XF86XK_AudioMicMute
+                else if (ks == XF86XK_AudioMicMute)     { media_act = "mic_mute"; min_gap_ms = 180ULL; }
+#endif
+                else if (ks == XF86XK_AudioPlay)        { media_act = "play";     min_gap_ms = 200ULL; }
+                else if (ks == XF86XK_AudioPause)       { media_act = "pause";    min_gap_ms = 200ULL; }
+                else if (ks == XF86XK_AudioStop)        { media_act = "stop";     min_gap_ms = 200ULL; }
+                else if (ks == XF86XK_AudioNext)        { media_act = "next";     min_gap_ms = 200ULL; }
+                else if (ks == XF86XK_AudioPrev)        { media_act = "prev";     min_gap_ms = 200ULL; }
+                if (media_act) {
+                    if (xev.core.xkey.keycode < 256u) {
+                        c->suppressed_rel_keys[xev.core.xkey.keycode] = 1u;
+                    }
+                    uint64_t tnow = now_ms();
+                    if (tnow - c->last_media_key_ms >= min_gap_ms) {
+                        c->last_media_key_ms = tnow;
+                        dispatch_media_key_nonblock(media_act);
+                    }
+                    break;
+                }
             }
 
             /* Direct 0-hop Native Wayland wl_keyboard for focused S3SHM_DIRECT_INPUT_OK Stage-3 slots,

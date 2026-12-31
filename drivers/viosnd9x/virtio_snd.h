@@ -122,6 +122,7 @@ typedef struct virtio_snd_pcm_status {
  * ============================================================================ */
 #define VIOSND9_DEV_ID          0x5356u  /* 'VS' */
 #define VIOSND9_MAX_CLIENTS     4u
+#define VIOSND9_IN_OWNER_SLOT   0xFEu    /* Owner tag for PAGEMAPGLOBAL WaveIn capture locks */
 
 /* Function codes passed in AX to PM API entry */
 #define VIOSND_API_GET_INFO     0x0001u  /* Out: AX=1 if ready, BX=max_clients, CX=rate */
@@ -142,5 +143,13 @@ typedef struct virtio_snd_pcm_status {
 #define VIOSND_API_LOCK_BUF         0x0010u  /* In: BX=slot, CX:DX=user_lin, SI=npages; Out: DX:AX=global_lin */
 #define VIOSND_API_DEFER_UNLOCK     0x0011u  /* In: BX=slot, CX:DX=global_lin, SI=npages; Out: AX=0 (IRQ-safe) */
 #define VIOSND_API_WRITE_SYNC       0x0012u  /* In: BX=slot, CX:DX=user_lin, SI=len; Out: AX=bytes_accepted (task-time) */
+#define VIOSND_API_IN_CAPS          0x0013u  /* Out: AX=1 if RX capture stream available, 0 otherwise */
+#define VIOSND_API_IN_OPEN          0x0014u  /* In: BX=rate, CX=channels, DX=bits; Out: AX=0 ok */
+#define VIOSND_API_IN_CLOSE         0x0015u  /* Out: AX=0 */
+#define VIOSND_API_IN_START         0x0016u  /* Out: AX=0 */
+#define VIOSND_API_IN_STOP          0x0017u  /* Out: AX=0 */
+#define VIOSND_API_IN_READ          0x0018u  /* In: CX:DX=global_dst_lin, SI=max_bytes; Out: AX=bytes_written */
+#define VIOSND_API_IN_GETPOS        0x0019u  /* Out: DX:AX=bytes_recorded */
+#define VIOSND_API_IN_RESET         0x001Au  /* Out: AX=0 */
 
 #endif /* VIOSND9_VIRTIO_SND_H */

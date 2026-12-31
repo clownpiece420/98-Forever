@@ -84,6 +84,23 @@ extern WORD  __cdecl drv_try_lock(volatile BYTE *flag);
 #define WOM_CLOSE               0x03BCu
 #define WOM_DONE                0x03BDu
 
+#define WIDM_GETNUMDEVS         50u
+#define WIDM_GETDEVCAPS         51u
+#define WIDM_OPEN               52u
+#define WIDM_CLOSE              53u
+#define WIDM_PREPARE            54u
+#define WIDM_UNPREPARE          55u
+#define WIDM_ADDBUFFER          56u
+#define WIDM_START              57u
+#define WIDM_STOP               58u
+#define WIDM_RESET              59u
+#define WIDM_GETPOS             60u
+#define WIDM_INIT               100u
+
+#define WIM_OPEN                0x03BEu
+#define WIM_CLOSE               0x03BFu
+#define WIM_DATA                0x03C0u
+
 #define WAVE_FORMAT_PCM         1u
 #define WAVE_FORMAT_QUERY       0x0001u
 #define CALLBACK_TYPEMASK       0x00070000UL
@@ -164,6 +181,15 @@ typedef struct {
     WORD  wChannels;
     DWORD dwSupport;
 } WAVEOUTCAPS16;
+
+typedef struct {
+    WORD  wMid;
+    WORD  wPid;
+    WORD  vDriverVersion;
+    char  szPname[32];
+    DWORD dwFormats;
+    WORD  wChannels;
+} WAVEINCAPS16;
 
 typedef struct {
     WORD  wFormatTag;
@@ -309,6 +335,31 @@ typedef struct {
 } drv_client_t;
 
 typedef struct {
+    WAVEHDR16 FAR *lpHdr;
+    DWORD lin_base;     /* PAGEMAPGLOBAL system-arena linear addr */
+    DWORD filled;       /* bytes recorded into this buffer so far */
+    DWORD total;        /* lpHdr->dwBufferLength */
+    WORD  lock_pages;   /* page count passed to VIOSND_API_LOCK_BUF */
+    BYTE  is_global;
+    BYTE  pad0;
+} pending_in_hdr_t;
+
+typedef struct {
+    BYTE  in_use;
+    BYTE  running;
+    UINT  hWave;
+    DWORD dwCallback;
+    DWORD dwInstance;
+    DWORD dwOpenFlags;
+    WORD  sample_rate;
+    WORD  frame_bytes;
+    WORD  q_head;
+    WORD  q_tail;
+    WORD  q_count;
+    pending_in_hdr_t q[MAX_PENDING_HDRS];
+} wavein_client_t;
+
+typedef struct {
     BYTE  in_use;
     BYTE  dev_id;
     UINT  hmx;
@@ -322,11 +373,13 @@ static BYTE  g_vxd_ready = 0;
 static UINT  g_timer_id = 0;
 static UINT  g_mix_timer_id = 0;
 static WORD  g_open_count = 0;
+static WORD  g_in_open = 0;
 static WORD  g_mix_open_count = 0;
 static DWORD g_last_host_seq = 0;
 static volatile BYTE g_in_timer = 0;
 static volatile BYTE g_in_mix_timer = 0;
 static drv_client_t g_clients[VIOSND9_MAX_CLIENTS];
+static wavein_client_t g_in_cl;
 static mix_client_t g_mix_clients[MAX_MIX_CLIENTS];
 
 static void dbg_str(const char *s) {
@@ -334,6 +387,13 @@ static void dbg_str(const char *s) {
 }
 
 static void notify_client(drv_client_t *cl, UINT msg, DWORD p1) {
+    if (cl->dwCallback && (cl->dwOpenFlags & CALLBACK_TYPEMASK)) {
+        DRIVERCALLBACK(cl->dwCallback, (UINT)(cl->dwOpenFlags >> 16),
+                       cl->hWave, msg, cl->dwInstance, p1, 0UL);
+    }
+}
+
+static void notify_in_client(wavein_client_t *cl, UINT msg, DWORD p1) {
     if (cl->dwCallback && (cl->dwOpenFlags & CALLBACK_TYPEMASK)) {
         DRIVERCALLBACK(cl->dwCallback, (UINT)(cl->dwOpenFlags >> 16),
                        cl->hWave, msg, cl->dwInstance, p1, 0UL);
@@ -510,10 +570,71 @@ static WORD pump_client_collect(drv_client_t *cl, BYTE from_timer,
     return n_done;
 }
 
+/* Drain live RX capture audio from viosnd9.vxd into queued WaveIn WAVEHDRs.
+ * Must be called with g_in_timer == 1; caller MUST clear g_in_timer = 0 BEFORE
+ * firing WIM_DATA so re-entrant waveInAddBuffer() succeeds! */
+static WORD pump_in_collect(WAVEHDR16 FAR * FAR *done_hdrs, WORD max_done) {
+    WORD n_done = 0u;
+    if (!g_in_cl.in_use || !g_vxd_api || !g_vxd_ready) return 0u;
+    if (g_in_cl.q_count == 0u) {
+        /* Still harvest/repost VirtIO RX descriptors into VxD ring while running */
+        if (g_in_cl.running) {
+            viosnd_pm_call(g_vxd_api, VIOSND_API_IN_READ, 0u, 0u, 0u, 0u);
+        }
+        return 0u;
+    }
+    while (g_in_cl.q_count > 0u && n_done < max_done) {
+        pending_in_hdr_t *ph = &g_in_cl.q[g_in_cl.q_head];
+        WORD made_progress = 0u;
+        while (ph->filled < ph->total) {
+            DWORD left = ph->total - ph->filled;
+            WORD chunk = (left > 8192UL) ? 8192u : (WORD)left;
+            DWORD dst_lin = ph->lin_base + ph->filled;
+            DWORD res = viosnd_pm_call(g_vxd_api, VIOSND_API_IN_READ,
+                                       0u,
+                                       (WORD)(dst_lin >> 16),
+                                       (WORD)(dst_lin & 0xFFFFu),
+                                       chunk);
+            WORD got = (WORD)(res & 0xFFFFu);
+            if (got == 0u) break;
+            ph->filled += (DWORD)got;
+            if (ph->lpHdr) ph->lpHdr->dwBytesRecorded = ph->filled;
+            made_progress = 1u;
+            if (got < chunk) break;
+        }
+        if (ph->filled >= ph->total) {
+            WAVEHDR16 FAR *hdr = ph->lpHdr;
+            DWORD glin = ph->is_global ? ph->lin_base : 0UL;
+            WORD  lpgs = ph->is_global ? ph->lock_pages : 0u;
+            ph->is_global  = 0;
+            ph->lock_pages = 0;
+            ph->lpHdr      = 0;
+            g_in_cl.q_head = (WORD)((g_in_cl.q_head + 1u) % MAX_PENDING_HDRS);
+            g_in_cl.q_count--;
+            if (glin && lpgs) {
+                viosnd_pm_call(g_vxd_api, VIOSND_API_DEFER_UNLOCK,
+                               VIOSND9_IN_OWNER_SLOT,
+                               (WORD)(glin >> 16), (WORD)(glin & 0xFFFFu), lpgs);
+            }
+            if (hdr) {
+                hdr->dwFlags &= ~WHDR_INQUEUE;
+                hdr->dwFlags |= WHDR_DONE;
+                done_hdrs[n_done++] = hdr;
+            }
+        } else {
+            (void)made_progress;
+            break;
+        }
+    }
+    return n_done;
+}
+
 void LOADDS FAR PASCAL viosnd_timer_cb(UINT uID, UINT uMsg, DWORD dwUser, DWORD dw1, DWORD dw2) {
     WORD i, k;
     WAVEHDR16 FAR *done_hdrs[VIOSND9_MAX_CLIENTS][8];
     WORD done_cnt[VIOSND9_MAX_CLIENTS];
+    WAVEHDR16 FAR *in_done_hdrs[8];
+    WORD in_done_cnt = 0u;
     (void)uID; (void)uMsg; (void)dwUser; (void)dw1; (void)dw2;
     if (!g_vxd_api || !g_vxd_ready) return;
     if (!drv_try_lock(&g_in_timer)) return;
@@ -523,13 +644,21 @@ void LOADDS FAR PASCAL viosnd_timer_cb(UINT uID, UINT uMsg, DWORD dwUser, DWORD 
             done_cnt[i] = pump_client_collect(&g_clients[i], 1, done_hdrs[i], 8u);
         }
     }
-    /* Release timer lock BEFORE firing WOM_DONE so re-entrant waveOutWrite succeeds! */
+    if (g_in_cl.in_use && g_in_cl.running) {
+        in_done_cnt = pump_in_collect(in_done_hdrs, 8u);
+    }
+    /* Release timer lock BEFORE firing WOM_DONE/WIM_DATA so re-entrant calls succeed! */
     g_in_timer = 0;
     for (i = 0; i < VIOSND9_MAX_CLIENTS; i++) {
         if (done_cnt[i] > 0u && g_clients[i].in_use) {
             for (k = 0; k < done_cnt[i]; k++) {
                 notify_client(&g_clients[i], WOM_DONE, (DWORD)done_hdrs[i][k]);
             }
+        }
+    }
+    if (in_done_cnt > 0u && g_in_cl.in_use) {
+        for (k = 0; k < in_done_cnt; k++) {
+            notify_in_client(&g_in_cl, WIM_DATA, (DWORD)in_done_hdrs[k]);
         }
     }
 }
@@ -542,7 +671,7 @@ static void start_timer_if_needed(void) {
 }
 
 static void stop_timer_if_idle(void) {
-    if (g_open_count == 0 && g_timer_id) {
+    if (g_open_count == 0 && g_in_open == 0 && g_timer_id) {
         TIMEKILLEVENT(g_timer_id);
         TIMEENDPERIOD(5u);
         g_timer_id = 0;
@@ -643,7 +772,7 @@ static void stop_mix_timer_if_idle(void) {
 }
 
 /* ============================================================================
- * Exported Win16 MMSYSTEM Entry Points: WEP, DriverProc, wodMessage, mxdMessage
+ * Exported Win16 MMSYSTEM Entry Points: WEP, DriverProc, wodMessage, mxdMessage, widMessage
  * ============================================================================ */
 WORD LOADDS FAR PASCAL WEP(WORD nParam) {
     (void)nParam;
@@ -1402,6 +1531,315 @@ DWORD LOADDS FAR PASCAL mxdMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWOR
                        (WORD)((dev_id & 0xFFu) | ((WORD)mcd->dwControlID << 8)),
                        vl, vr, 0u);
         notify_mixer_ctrl(dev_id, mcd->dwControlID);
+        return MMSYSERR_NOERROR;
+    }
+
+    default:
+        return MMSYSERR_NOTSUPPORTED;
+    }
+}
+
+/* ============================================================================
+ * Win16 WaveIn Capture API (widMessage) - VirtIO-Sound 1.2 Host Microphone
+ * ============================================================================ */
+static WORD get_wavein_dev_count(void) {
+    DWORD res;
+    init_vxd_link();
+    if (!g_vxd_ready) return 0u;
+    res = viosnd_pm_call(g_vxd_api, VIOSND_API_IN_CAPS, 0, 0, 0, 0);
+    return ((WORD)(res & 0xFFFFu)) ? 1u : 0u;
+}
+
+static wavein_client_t *get_in_client(DWORD dwUser) {
+    if (dwUser != 1UL || !g_in_cl.in_use) return 0;
+    return &g_in_cl;
+}
+
+DWORD LOADDS FAR PASCAL widMessage(UINT uDeviceID, UINT uMsg, DWORD dwUser, DWORD dwParam1, DWORD dwParam2) {
+    wavein_client_t *cl;
+
+    switch (uMsg) {
+    case WIDM_INIT:
+        init_vxd_link();
+        return MMSYSERR_NOERROR;
+
+    case WIDM_GETNUMDEVS:
+        return (DWORD)get_wavein_dev_count();
+
+    case WIDM_GETDEVCAPS: {
+        WAVEINCAPS16 caps;
+        WORD i, copy_sz;
+        LPBYTE dst = (LPBYTE)dwParam1;
+        LPBYTE src = (LPBYTE)&caps;
+        if (uDeviceID >= get_wavein_dev_count() || !dst) return MMSYSERR_BADDEVICEID;
+        for (i = 0; i < sizeof(caps); i++) src[i] = 0;
+        caps.wMid           = 1u;
+        caps.wPid           = 0x1059u;
+        caps.vDriverVersion = 0x0200u;
+        str_copy_far((char FAR *)caps.szPname, "VirtIO-Sound 1.0 Microphone", 32u);
+        caps.dwFormats      = ALL_PCM_FORMATS;
+        caps.wChannels      = 2u;
+        copy_sz = (dwParam2 < sizeof(caps)) ? (WORD)dwParam2 : (WORD)sizeof(caps);
+        for (i = 0; i < copy_sz; i++) dst[i] = src[i];
+        return MMSYSERR_NOERROR;
+    }
+
+    case WIDM_OPEN: {
+        WAVEOPENDESC16 FAR *desc = (WAVEOPENDESC16 FAR *)dwParam1;
+        PCMWAVEFORMAT16 FAR *wf;
+        DWORD res;
+        WORD had_lock;
+        if (uDeviceID >= get_wavein_dev_count()) return MMSYSERR_BADDEVICEID;
+        if (!g_vxd_ready) return MMSYSERR_ERROR;
+        if (!desc || !desc->lpFormat) return MMSYSERR_INVALPARAM;
+
+        wf = desc->lpFormat;
+        if (wf->wFormatTag != WAVE_FORMAT_PCM ||
+            (wf->nChannels != 1u && wf->nChannels != 2u) ||
+            (wf->wBitsPerSample != 8u && wf->wBitsPerSample != 16u) ||
+            wf->nSamplesPerSec < 4000UL || wf->nSamplesPerSec > 48000UL) {
+            return WAVERR_BADFORMAT;
+        }
+        if (dwParam2 & WAVE_FORMAT_QUERY) {
+            return MMSYSERR_NOERROR;
+        }
+        if (!dwUser) return MMSYSERR_INVALPARAM;
+        if (g_in_cl.in_use) return MMSYSERR_ALLOCATED;
+
+        res = viosnd_pm_call(g_vxd_api, VIOSND_API_IN_OPEN,
+                             (WORD)wf->nSamplesPerSec, wf->nChannels, wf->wBitsPerSample, 0u);
+        if ((WORD)(res & 0xFFFFu) != 0u) return MMSYSERR_ALLOCATED;
+
+        had_lock = drv_try_lock(&g_in_timer);
+        g_in_cl.running     = 0;
+        g_in_cl.hWave       = desc->hWave;
+        g_in_cl.dwCallback  = desc->dwCallback;
+        g_in_cl.dwInstance  = desc->dwInstance;
+        g_in_cl.dwOpenFlags = dwParam2;
+        g_in_cl.sample_rate = (WORD)wf->nSamplesPerSec;
+        g_in_cl.frame_bytes = (WORD)(wf->nChannels * (wf->wBitsPerSample >> 3));
+        g_in_cl.q_head      = 0;
+        g_in_cl.q_tail      = 0;
+        g_in_cl.q_count     = 0;
+        g_in_cl.in_use      = 1;
+        if (had_lock) g_in_timer = 0;
+
+        *(LPDWORD)dwUser = 1UL;
+        g_in_open = 1u;
+        start_timer_if_needed();
+        notify_in_client(&g_in_cl, WIM_OPEN, 0UL);
+        return MMSYSERR_NOERROR;
+    }
+
+    case WIDM_CLOSE: {
+        WORD had_lock;
+        cl = get_in_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        had_lock = drv_try_lock(&g_in_timer);
+        if (cl->q_count > 0u) {
+            if (had_lock) g_in_timer = 0;
+            return WAVERR_STILLPLAYING;
+        }
+        cl->running = 0;
+        cl->in_use  = 0;
+        if (had_lock) g_in_timer = 0;
+        if (g_vxd_api && g_vxd_ready) {
+            viosnd_pm_call(g_vxd_api, VIOSND_API_IN_CLOSE, 0u, 0u, 0u, 0u);
+        }
+        g_in_open = 0u;
+        stop_timer_if_idle();
+        notify_in_client(cl, WIM_CLOSE, 0UL);
+        return MMSYSERR_NOERROR;
+    }
+
+    case WIDM_PREPARE:
+    case WIDM_UNPREPARE:
+        return MMSYSERR_NOTSUPPORTED; /* Let MMSYSTEM lock/unlock pages automatically */
+
+    case WIDM_ADDBUFFER: {
+        WAVEHDR16 FAR *hdr = (WAVEHDR16 FAR *)dwParam1;
+        pending_in_hdr_t *ph;
+        DWORD sel_base = 0UL, user_lin = 0UL, glin = 0UL, span;
+        WORD sel, off, npages = 0u, had_lock;
+        cl = get_in_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        if (!hdr) return MMSYSERR_INVALPARAM;
+        if (!g_vxd_api || !g_vxd_ready) return MMSYSERR_ERROR;
+
+        if (hdr->dwBufferLength == 0UL) {
+            hdr->dwBytesRecorded = 0UL;
+            hdr->dwFlags &= ~WHDR_INQUEUE;
+            hdr->dwFlags |= WHDR_DONE;
+            notify_in_client(cl, WIM_DATA, (DWORD)hdr);
+            return MMSYSERR_NOERROR;
+        }
+
+        sel = (WORD)((DWORD)hdr->lpData >> 16);
+        off = (WORD)((DWORD)hdr->lpData & 0xFFFFu);
+        if (sel == 0u) return MMSYSERR_INVALPARAM;
+        sel_base = GETSELECTORBASE(sel);
+        if (sel_base == 0UL) return MMSYSERR_INVALPARAM;
+        user_lin = sel_base + (DWORD)off;
+        if (user_lin < 0x10000UL || (user_lin + hdr->dwBufferLength) < user_lin) {
+            return MMSYSERR_INVALPARAM;
+        }
+
+        span = (user_lin & 0xFFFu) + hdr->dwBufferLength + 0xFFFu;
+        npages = (WORD)(span >> 12);
+        glin = viosnd_pm_call(g_vxd_api, VIOSND_API_LOCK_BUF,
+                              VIOSND9_IN_OWNER_SLOT,
+                              (WORD)(user_lin >> 16),
+                              (WORD)(user_lin & 0xFFFFu),
+                              npages);
+        if (!glin) return MMSYSERR_NOMEM;
+
+        had_lock = drv_try_lock(&g_in_timer);
+        if (cl->q_count >= MAX_PENDING_HDRS) {
+            if (had_lock) g_in_timer = 0;
+            viosnd_pm_call(g_vxd_api, VIOSND_API_DEFER_UNLOCK,
+                           VIOSND9_IN_OWNER_SLOT,
+                           (WORD)(glin >> 16), (WORD)(glin & 0xFFFFu), npages);
+            return MMSYSERR_NOMEM;
+        }
+
+        ph = &cl->q[cl->q_tail];
+        ph->lpHdr      = hdr;
+        ph->lin_base   = glin;
+        ph->filled     = 0UL;
+        ph->total      = hdr->dwBufferLength;
+        ph->lock_pages = npages;
+        ph->is_global  = 1u;
+
+        hdr->dwBytesRecorded = 0UL;
+        hdr->dwFlags &= ~WHDR_DONE;
+        hdr->dwFlags |= WHDR_INQUEUE;
+
+        cl->q_tail = (WORD)((cl->q_tail + 1u) % MAX_PENDING_HDRS);
+        cl->q_count++;
+
+        if (had_lock) {
+            WAVEHDR16 FAR *done_hdrs[8];
+            WORD n_done = 0u, k;
+            if (cl->running) {
+                n_done = pump_in_collect(done_hdrs, 8u);
+            }
+            g_in_timer = 0;
+            for (k = 0; k < n_done; k++) {
+                notify_in_client(cl, WIM_DATA, (DWORD)done_hdrs[k]);
+            }
+        }
+        return MMSYSERR_NOERROR;
+    }
+
+    case WIDM_START: {
+        DWORD res;
+        WORD had_lock;
+        cl = get_in_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        if (!g_vxd_api || !g_vxd_ready) return MMSYSERR_ERROR;
+        if (cl->running) return MMSYSERR_NOERROR;
+        res = viosnd_pm_call(g_vxd_api, VIOSND_API_IN_START, 0u, 0u, 0u, 0u);
+        if ((WORD)(res & 0xFFFFu) != 0u) return MMSYSERR_ERROR;
+        had_lock = drv_try_lock(&g_in_timer);
+        cl->running = 1u;
+        if (had_lock) g_in_timer = 0;
+        return MMSYSERR_NOERROR;
+    }
+
+    case WIDM_STOP: {
+        WAVEHDR16 FAR *done_hdrs[16];
+        WORD n_done = 0u, k, had_lock;
+        cl = get_in_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        if (!cl->running) return MMSYSERR_NOERROR;
+        had_lock = drv_try_lock(&g_in_timer);
+        if (g_vxd_api && g_vxd_ready) {
+            viosnd_pm_call(g_vxd_api, VIOSND_API_IN_STOP, 0u, 0u, 0u, 0u);
+        }
+        cl->running = 0u;
+        n_done = pump_in_collect(done_hdrs, 15u);
+        /* Per Win32/Win16 waveInStop spec: return partially-filled current buffer */
+        if (cl->q_count > 0u && cl->q[cl->q_head].filled > 0UL && n_done < 16u) {
+            pending_in_hdr_t *ph = &cl->q[cl->q_head];
+            WAVEHDR16 FAR *hdr = ph->lpHdr;
+            DWORD glin = ph->is_global ? ph->lin_base : 0UL;
+            WORD  lpgs = ph->is_global ? ph->lock_pages : 0u;
+            ph->is_global  = 0;
+            ph->lock_pages = 0;
+            ph->lpHdr      = 0;
+            cl->q_head = (WORD)((cl->q_head + 1u) % MAX_PENDING_HDRS);
+            cl->q_count--;
+            if (glin && lpgs) {
+                viosnd_pm_call(g_vxd_api, VIOSND_API_DEFER_UNLOCK,
+                               VIOSND9_IN_OWNER_SLOT,
+                               (WORD)(glin >> 16), (WORD)(glin & 0xFFFFu), lpgs);
+            }
+            if (hdr) {
+                hdr->dwFlags &= ~WHDR_INQUEUE;
+                hdr->dwFlags |= WHDR_DONE;
+                done_hdrs[n_done++] = hdr;
+            }
+        }
+        if (had_lock) g_in_timer = 0;
+        for (k = 0; k < n_done; k++) {
+            notify_in_client(cl, WIM_DATA, (DWORD)done_hdrs[k]);
+        }
+        return MMSYSERR_NOERROR;
+    }
+
+    case WIDM_RESET: {
+        WAVEHDR16 FAR *done_hdrs[MAX_PENDING_HDRS];
+        WORD n_done = 0u, k, had_lock;
+        cl = get_in_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        had_lock = drv_try_lock(&g_in_timer);
+        cl->running = 0u;
+        while (cl->q_count > 0u && n_done < MAX_PENDING_HDRS) {
+            pending_in_hdr_t *ph = &cl->q[cl->q_head];
+            WAVEHDR16 FAR *hdr = ph->lpHdr;
+            ph->is_global  = 0;
+            ph->lock_pages = 0;
+            ph->lpHdr      = 0;
+            cl->q_head = (WORD)((cl->q_head + 1u) % MAX_PENDING_HDRS);
+            cl->q_count--;
+            if (hdr) {
+                hdr->dwFlags &= ~WHDR_INQUEUE;
+                hdr->dwFlags |= WHDR_DONE;
+                done_hdrs[n_done++] = hdr;
+            }
+        }
+        cl->q_head  = 0;
+        cl->q_tail  = 0;
+        cl->q_count = 0;
+        if (g_vxd_api && g_vxd_ready) {
+            viosnd_pm_call(g_vxd_api, VIOSND_API_IN_RESET, 0u, 0u, 0u, 0u);
+        }
+        if (had_lock) g_in_timer = 0;
+        for (k = 0; k < n_done; k++) {
+            notify_in_client(cl, WIM_DATA, (DWORD)done_hdrs[k]);
+        }
+        return MMSYSERR_NOERROR;
+    }
+
+    case WIDM_GETPOS: {
+        MMTIME16 FAR *mmt = (MMTIME16 FAR *)dwParam1;
+        DWORD recorded = 0UL;
+        cl = get_in_client(dwUser);
+        if (!cl) return MMSYSERR_INVALHANDLE;
+        if (!mmt) return MMSYSERR_INVALPARAM;
+        if (!g_vxd_api || !g_vxd_ready) return MMSYSERR_ERROR;
+        recorded = viosnd_pm_call(g_vxd_api, VIOSND_API_IN_GETPOS, 0u, 0u, 0u, 0u);
+        if (mmt->wType == TIME_SAMPLES && cl->frame_bytes) {
+            mmt->u.sample = u32_div(recorded, (DWORD)cl->frame_bytes);
+        } else if (mmt->wType == TIME_MS && cl->frame_bytes && cl->sample_rate) {
+            DWORD samples = u32_div(recorded, (DWORD)cl->frame_bytes);
+            DWORD secs    = u32_div(samples, (DWORD)cl->sample_rate);
+            DWORD rem     = samples - u32_mul(secs, (DWORD)cl->sample_rate);
+            mmt->u.ms     = u32_mul(secs, 1000UL) + u32_div(u32_mul(rem, 1000UL), (DWORD)cl->sample_rate);
+        } else {
+            mmt->wType = TIME_BYTES;
+            mmt->u.cb  = recorded;
+        }
         return MMSYSERR_NOERROR;
     }
 

@@ -3125,6 +3125,10 @@ class PortalTrayDaemon:
         self._last_wall = time.time()
         self._last_mono = time.monotonic()
 
+        # Global Media Key OSD toast state (#52)
+        self._media_key_lock = threading.Lock()
+        self._media_toast_nid = 900001
+
     # -------------------------------------------------------------------------
     # Wire TX Helpers
     # -------------------------------------------------------------------------
@@ -3465,6 +3469,139 @@ class PortalTrayDaemon:
             err = res.get("error") or (out or "").strip() or f"rc={rc}"
             sys.stderr.write(f"[portal-trayd] Host clock update failed ({iso}): {err}\n")
             sys.stderr.flush()
+
+    # -------------------------------------------------------------------------
+    # Global Host Media Keys -> PipeWire Volume/Mute + MPRIS Playback (#52)
+    # -------------------------------------------------------------------------
+    def _mpris_list_players(self) -> list[str]:
+        if not self.dbus_conn:
+            return []
+        err = c_void_p(None)
+        res = GIO.g_dbus_connection_call_sync(
+            self.dbus_conn, b"org.freedesktop.DBus", b"/org/freedesktop/DBus",
+            b"org.freedesktop.DBus", b"ListNames", None, None, 0, 600, None, ctypes.byref(err),
+        )
+        if err.value:
+            GLIB.g_error_free(err)
+            return []
+        if not res:
+            return []
+        players: list[str] = []
+        try:
+            v0 = GLIB.g_variant_get_child_value(res, 0)
+            n = GLIB.g_variant_n_children(v0)
+            for i in range(n):
+                c = GLIB.g_variant_get_child_value(v0, i)
+                nm = gv_str(c)
+                GLIB.g_variant_unref(c)
+                if nm.startswith("org.mpris.MediaPlayer2."):
+                    players.append(nm)
+            GLIB.g_variant_unref(v0)
+        finally:
+            GLIB.g_variant_unref(res)
+        return players
+
+    def _mpris_get_prop(self, bus_name: str, iface: str, prop: str):
+        v = self._dbus_get_prop(bus_name, "/org/mpris/MediaPlayer2", iface, prop)
+        return v
+
+    def _mpris_dispatch(self, action: str) -> tuple[bool, str, str]:
+        method_map = {
+            "play":  ("PlayPause", "Play / Pause"),
+            "pause": ("Pause",     "Paused"),
+            "stop":  ("Stop",      "Stopped"),
+            "next":  ("Next",      "Next Track"),
+            "prev":  ("Previous",  "Previous Track"),
+        }
+        if action not in method_map or not self.dbus_conn:
+            return False, "", ""
+        method, label = method_map[action]
+        players = self._mpris_list_players()
+        if not players:
+            return False, "Media Keys", "No active Linux media player (MPRIS)"
+
+        # Prefer a player whose PlaybackStatus == "Playing"
+        chosen = players[0]
+        for pl in players:
+            vp = self._mpris_get_prop(pl, "org.mpris.MediaPlayer2.Player", "PlaybackStatus")
+            st = ""
+            if vp:
+                st = gv_str(vp)
+                GLIB.g_variant_unref(vp)
+            if st == "Playing":
+                chosen = pl
+                break
+
+        err = c_void_p(None)
+        res = GIO.g_dbus_connection_call_sync(
+            self.dbus_conn, chosen.encode("utf-8"), b"/org/mpris/MediaPlayer2",
+            b"org.mpris.MediaPlayer2.Player", method.encode("utf-8"),
+            None, None, 0, 800, None, ctypes.byref(err),
+        )
+        if err.value:
+            GLIB.g_error_free(err)
+            return False, "Media Keys", f"Player {chosen.split('.')[-1]} did not respond"
+        if res:
+            GLIB.g_variant_unref(res)
+
+        ident = chosen.split(".")[-1].capitalize()
+        vi = self._mpris_get_prop(chosen, "org.mpris.MediaPlayer2", "Identity")
+        if vi:
+            s_id = gv_str(vi).strip()
+            GLIB.g_variant_unref(vi)
+            if s_id:
+                ident = s_id
+        return True, ident, label
+
+    @staticmethod
+    def _wpctl_read_vol(target: str) -> tuple[int, bool]:
+        rc, out = run_cmd(["wpctl", "get-volume", target], timeout=1.5)
+        if rc != 0:
+            return 0, False
+        m = re.search(r"Volume:\s*([0-9.]+)", out)
+        pct = int(round(float(m.group(1)) * 100.0)) if m else 0
+        muted = "[MUTED]" in out.upper()
+        return max(0, min(150, pct)), muted
+
+    def handle_media_key(self, action: str) -> None:
+        with self._media_key_lock:
+            title = ""
+            body = ""
+            ico = None
+            if action in ("vol_up", "vol_down", "mute"):
+                if action == "vol_up":
+                    run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], timeout=1.5)
+                    run_cmd(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"], timeout=1.5)
+                elif action == "vol_down":
+                    run_cmd(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"], timeout=1.5)
+                else:
+                    run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], timeout=1.5)
+                pct, muted = self._wpctl_read_vol("@DEFAULT_AUDIO_SINK@")
+                title = "Volume Muted" if muted else f"Volume: {pct}%"
+                bars = "#" * (min(100, pct) // 10) + "-" * (10 - (min(100, pct) // 10))
+                body = f"[{bars}] {'Muted' if muted else f'{pct}%'} (Synced with Win98 Mixer)"
+                ico = self.renderer.render_svg(svg_audio_switcher_icon(muted), 32)
+            elif action == "mic_mute":
+                run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], timeout=1.5)
+                pct, muted = self._wpctl_read_vol("@DEFAULT_AUDIO_SOURCE@")
+                title = "Microphone Muted" if muted else f"Microphone Active ({pct}%)"
+                body = "Host default microphone input"
+                ico = self.renderer.render_svg(svg_audio_switcher_icon(muted), 32)
+            elif action in ("play", "pause", "stop", "next", "prev"):
+                ok, player, lbl = self._mpris_dispatch(action)
+                if not ok and not player:
+                    return
+                title = f"{player}: {lbl}" if ok else player
+                body = "MPRIS Media Control" if ok else lbl
+                ico = self.renderer.render_svg(svg_audio_switcher_icon(False), 32)
+            else:
+                return
+
+            # Suppress popup toast over exclusive fullscreen 3D games (same as PrintScreen!)
+            fg = self.query_win98_fg_rect(0.15)
+            if not (fg and fg.get("is_fullscreen")):
+                self.send_notify("Audio / Media", title, body, bgra32=ico,
+                                 timeout_ms=2000, nid=self._media_toast_nid)
 
     def send_deb_info(self, session_id: int, info: dict) -> bool:
         folders = list(info.get("folders") or [])[:TDEB_MAX_SM_FOLDERS]
@@ -5193,6 +5330,13 @@ class PortalTrayDaemon:
                             c.sendall(b"OK\n")
                         else:
                             c.sendall(b"ERR not_found\n")
+                    elif line.startswith("MEDIA_KEY "):
+                        act = line[10:].strip().lower()
+                        if act in ("vol_up", "vol_down", "mute", "mic_mute", "play", "pause", "stop", "next", "prev"):
+                            threading.Thread(target=self.handle_media_key, args=(act,), daemon=True).start()
+                            c.sendall(b"OK\n")
+                        else:
+                            c.sendall(b"ERR bad_key\n")
                     elif line == "SHUTDOWN":
                         with self.conn_lock:
                             has_cli = bool(self.client_sock)

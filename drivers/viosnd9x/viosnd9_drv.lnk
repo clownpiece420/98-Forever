@@ -4,7 +4,7 @@ option quiet
 option map=viosnd9_drv.map
 option nodefaultlibs
 option modname='VIOSND9'
-option description 'Win98SE Native VirtIO-Sound 1.0 WaveOut Driver'
+option description 'Win98SE Native VirtIO-Sound 1.0 WaveOut/WaveIn/Mixer Driver'
 option heapsize=1024
 option stack=0
 option start=LIBENTRY
@@ -25,8 +25,9 @@ import TIMEKILLEVENT    MMSYSTEM.603
 import TIMEBEGINPERIOD  MMSYSTEM.605
 import TIMEENDPERIOD    MMSYSTEM.606
 
-# Standard Win98 MMSYSTEM WaveOut + Mixer Driver exports
+# Standard Win98 MMSYSTEM WaveOut + Mixer + WaveIn Driver exports
 export WEP.1
 export DRIVERPROC.2
 export WODMESSAGE.3
 export MXDMESSAGE.4
+export WIDMESSAGE.5
