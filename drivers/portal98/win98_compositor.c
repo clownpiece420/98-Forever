@@ -687,6 +687,7 @@ typedef struct compositor {
     bool            quit;
     bool            shutting_down;        /* Main Thread teardown guard: blocks rel_active/grab/warp/cursor side effects */
     bool            in_swap;              /* True while Render Thread sleeps inside eglSwapBuffers(1) (Guarded by c->lock) */
+    bool            in_late_latch;        /* True while Render Thread sleeps in Phase B sawtooth late-latch (Guarded by c->lock) */
     bool            in_swap_shadow_safe;  /* True when active_w98_tex is win98_shadow_tex && win98_shadow_valid (Guarded by c->lock) */
     bool            in_w98_snapshot;      /* True ONLY while Render Thread snapshots win98_tex -> win98_shadow_tex (Guarded by c->lock) */
     bool            win98_shadow_ready;   /* Mirrored win98_shadow_valid && win98_is_dmabuf (Guarded by c->lock) */
@@ -800,6 +801,8 @@ typedef struct compositor {
     uint64_t    vblank_period_us;
     bool        vblank_ready;
     bool        vblank_synced;
+    bool        vblank_logged_present_mode;
+    uint8_t     vblank_last_present_mode;
     uint64_t    lat_sum_us;
     uint64_t    lat_max_us;
     uint64_t    lat_samples;
@@ -1947,7 +1950,18 @@ static bool vblank_wait_msc_rt(compositor_t *c, uint64_t target_msc, uint64_t di
                 uint32_t ev_ser = 0;
                 memcpy(&evtype, raw + 8, sizeof(evtype));
                 memcpy(&ev_ser, raw + 20, sizeof(ev_ser));
-                if (evtype == 1u && kind == 1u /* XCB_PRESENT_COMPLETE_KIND_NOTIFY_MSC */ &&
+                if (evtype == 1u && kind == 0u /* XCB_PRESENT_COMPLETE_KIND_PIXMAP */) {
+                    uint8_t pmode = raw[11];
+                    if (!c->vblank_logged_present_mode || pmode != c->vblank_last_present_mode) {
+                        const char *mstr = (pmode == 1u) ? "FLIP (KMS direct pageflip)" :
+                                           (pmode == 0u) ? "COPY" :
+                                           (pmode == 2u) ? "SKIP" :
+                                           (pmode == 3u) ? "SUBOPTIMAL_COPY" : "UNKNOWN";
+                        fprintf(stderr, "[win98-compositor] XPresent mode -> %s (mode=%u)\n", mstr, (unsigned)pmode);
+                        c->vblank_last_present_mode   = pmode;
+                        c->vblank_logged_present_mode = true;
+                    }
+                } else if (evtype == 1u && kind == 1u /* XCB_PRESENT_COMPLETE_KIND_NOTIFY_MSC */ &&
                     ev_ser == ser) {
                     uint64_t ust = 0, msc = 0;
                     memcpy(&ust, raw + 24, sizeof(ust));
@@ -1968,6 +1982,36 @@ static bool vblank_wait_msc_rt(compositor_t *c, uint64_t target_msc, uint64_t di
         int pr = poll(&pfd, 1, rem_ms);
         if (pr <= 0 && errno != EINTR) {
             return false;
+        }
+    }
+}
+
+static void vblank_record_sample_rt(compositor_t *c, uint64_t msc, uint64_t ust,
+                                    uint64_t vb_now, bool waited_for_vblank) {
+    if (ust == 0ULL) return;
+    /* Linux DRM drm_crtc_vblank_count_and_time() reports CLOCK_MONOTONIC us.
+     * Verify clock-domain match before anchoring directly to hardware ust
+     * (allowing up to 5 ms forward scanline-prediction slack). */
+    bool ust_is_mono = (vb_now >= ust && (vb_now - ust) < 250000ULL) ||
+                       (ust > vb_now && (ust - vb_now) < 5000ULL);
+    if (c->vblank_synced && msc > c->vblank_last_msc && ust > c->vblank_last_ust) {
+        uint64_t dmsc = msc - c->vblank_last_msc;
+        if (dmsc <= 8ULL) {
+            uint64_t d = (ust - c->vblank_last_ust) / dmsc;
+            if (d >= 2500ULL && d <= 33333ULL) {
+                c->vblank_period_us = (c->vblank_period_us * 3ULL + d) / 4ULL;
+            }
+        }
+    }
+    if (!c->vblank_synced || msc >= c->vblank_last_msc) {
+        c->vblank_last_msc = msc;
+        c->vblank_last_ust = ust;
+        if (ust_is_mono) {
+            c->vblank_last_us = ust;
+            c->vblank_synced  = true;
+        } else if (waited_for_vblank) {
+            c->vblank_last_us = vb_now;
+            c->vblank_synced  = true;
         }
     }
 }
@@ -2017,11 +2061,9 @@ static void vblank_init_rt(compositor_t *c) {
     c->vblank_ready = true;
     uint64_t msc = 0, ust = 0;
     if (vblank_wait_msc_rt(c, 0ULL, 0ULL, &msc, &ust, 40) && ust > 0ULL) {
-        c->vblank_last_msc = msc;
-        c->vblank_last_ust = ust;
-        c->vblank_last_us  = now_us();
-        fprintf(stderr, "[win98-compositor] XPresent hardware VBlank sync READY (msc=%llu, redzone=%u us)\n",
-                (unsigned long long)msc, (unsigned)c->redzone_us);
+        vblank_record_sample_rt(c, msc, ust, now_us(), false);
+        fprintf(stderr, "[win98-compositor] XPresent hardware VBlank sync READY (msc=%llu, redzone=%u us, mono_ust=%d)\n",
+                (unsigned long long)msc, (unsigned)c->redzone_us, (int)c->vblank_synced);
     } else {
         c->vblank_ready = false;
         g_xcb.disconnect(c->vblank_xcb);
@@ -3121,47 +3163,108 @@ static void *render_thread_fn(void *arg) {
         }
 
         /* Phase B: Gamescope-style Adaptive Sawtooth Late-Latch Pacing.
-         * Strictly gated on c->vblank_synced (a true hardware VBlank timestamp anchor!).
-         * On NVIDIA X11 EGL (where XPresent is disabled -> vblank_synced=false), sleeping
-         * off unanchored last_swap_done_us misses NVIDIA's Direct-Flip commit deadline and
-         * locks to 29.9 FPS; Direct Flip + Option "NoFlip" "false" + __GL_MaxFramesAllowed=1
-         * + eglSwapInterval(1) already paces at locked 60 FPS with 1-frame queue depth! */
-        if (c->render_dirty && c->late_latch_enabled && c->vblank_synced && !c->dump_native_req &&
-            !c->shot_req_mode && !(c->allow_tearing && c->low_latency_present) && c->vblank_last_us != 0ULL) {
-            uint64_t period_us = (c->vblank_ready && c->vblank_period_us >= 2500ULL)
+         * Strictly gated on c->vblank_ready + exact hardware VBlank CLOCK_MONOTONIC anchor!
+         * On NVIDIA X11 EGL (where XPresent is disabled -> vblank_ready=false), Direct Flip +
+         * Option "NoFlip" "false" + __GL_MaxFramesAllowed=1 + eglSwapInterval(1) already paces
+         * at locked 60 FPS with 1-frame queue depth. On AMD/Intel (Mesa DRI3), anchoring to true
+         * hardware ust and waiting for pre_msc + 1 after swap gives identical 1-frame depth and
+         * ~3 ms cursor/frame latency! */
+        bool     did_late_latch = false;
+        uint64_t latch_base_msc = 0ULL;
+        if (c->render_dirty && c->late_latch_enabled && c->vblank_ready && !c->dump_native_req &&
+            !c->shot_req_mode && !(c->allow_tearing && c->low_latency_present)) {
+            uint64_t period_us = (c->vblank_period_us >= 2500ULL)
                                  ? c->vblank_period_us : c->monitor_period_us;
             if (period_us < 2500ULL || period_us > 50000ULL) period_us = 16667ULL;
-            uint64_t budget_us     = c->rolling_max_draw_us + (uint64_t)c->redzone_us + c->adaptive_miss_margin_us;
-            uint64_t active_thresh = period_us + (period_us / 4ULL);
-            uint64_t nowu          = now_us();
-            if (nowu >= c->vblank_last_us &&
-                (nowu - c->vblank_last_us) < active_thresh &&
-                period_us > 2000ULL &&
-                budget_us < (period_us - 2000ULL)) {
-                uint64_t target_wake = c->vblank_last_us + period_us - budget_us;
+            uint64_t nowu = now_us();
+            bool fresh_anchor = c->vblank_synced && c->vblank_last_us != 0ULL &&
+                                ((nowu >= c->vblank_last_us && (nowu - c->vblank_last_us) < period_us) ||
+                                 (c->vblank_last_us > nowu && (c->vblank_last_us - nowu) < 5000ULL));
+            if (!fresh_anchor) {
+                /* Refresh exact hardware VBlank phase after idle or missed boundary (~40 us) */
+                pthread_mutex_unlock(&c->lock);
+                uint64_t q_msc = 0ULL, q_ust = 0ULL;
+                if (vblank_wait_msc_rt(c, 0ULL, 0ULL, &q_msc, &q_ust, 5)) {
+                    vblank_record_sample_rt(c, q_msc, q_ust, now_us(), false);
+                }
+                pthread_mutex_lock(&c->lock);
+                if (c->quit) break;
+                if (c->retired_dmabufs != NULL || c->pending_w98_disable ||
+                    c->pending_w98_dmabuf.valid || c->win98_update_pending ||
+                    c->win98_settle_pending ||
+                    (c->pixman_rgba && (c->pixman_full_dirty || c->pixman_rect_dirty))) {
+                    continue;
+                }
+                if (!c->render_dirty || c->dump_native_req || c->shot_req_mode ||
+                    (c->allow_tearing && c->low_latency_present)) {
+                    goto skip_late_latch;
+                }
+                period_us = (c->vblank_period_us >= 2500ULL) ? c->vblank_period_us : c->monitor_period_us;
+                if (period_us < 2500ULL || period_us > 50000ULL) period_us = 16667ULL;
+                nowu = now_us();
+                fresh_anchor = c->vblank_synced && c->vblank_last_us != 0ULL &&
+                               ((nowu >= c->vblank_last_us && (nowu - c->vblank_last_us) < period_us) ||
+                                (c->vblank_last_us > nowu && (c->vblank_last_us - nowu) < 5000ULL));
+            }
+            uint64_t budget_us = c->rolling_max_draw_us + (uint64_t)c->redzone_us + c->adaptive_miss_margin_us;
+            if (fresh_anchor && period_us > 2000ULL && (budget_us + 500ULL) < period_us) {
+                uint64_t next_vblank = c->vblank_last_us + period_us;
+                uint64_t target_wake = (next_vblank > budget_us) ? (next_vblank - budget_us) : 0ULL;
                 if (target_wake > nowu + 500ULL) {
-                    bool woke_for_immediate = false;
-                    while (!c->quit && !c->dump_native_req &&
-                           !(c->allow_tearing && c->low_latency_present)) {
+                    /* NEVER hold QEMU's UpdateDMABUF reply (renderer_blocked=1) across a late-latch sleep! */
+                    if (c->pending_update_inv != NULL && c->win98_is_dmabuf && c->win98_shadow_valid) {
+                        c->win98_update_done_seq    = c->win98_update_seq;
+                        c->win98_update_reply_ready = true;
+                        pthread_mutex_unlock(&c->lock);
+                        glFlush();
+                        {
+                            uint64_t one = 1;
+                            ssize_t wr = write(c->draw_done_efd, &one, sizeof(one));
+                            (void)wr;
+                        }
+                        pthread_mutex_lock(&c->lock);
+                        if (c->quit) break;
                         if (c->retired_dmabufs != NULL || c->pending_w98_disable ||
                             c->pending_w98_dmabuf.valid || c->win98_update_pending ||
                             c->win98_settle_pending ||
                             (c->pixman_rgba && (c->pixman_full_dirty || c->pixman_rect_dirty))) {
-                            woke_for_immediate = true;
-                            break;
+                            continue;
+                        }
+                        if (c->dump_native_req || c->shot_req_mode ||
+                            (c->allow_tearing && c->low_latency_present)) {
+                            goto skip_late_latch;
                         }
                         nowu = now_us();
-                        if (nowu >= target_wake) break;
-                        struct timespec ts;
-                        ts.tv_sec  = (time_t)(target_wake / 1000000ULL);
-                        ts.tv_nsec = (long)((target_wake % 1000000ULL) * 1000ULL);
-                        pthread_cond_timedwait(&c->cond, &c->lock, &ts);
                     }
-                    if (c->quit) break;
-                    if (woke_for_immediate) continue;
+                    if (target_wake > nowu + 500ULL) {
+                        bool woke_for_immediate = false;
+                        did_late_latch = true;
+                        latch_base_msc = c->vblank_last_msc;
+                        c->in_late_latch = true;
+                        while (!c->quit && !c->dump_native_req && !c->shot_req_mode &&
+                               !(c->allow_tearing && c->low_latency_present)) {
+                            if (c->retired_dmabufs != NULL || c->pending_w98_disable ||
+                                c->pending_w98_dmabuf.valid || c->win98_update_pending ||
+                                c->win98_settle_pending ||
+                                (c->pixman_rgba && (c->pixman_full_dirty || c->pixman_rect_dirty))) {
+                                woke_for_immediate = true;
+                                break;
+                            }
+                            nowu = now_us();
+                            if (nowu >= target_wake) break;
+                            struct timespec ts;
+                            ts.tv_sec  = (time_t)(target_wake / 1000000ULL);
+                            ts.tv_nsec = (long)((target_wake % 1000000ULL) * 1000ULL);
+                            pthread_cond_timedwait(&c->cond, &c->lock, &ts);
+                        }
+                        c->in_late_latch = false;
+                        if (c->quit) break;
+                        if (woke_for_immediate) continue;
+                    }
                 }
             }
         }
+skip_late_latch: ;
 
         /* Phase C: Snapshot active Stage-3 portal slots & composite present */
         bool do_draw = c->render_dirty;
@@ -4086,7 +4189,9 @@ static void *render_thread_fn(void *arg) {
             }
         }
 
-        /* 5. Present on physical monitor (Tear-free VSync + Direct Flip + __GL_MaxFramesAllowed=1) */
+        /* 5. Present on physical monitor (Tear-free VSync + Direct Flip + 1-frame max queue) */
+        uint64_t pre_msc = 0ULL, pre_ust = 0ULL;
+        bool have_pre_msc = false;
         {
             bool wake_before_swap = false;
             pthread_mutex_lock(&c->lock);
@@ -4112,8 +4217,39 @@ static void *render_thread_fn(void *arg) {
                 fprintf(stderr, "[win98-compositor] Present pacing -> %s (eglSwapInterval=%d)\n",
                         want_iv == 0 ? "LOW-LATENCY TEARING (opt-in)" : "LOW-QUEUE VSYNC TEAR-FREE", want_iv);
             }
+            /* On non-NVIDIA (Mesa DRI3 / AMD / Intel), sample exact pre-swap MSC so we can
+             * wait for pre_msc + 1 right after eglSwapBuffers(1): enforces 1-frame max queue
+             * depth (parity with NVIDIA __GL_MaxFramesAllowed=1) and anchors sawtooth late-latch
+             * to exact hardware CLOCK_MONOTONIC VBlank ust. */
+            if (cur_swap_iv == 1 && c->vblank_ready) {
+                have_pre_msc = vblank_wait_msc_rt(c, 0ULL, 0ULL, &pre_msc, &pre_ust, 5);
+                if (have_pre_msc && pre_ust > 0ULL) {
+                    vblank_record_sample_rt(c, pre_msc, pre_ust, now_us(), false);
+                }
+            }
         }
         eglSwapBuffers(c->egl_dpy, c->egl_surf);
+
+        /* Non-NVIDIA (Mesa DRI3 / AMD / Intel) 1-frame queue barrier & exact VBlank anchor:
+         * Mesa DRI3 eglSwapBuffers(1) submits PresentPixmap asynchronously into a 3-4 buffer
+         * swapchain and returns immediately (~0.2 ms). Waiting for pre_msc + 1 (~2-3 ms after
+         * sawtooth late-latch, with QEMU and Portal apps already unblocked) guarantees <= 1
+         * frame queued in Mesa and wakes right on the hardware VBlank edge. */
+        uint64_t done_msc = 0ULL, done_ust = 0ULL;
+        bool have_done_msc = false;
+        if (cur_swap_iv == 1 && c->vblank_ready) {
+            uint64_t per_wait = (c->vblank_period_us >= 2500ULL) ? c->vblank_period_us
+                              : ((c->monitor_period_us >= 2500ULL) ? c->monitor_period_us : 16667ULL);
+            int vb_to_ms = (int)(per_wait / 1000ULL) * 2 + 15;
+            if (vb_to_ms < 25) vb_to_ms = 25;
+            if (vb_to_ms > 80) vb_to_ms = 80;
+            uint64_t target_msc = have_pre_msc ? (pre_msc + 1ULL) : 0ULL;
+            have_done_msc = vblank_wait_msc_rt(c, target_msc, 0ULL, &done_msc, &done_ust, vb_to_ms);
+            if (have_done_msc && done_ust > 0ULL) {
+                vblank_record_sample_rt(c, done_msc, done_ust, now_us(), target_msc > 0ULL);
+            }
+        }
+
         if (c->viotime_shm) {
             uint64_t per_u64 = (c->vblank_period_us >= 2500ULL) ? c->vblank_period_us
                              : ((c->monitor_period_us >= 2500ULL) ? c->monitor_period_us : 16667ULL);
@@ -4128,16 +4264,18 @@ static void *render_thread_fn(void *arg) {
             c->in_swap_shadow_safe = false;
             pthread_mutex_unlock(&c->lock);
             uint64_t swap_now = now_us();
-            if (c->vblank_synced && cur_swap_iv == 1 && c->last_swap_done_us != 0ULL && swap_now > c->last_swap_done_us) {
-                uint64_t swap_dt = swap_now - c->last_swap_done_us;
-                uint64_t per = (c->vblank_period_us >= 2500ULL) ? c->vblank_period_us : c->monitor_period_us;
-                if (per >= 2500ULL && swap_dt > (per + per / 3ULL) && swap_dt < (per * 3ULL)) {
-                    /* Closed-loop VBlank-miss backoff prevents half-rate locks */
-                    c->adaptive_miss_margin_us += 1500ULL;
-                    if (c->adaptive_miss_margin_us > per) c->adaptive_miss_margin_us = per;
+            if (did_late_latch && cur_swap_iv == 1 && c->vblank_synced) {
+                /* True hardware VBlank-miss detection: only penalize when sawtooth late-latch
+                 * actually slipped past latch_base_msc + 1 (never falsely penalize normal idle
+                 * pauses between user mouse movements!). */
+                bool missed_vb = (have_pre_msc && pre_msc > latch_base_msc) ||
+                                 (have_done_msc && done_msc > (latch_base_msc + 1ULL));
+                if (missed_vb) {
+                    c->adaptive_miss_margin_us += 500ULL;
+                    if (c->adaptive_miss_margin_us > 4000ULL) c->adaptive_miss_margin_us = 4000ULL;
                 } else if (c->adaptive_miss_margin_us > 0ULL) {
-                    c->adaptive_miss_margin_us = (c->adaptive_miss_margin_us > 5ULL)
-                                                 ? (c->adaptive_miss_margin_us - 5ULL) : 0ULL;
+                    c->adaptive_miss_margin_us = (c->adaptive_miss_margin_us > 50ULL)
+                                                 ? (c->adaptive_miss_margin_us - 50ULL) : 0ULL;
                 }
             }
             c->last_swap_done_us = swap_now;
@@ -4163,29 +4301,6 @@ static void *render_thread_fn(void *arg) {
             if (snap[i].tomb_acq_tl) {
                 sync_tl_unref(snap[i].tomb_acq_tl);
                 snap[i].tomb_acq_tl = NULL;
-            }
-        }
-
-        /* Non-blocking XPresent MSC sample (non-NVIDIA only) with duplicate-MSC & ust==0 guards */
-        if (cur_swap_iv == 1 && c->vblank_ready) {
-            uint64_t done_msc = 0ULL, done_ust = 0ULL;
-            if (vblank_wait_msc_rt(c, 0ULL, 0ULL, &done_msc, &done_ust, 10)) {
-                uint64_t vb_now = now_us();
-                bool valid_ev = (done_ust > 0ULL) &&
-                                (!c->vblank_synced || done_msc > c->vblank_last_msc);
-                if (valid_ev) {
-                    if (c->vblank_synced && done_msc == c->vblank_last_msc + 1ULL &&
-                        done_ust > c->vblank_last_ust) {
-                        uint64_t d = done_ust - c->vblank_last_ust;
-                        if (d >= 2500ULL && d <= 33333ULL) {
-                            c->vblank_period_us = (c->vblank_period_us * 3ULL + d) / 4ULL;
-                        }
-                    }
-                    c->vblank_last_msc = done_msc;
-                    c->vblank_last_ust = done_ust;
-                    c->vblank_last_us  = vb_now;
-                    c->vblank_synced   = true;
-                }
             }
         }
 
@@ -9725,7 +9840,7 @@ static void update_gl_cursor_pos_mt(compositor_t *c, int x, int y) {
         (x != prev_x || y != prev_y)) {
         pthread_mutex_lock(&c->lock);
         c->render_dirty = true;
-        if (!c->in_swap) pthread_cond_signal(&c->cond);
+        if (!c->in_swap && !c->in_late_latch) pthread_cond_signal(&c->cond);
         pthread_mutex_unlock(&c->lock);
     }
 }

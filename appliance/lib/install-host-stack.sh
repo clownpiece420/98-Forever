@@ -5,7 +5,7 @@
 # Sourced by install-on-debian.sh, build-deb.sh, build-installer-iso.sh,
 # build-live-iso.sh, and build-appliance-image.sh.
 
-WIN98_APPLIANCE_VERSION="${WIN98_APPLIANCE_VERSION:-1.2.0~rc1}"
+WIN98_APPLIANCE_VERSION="${WIN98_APPLIANCE_VERSION:-1.2.0~rc2}"
 
 WIN98_RUNTIME_PKGS=(
   qemu-system-x86 qemu-system-gui qemu-system-modules-opengl qemu-utils
@@ -181,6 +181,19 @@ Section "OutputClass"
     Driver "nvidia"
     Option "TripleBuffer" "off"
     Option "NoFlip" "false"
+EndSection
+EOF
+
+  # Strictly matched to amdgpu so NVIDIA and Intel (modesetting) ignore it cleanly:
+  # disables TearFree shadow-buffer copy and forces DRI3 + KMS PageFlip for minimum latency.
+  cat > "${rootfs}/etc/X11/xorg.conf.d/20-win98-amdgpu-lowlat.conf" <<'EOF'
+Section "OutputClass"
+    Identifier "win98-amdgpu-lowlat"
+    MatchDriver "amdgpu"
+    Driver "amdgpu"
+    Option "TearFree" "false"
+    Option "EnablePageFlip" "true"
+    Option "DRI" "3"
 EndSection
 EOF
 
