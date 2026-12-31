@@ -51,6 +51,7 @@
 #define TMSG_DEB_PROGRESS   12u  /* Host streams live APT install/remove progress & log (#65) */
 #define TMSG_GUEST_SHUTDOWN 13u  /* Host requests clean Win98SE shutdown (power button / service stop) */
 #define TMSG_MEDIA_STATE    14u  /* Host pushes live CD/Floppy/Host Drives/Virtual Disks state (#71) */
+#define TMSG_TIME_SYNC      15u  /* Host pushes NTP/wall-clock local time -> Win98 SetLocalTime (#53) */
 
 /* Message types: Win98 -> Host */
 #define TMSG_HELLO          100u
@@ -62,6 +63,7 @@
 #define TMSG_FG_RECT        106u /* Win98 replies with GetForegroundWindow rect + fullscreen flag */
 #define TMSG_DEB_REQ        107u /* Win98 user confirms Install / Remove / Launch / Cancel (#65) */
 #define TMSG_MEDIA_REQ      108u /* Win98 Drives & Media Control Panel action request (#71) */
+#define TMSG_TIME_SET       109u /* Win98 user changed clock (WM_TIMECHANGE) -> sync host & CMOS (#53) */
 
 /* Click button codes */
 #define TCLICK_LEFT         0u
@@ -125,6 +127,9 @@
 #define TMEDIA_VDISK_ATTACH 8u
 #define TMEDIA_VDISK_CREATE 9u
 #define TMEDIA_VDISK_DETACH 10u
+
+/* Host <-> Guest Clock Sync flags (#53) */
+#define TTIME_FLAG_NTP_SYNCED 0x01u
 
 /* Seamless .deb Package Setup Wizard constants (#65) */
 #define TDEB_MAX_SM_FOLDERS 24u
@@ -429,6 +434,17 @@ typedef struct tray_media_req {
     char     arg[64];              /* dev ("sdb1") or safe label ("GamesSSD") */
     char     path[260];            /* Win98 or Linux file path */
 } tray_media_req_t;
+
+/* Host <-> Guest Clock Synchronization (#53) */
+typedef struct tray_time_msg {
+    uint16_t year;                 /* 1998..2099 */
+    uint8_t  month;                /* 1..12 */
+    uint8_t  day;                  /* 1..31 */
+    uint8_t  hour;                 /* 0..23 */
+    uint8_t  minute;               /* 0..59 */
+    uint8_t  second;               /* 0..59 */
+    uint8_t  flags;                /* TTIME_FLAG_* */
+} tray_time_msg_t;
 
 #pragma pack(pop)
 

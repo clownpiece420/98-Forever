@@ -50,6 +50,7 @@ typedef char _chk_tray_media_hd_sz[(sizeof(tray_media_hdrive_t) == 112) ? 1 : -1
 typedef char _chk_tray_media_vd_sz[(sizeof(tray_media_vdisk_t) == 212) ? 1 : -1];
 typedef char _chk_tray_media_st_sz[(sizeof(tray_media_state_t) == 488) ? 1 : -1];
 typedef char _chk_tray_media_req_sz[(sizeof(tray_media_req_t) == 332) ? 1 : -1];
+typedef char _chk_tray_time_msg_sz[(sizeof(tray_time_msg_t) == 8) ? 1 : -1];
 
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
@@ -104,6 +105,7 @@ typedef char _chk_tray_media_req_sz[(sizeof(tray_media_req_t) == 332) ? 1 : -1];
 #define IDC_SM_GRP_NICE     214
 #define TIMER_SYSMON_POLL   10
 #define TIMER_TOAST_EXPIRE  20
+#define TIMER_TIME_DEBOUNCE 30
 
 #define SM_NUM_COLS         8
 #define SM_COL_PID          0
@@ -3340,6 +3342,45 @@ typedef struct net_msg_pkt {
     uint8_t  data[1];
 } net_msg_pkt_t;
 
+static DWORD g_ignore_timechange_until = 0u;
+
+static void tray_handle_time_sync(const uint8_t *buf, uint32_t len) {
+    const tray_time_msg_t *tm;
+    SYSTEMTIME want, cur;
+    FILETIME ft_w, ft_c;
+    ULARGE_INTEGER uw, uc;
+    uint64_t diff;
+
+    if (len < sizeof(tray_time_msg_t)) return;
+    tm = (const tray_time_msg_t *)buf;
+    if (tm->year < 1998u || tm->year > 2099u ||
+        tm->month < 1u || tm->month > 12u ||
+        tm->day < 1u || tm->day > 31u ||
+        tm->hour > 23u || tm->minute > 59u || tm->second > 59u) {
+        return;
+    }
+
+    m_zero(&want, sizeof(want));
+    want.wYear   = tm->year;
+    want.wMonth  = tm->month;
+    want.wDay    = tm->day;
+    want.wHour   = tm->hour;
+    want.wMinute = tm->minute;
+    want.wSecond = tm->second;
+
+    GetLocalTime(&cur);
+    if (SystemTimeToFileTime(&want, &ft_w) && SystemTimeToFileTime(&cur, &ft_c)) {
+        uw.LowPart  = ft_w.dwLowDateTime; uw.HighPart = ft_w.dwHighDateTime;
+        uc.LowPart  = ft_c.dwLowDateTime; uc.HighPart = ft_c.dwHighDateTime;
+        diff = (uw.QuadPart >= uc.QuadPart) ? (uw.QuadPart - uc.QuadPart) : (uc.QuadPart - uw.QuadPart);
+        /* Skip SetLocalTime when already within +/-2 seconds (zero unnecessary WM_TIMECHANGE!) */
+        if (diff <= 20000000ULL) return;
+    }
+
+    g_ignore_timechange_until = GetTickCount() + 4000u;
+    SetLocalTime(&want);
+}
+
 static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
     switch (type) {
         case TMSG_ICON_SET:
@@ -3429,6 +3470,9 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
         case TMSG_MEDIA_STATE:
             media_handle_state(buf, len);
             break;
+        case TMSG_TIME_SYNC:
+            tray_handle_time_sync(buf, len);
+            break;
         case TMSG_CLIP_IMG:
             tray_handle_clip_img(buf, len);
             break;
@@ -3486,6 +3530,35 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
         case WM_APP_OPEN_MEDIA:
             show_media_dialog();
+            return 0;
+
+        case WM_TIMECHANGE:
+            if (g_ignore_timechange_until == 0u ||
+                (int32_t)(g_ignore_timechange_until - GetTickCount()) <= 0) {
+                SetTimer(hwnd, TIMER_TIME_DEBOUNCE, 400, NULL);
+            }
+            return 0;
+
+        case WM_TIMER:
+            if (wp == TIMER_TIME_DEBOUNCE) {
+                KillTimer(hwnd, TIMER_TIME_DEBOUNCE);
+                if (g_ignore_timechange_until == 0u ||
+                    (int32_t)(g_ignore_timechange_until - GetTickCount()) <= 0) {
+                    SYSTEMTIME st;
+                    tray_time_msg_t tm;
+                    GetLocalTime(&st);
+                    if (st.wYear >= 1998u && st.wYear <= 2099u) {
+                        tm.year   = st.wYear;
+                        tm.month  = (uint8_t)st.wMonth;
+                        tm.day    = (uint8_t)st.wDay;
+                        tm.hour   = (uint8_t)st.wHour;
+                        tm.minute = (uint8_t)st.wMinute;
+                        tm.second = (uint8_t)st.wSecond;
+                        tm.flags  = 0u;
+                        send_host_msg(TMSG_TIME_SET, &tm, sizeof(tm));
+                    }
+                }
+            }
             return 0;
 
         case WM_DESTROY:

@@ -1051,6 +1051,7 @@ cleanup() {
         "${RUN_DIR}"/portal-slot-*.sock "${RUN_DIR}"/portal-slot-*.info \
         "${RUN_DIR}"/portal-term-*.sock "${RUN_DIR}/host-drives.json" \
         "${RUN_DIR}/pending-host-mount.json" "${RUN_DIR}/pending-host-unmount.json" \
+        "${RUN_DIR}/pending-host-time.json" \
         "${RUN_DIR}/qmp.sock" "${RUN_DIR}/qmp-events.sock" "${RUN_DIR}/qemu-exit-reason" \
         "${RUN_DIR}/monitor.sock" "${RUN_DIR}/state.env" "${RUN_DIR}/xinitrc"
 }

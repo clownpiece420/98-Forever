@@ -19,6 +19,7 @@ Provides:
 """
 import configparser
 import ctypes
+import datetime
 import glob
 import hashlib
 import json
@@ -72,6 +73,7 @@ TMSG_DEB_INFO = 11
 TMSG_DEB_PROGRESS = 12
 TMSG_GUEST_SHUTDOWN = 13
 TMSG_MEDIA_STATE = 14
+TMSG_TIME_SYNC = 15
 
 TMSG_HELLO = 100
 TMSG_ICON_CLICK = 101
@@ -82,6 +84,7 @@ TMSG_SYSMON_REQ = 105
 TMSG_FG_RECT = 106
 TMSG_DEB_REQ = 107
 TMSG_MEDIA_REQ = 108
+TMSG_TIME_SET = 109
 
 TCLICK_LEFT = 0
 TCLICK_RIGHT = 1
@@ -149,6 +152,11 @@ assert struct.calcsize(MEDIA_HDRIVE_FMT) == 112
 assert struct.calcsize(MEDIA_VDISK_FMT) == 212
 assert struct.calcsize(MEDIA_STATE_FMT) == 488
 assert struct.calcsize(MEDIA_REQ_FMT) == 332
+
+# Host <-> Guest Clock Synchronization (#53 - match tray_proto.h bit-for-bit!)
+TTIME_FLAG_NTP_SYNCED = 0x01
+TIME_MSG_FMT = "<HBBBBBB"
+assert struct.calcsize(TIME_MSG_FMT) == 8
 
 # Seamless .deb Setup Wizard wire constants (#65 - match tray_proto.h bit-for-bit!)
 TDEB_MAX_SM_FOLDERS = 24
@@ -3111,6 +3119,12 @@ class PortalTrayDaemon:
         self.sysmon_open_until = 0.0
         self._last_usb_visible = False
 
+        # Host <-> Guest Clock Sync state (#53)
+        self._time_lock = threading.Lock()
+        self._last_guest_time_mono = 0.0
+        self._last_wall = time.time()
+        self._last_mono = time.monotonic()
+
     # -------------------------------------------------------------------------
     # Wire TX Helpers
     # -------------------------------------------------------------------------
@@ -3382,6 +3396,76 @@ class PortalTrayDaemon:
         else:
             self.send_notify("Virtual CD (D:)", "Failed to Mount ISO", msg, bgra32=ico, timeout_ms=7000)
 
+    @staticmethod
+    def _host_ntp_synced() -> bool:
+        rc, out = run_cmd(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], timeout=2.0)
+        return rc == 0 and out.strip().lower() == "yes"
+
+    def send_time_sync(self, ntp_synced: bool | None = None) -> None:
+        if ntp_synced is None:
+            ntp_synced = self._host_ntp_synced()
+        lt = time.localtime()
+        fl = TTIME_FLAG_NTP_SYNCED if ntp_synced else 0
+        payload = struct.pack(
+            TIME_MSG_FMT,
+            lt.tm_year & 0xFFFF,
+            lt.tm_mon & 0xFF,
+            lt.tm_mday & 0xFF,
+            lt.tm_hour & 0xFF,
+            lt.tm_min & 0xFF,
+            lt.tm_sec & 0xFF,
+            fl,
+        )
+        self.send_msg(TMSG_TIME_SYNC, payload)
+
+    def _handle_guest_time_set(self, year: int, month: int, day: int, hour: int, minute: int, second: int) -> None:
+        if year < 1998 or year > 2099:
+            return
+        try:
+            target_dt = datetime.datetime(year, month, day, hour, minute, second)
+        except ValueError:
+            return
+        delta = abs(datetime.datetime.now().timestamp() - target_dt.timestamp())
+        if delta <= 2.5:
+            return
+        iso = target_dt.strftime("%Y-%m-%d %H:%M:%S")
+        staged = os.path.join(RUN_DIR, "pending-host-time.json")
+        tmp = f"{staged}.tmp.{os.getpid()}"
+        with self._time_lock:
+            self._last_guest_time_mono = time.monotonic()
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"iso": iso}, f)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, staged)
+            except OSError as e:
+                sys.stderr.write(f"[portal-trayd] Failed to stage host time update: {e}\n")
+                sys.stderr.flush()
+                return
+            rc, out = run_cmd(["sudo", "-n", "/usr/local/bin/win98-ctl", "set-host-time"], timeout=8.0)
+            self._last_wall = time.time()
+            self._last_mono = time.monotonic()
+            self._last_guest_time_mono = self._last_mono
+        res = {}
+        for ln in reversed((out or "").splitlines()):
+            ln = ln.strip()
+            if ln.startswith("{") and ln.endswith("}"):
+                try:
+                    res = json.loads(ln)
+                    break
+                except Exception:
+                    pass
+        if rc == 0 and res.get("ok"):
+            rtc_note = " & CMOS RTC" if res.get("rtc_synced") else ""
+            sys.stderr.write(f"[portal-trayd] Synced host clock{rtc_note} from Win98 -> {iso}\n")
+            sys.stderr.flush()
+            self.send_notify("Clock Sync", "Host Clock Updated",
+                             f"Synced host clock{rtc_note} to {iso}.", timeout_ms=4000)
+        else:
+            err = res.get("error") or (out or "").strip() or f"rc={rc}"
+            sys.stderr.write(f"[portal-trayd] Host clock update failed ({iso}): {err}\n")
+            sys.stderr.flush()
+
     def send_deb_info(self, session_id: int, info: dict) -> bool:
         folders = list(info.get("folders") or [])[:TDEB_MAX_SM_FOLDERS]
         bgra32 = info.get("bgra32")
@@ -3542,6 +3626,23 @@ class PortalTrayDaemon:
                 if os.path.exists(SCHED_CONF):
                     st_sc = self.sysmon.read_sched_state()
                     self.sysmon.apply_sched_policy(st_sc["pin_portal"], st_sc["nice0_portal"], write_conf=False)
+
+                # 6) Detect host wall-clock jumps (e.g. post-boot NTP step after Wi-Fi connects)
+                #    and periodic NTP drift catchup -> push to Win98 SetLocalTime (#53)
+                with self._time_lock:
+                    now_wall = time.time()
+                    now_mono = time.monotonic()
+                    wall_jump = abs((now_wall - self._last_wall) - (now_mono - self._last_mono))
+                    since_guest = now_mono - self._last_guest_time_mono
+                    self._last_wall = now_wall
+                    self._last_mono = now_mono
+                if wall_jump >= 3.0 and since_guest > 8.0:
+                    sys.stderr.write(f"[portal-trayd] Host clock jumped {wall_jump:.1f}s -> syncing Win98 clock\n")
+                    sys.stderr.flush()
+                    self.send_time_sync()
+                elif tick > 0 and tick % 200 == 0 and since_guest > 30.0:
+                    if self._host_ntp_synced():
+                        self.send_time_sync(ntp_synced=True)
 
                 tick += 1
             except Exception as e:
@@ -4673,6 +4774,11 @@ class PortalTrayDaemon:
             sys.stderr.write(f"[portal-trayd] Win98 tray98.exe connected (proto v{ver})!\n")
             sys.stderr.flush()
             self.resend_all_icons()
+            if ver >= 5:
+                def _sync_if_ntp():
+                    if self._host_ntp_synced():
+                        self.send_time_sync(ntp_synced=True)
+                threading.Thread(target=_sync_if_ntp, daemon=True).start()
             if not self._post_connect_started:
                 self._post_connect_started = True
                 threading.Thread(target=self._post_connect_housekeeping, daemon=True).start()
@@ -4811,6 +4917,13 @@ class PortalTrayDaemon:
                 self.send_action_result(ok, TRES_MEDIA, msg)
                 self.send_media_state()
             threading.Thread(target=_do_media, daemon=True).start()
+        elif mtype == TMSG_TIME_SET and len(payload) >= 8:
+            yr, mo, dy, hr, mn, sc, _fl = struct.unpack(TIME_MSG_FMT, payload[:8])
+            threading.Thread(
+                target=self._handle_guest_time_set,
+                args=(yr, mo, dy, hr, mn, sc),
+                daemon=True,
+            ).start()
 
     # -------------------------------------------------------------------------
     # TCP Server Thread (127.0.0.1:9900) & Unix Control Socket Thread

@@ -254,6 +254,7 @@ Usage: win98-ctl <command> [args]
   unmount-host-drive     Safely sync & unmount a staged opt-in host partition
   unmount-all-host-drives
                          Unmount all opt-in host partitions on session exit
+  set-host-time          Apply staged Win98 Date/Time change to Linux clock & motherboard CMOS (#53)
   fetch-patcher9x        Download & SHA-256 verify MIT JHRobotics/patcher9x (CPU/TLB & >512MB RAM fix)
   reset-golden           Restore working win98.qcow2 from immutable golden backup
   usb-list               List host USB devices available for passthrough
@@ -889,6 +890,53 @@ if mps:
         except OSError:
             pass
 PYUALL
+    ;;
+
+  set-host-time)
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo /usr/local/bin/win98-ctl set-host-time; fi
+    STAGED="${RUN_DIR}/pending-host-time.json"
+    [[ -f "${STAGED}" && ! -L "${STAGED}" && -s "${STAGED}" ]] || {
+      echo '{"ok":false,"error":"Missing staged host time request"}'
+      exit 1
+    }
+    python3 - "${STAGED}" <<'PYTIME'
+import datetime, json, os, re, shutil, subprocess, sys
+
+staged_path = sys.argv[1]
+try:
+    with open(staged_path, "r", encoding="utf-8") as f:
+        req = json.load(f)
+finally:
+    try:
+        os.unlink(staged_path)
+    except OSError:
+        pass
+
+def fail(msg):
+    print(json.dumps({"ok": False, "error": msg}))
+    sys.exit(1)
+
+iso = str((req or {}).get("iso", "")).strip() if isinstance(req, dict) else ""
+if not re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$", iso):
+    fail(f"Invalid timestamp format: {iso}")
+try:
+    dt = datetime.datetime.strptime(iso, "%Y-%m-%d %H:%M:%S")
+except ValueError as e:
+    fail(f"Invalid calendar date/time: {e}")
+if dt.year < 1998 or dt.year > 2099:
+    fail(f"Year out of supported range (1998..2099): {dt.year}")
+
+res = subprocess.run(["date", "-s", iso], capture_output=True, text=True)
+if res.returncode != 0:
+    fail(f"date -s failed: {(res.stderr or res.stdout).strip()}")
+
+rtc_synced = False
+if shutil.which("hwclock"):
+    hr = subprocess.run(["hwclock", "--systohc"], capture_output=True, text=True)
+    rtc_synced = (hr.returncode == 0)
+
+print(json.dumps({"ok": True, "iso": iso, "rtc_synced": rtc_synced}))
+PYTIME
     ;;
 
   set-ram)
