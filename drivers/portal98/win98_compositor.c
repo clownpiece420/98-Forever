@@ -10247,14 +10247,17 @@ static bool xrandr_sync_guest_mode_mt(compositor_t *c, uint32_t gw, uint32_t gh)
 
     RRMode best_mode = None;
     double best_hz = 0.0;
+    /* When uncapped (rr_max_hz == 0), never exceed the monitor's own native preferred refresh
+     * rate so 60 Hz LCDs/TVs/capture cards are never pushed to legacy EDID 75 Hz VESA modes! */
+    double eff_max_hz = (c->rr_max_hz > 0.0) ? c->rr_max_hz : c->rr_native_hz;
     for (int i = 0; i < oi->nmode; i++) {
         const XRRModeInfo *mi = xrandr_find_mode_info(res, oi->modes[i]);
         if (!mi) continue;
         if (mi->width != gw || mi->height != gh) continue;
         if (mi->modeFlags & (RR_Interlace | RR_DoubleScan)) continue;
         double hz = xrandr_mode_hz(mi);
-        /* Optional physical signal refresh-rate cap (+1.0 Hz tolerance for 60.02/60.32 Hz VESA modes) */
-        if (c->rr_max_hz > 0.0 && hz > c->rr_max_hz + 1.0) continue;
+        /* Refresh-rate cap (+1.0 Hz tolerance for 60.02/60.32 Hz VESA modes) */
+        if (eff_max_hz > 0.0 && hz > eff_max_hz + 1.0) continue;
         if (best_mode == None || hz > best_hz + 0.05) {
             best_mode = mi->id;
             best_hz   = hz;
@@ -14009,7 +14012,7 @@ int main(int argc, char **argv) {
         const char *rz_env     = getenv("WIN98_REDZONE_US");
         const char *scale_env  = getenv("WIN98_SCALE_MODE");
         if (win_env && strcmp(win_env, "1") == 0) g_comp.fullscreen = false;
-        g_comp.sync_host_mode = (!sync_env || strcmp(sync_env, "0") != 0);
+        g_comp.sync_host_mode = (sync_env && strcmp(sync_env, "1") == 0);
         g_comp.allow_tearing  = (tear_env && strcmp(tear_env, "1") == 0);
         if (scale_env) {
             if (strcmp(scale_env, "integer") == 0)      g_scale_mode = 1;

@@ -510,7 +510,7 @@ static const bios_item_spec_t k_bios_items[] = {
             { "1", "XRandR Native Sync" },
             { "0", "GPU Scale (Fixed)" },
         },
-        .default_idx = 0,
+        .default_idx = 1,
         .safe_idx    = 1,
         .help        = {
             "Native Sync switches",
