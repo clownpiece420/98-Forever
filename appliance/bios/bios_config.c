@@ -153,7 +153,7 @@ static const bios_item_spec_t k_bios_items[] = {
             { "10",   "10 Seconds" },
             { "wait", "Wait for Key" },
         },
-        .default_idx = 1,
+        .default_idx = 2,
         .safe_idx    = 2,
         .help        = {
             "How long POST waits for",

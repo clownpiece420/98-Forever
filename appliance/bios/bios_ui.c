@@ -155,7 +155,7 @@ static void grid_draw_hsep(bios_grid_t *g, int r, int c0, int w, uint8_t fg, uin
 }
 
 static void parse_post_delay(const bios_config_t *cfg, int *delay_sec, bool *wait_key) {
-    *delay_sec = 2;
+    *delay_sec = 5;
     *wait_key  = false;
     int idx = bios_find_item_by_key("WIN98_BIOS_POST_DELAY");
     if (idx < 0) return;

@@ -250,7 +250,7 @@ static void test_config_save_roundtrip_and_preservation(void) {
     int i_pwq   = bios_find_item_by_key("WIN98_PW_MIN_QUANTUM");
     int i_nv    = bios_find_item_by_key("WIN98_NV550_SYNC");
 
-    bios_config_set_idx(&cfg, i_delay, bios_find_opt_by_value(bios_get_item(i_delay), "5"));
+    bios_config_set_idx(&cfg, i_delay, bios_find_opt_by_value(bios_get_item(i_delay), "10"));
     bios_config_set_idx(&cfg, i_ram,   bios_find_opt_by_value(bios_get_item(i_ram),   "2048"));
     bios_config_set_idx(&cfg, i_vtd,   bios_find_opt_by_value(bios_get_item(i_vtd),   "pit"));
     bios_config_set_idx(&cfg, i_scale, bios_find_opt_by_value(bios_get_item(i_scale), "integer"));
@@ -276,7 +276,7 @@ static void test_config_save_roundtrip_and_preservation(void) {
     bios_config_t reloaded;
     CHECK(bios_config_load(&reloaded, path) == 0);
     CHECK(reloaded.load_warnings == 0);
-    CHECK(strcmp(bios_config_get_value(&reloaded, i_delay), "5") == 0);
+    CHECK(strcmp(bios_config_get_value(&reloaded, i_delay), "10") == 0);
     CHECK(strcmp(bios_config_get_value(&reloaded, i_ram),   "2048") == 0);
     CHECK(strcmp(bios_config_get_value(&reloaded, i_vtd),   "pit") == 0);
     CHECK(strcmp(bios_config_get_value(&reloaded, i_scale), "integer") == 0);
@@ -428,8 +428,8 @@ static void test_ui_state_machine(void) {
     bios_state_t st;
     bios_ui_init(&st, &cfg, &sys, true);
     CHECK(st.screen == BSCR_POST);
-    CHECK(bios_ui_tick(&st, 500) == BACT_NONE);
-    CHECK(bios_ui_tick(&st, 1600) == BACT_BOOT);
+    CHECK(bios_ui_tick(&st, 2500) == BACT_NONE);
+    CHECK(bios_ui_tick(&st, 2600) == BACT_BOOT);
 
     bios_ui_init(&st, &cfg, &sys, true);
     CHECK(bios_ui_handle_key(&st, BKEY_DEL) == BACT_NONE);
@@ -1416,8 +1416,8 @@ static void test_early_boot_post_hold_and_entering_setup(void) {
     CHECK(strstr(row7,  "33554432K OK") != NULL);
     CHECK(strstr(row10, "WARN (No KVM / TCG)") != NULL);
     CHECK(strstr(row11, "Stage-2 2D Fallback Active") != NULL);
-    CHECK(bios_ui_tick(&st, 1000u) == BACT_NONE);
-    CHECK(bios_ui_tick(&st, 900u) == BACT_NONE);
+    CHECK(bios_ui_tick(&st, 2500u) == BACT_NONE);
+    CHECK(bios_ui_tick(&st, 2400u) == BACT_NONE);
     CHECK(bios_ui_tick(&st, 200u) == BACT_BOOT);
 
     /* DEL now enters BSCR_MAIN immediately once post_hold_boot is false */
