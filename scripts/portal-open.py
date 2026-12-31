@@ -691,6 +691,29 @@ def extract_uri_scheme(s: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+def print_usage(stream=None) -> None:
+    out = stream if stream is not None else sys.stdout
+    out.write(
+        "Usage: portal-open [OPTIONS] [--] <TARGET>\n"
+        "\n"
+        "Unified bidirectional Windows 98 SE <-> Linux Portal file & URI router.\n"
+        "\n"
+        "Options:\n"
+        "  -h, --help         Show this help message and exit\n"
+        "  --app <slug>       Launch or reuse a specific Linux app (or browser/falkon/term)\n"
+        "  --win98            Force opening a local C:\\ or L:\\ file inside Windows 98 SE\n"
+        "  --reveal           Reveal a file or directory in Windows 98 Explorer\n"
+        "  --from-win98       Internal flag used by portal-hostd for guest-initiated opens\n"
+        "  --                 Stop option parsing (treat following argument literally)\n"
+        "\n"
+        "Examples:\n"
+        "  portal-open https://example.com\n"
+        "  portal-open ~/Downloads/game.iso\n"
+        "  portal-open --reveal /mnt/win98/C/WINDOWS/WIN.INI\n"
+        "  portal-open --app firefox https://example.com\n"
+    )
+
+
 def main() -> int:
     args = sys.argv[1:]
     force_app = None
@@ -698,14 +721,30 @@ def main() -> int:
     from_win98 = False
     reveal = False
 
-    while args and args[0].startswith("--"):
+    while args:
         opt = args[0]
-        if opt == "--app" and len(args) >= 2:
+        if opt in ("-h", "--help"):
+            print_usage(sys.stdout)
+            return 0
+        if opt == "--":
             args.pop(0)
+            break
+        if opt == "--app":
+            args.pop(0)
+            if not args:
+                sys.stderr.write("[portal-open] Option '--app' requires an argument\n")
+                print_usage(sys.stderr)
+                return 2
             force_app = args.pop(0)
+            if not force_app:
+                sys.stderr.write("[portal-open] Option '--app' requires a non-empty value\n")
+                return 2
         elif opt.startswith("--app="):
             args.pop(0)
             force_app = opt.split("=", 1)[1]
+            if not force_app:
+                sys.stderr.write("[portal-open] Option '--app=' requires a non-empty value\n")
+                return 2
         elif opt == "--win98":
             args.pop(0)
             force_win98 = True
@@ -715,17 +754,21 @@ def main() -> int:
         elif opt == "--reveal":
             args.pop(0)
             reveal = True
-        elif opt == "--":
-            args.pop(0)
-            break
+        elif opt.startswith("--") or (opt.startswith("-") and len(opt) > 1 and not os.path.exists(opt)):
+            sys.stderr.write(f"[portal-open] Unknown option: {opt} (use '--' before paths starting with '-')\n")
+            print_usage(sys.stderr)
+            return 2
         else:
             break
 
-    if not args:
+    if not args and not force_app:
+        if not from_win98:
+            print_usage(sys.stderr)
+            return 2
         return 0
 
-    raw = args[0].strip()
-    if not raw:
+    raw = args[0].strip() if args else ""
+    if not raw and not force_app:
         return 0
 
     # Defensively decode any Win98 CP1252 surrogateescape bytes if passed raw
