@@ -63,6 +63,7 @@ GUEST_BINARY_MAP: List[Tuple[Tuple[str, ...], str, str, str]] = [
     (("vmmous9/vmmous9d.exe", "vmmous9d.exe"),         "WINDOWS/SYSTEM/VMMOUS9D.EXE",          r"C:\WINDOWS\SYSTEM\VMMOUS9D.EXE",          "VMMOUS9D.EXE"),
     (("vioscsi9/vioscsi9.mpd", "vioscsi9.mpd"),        "WINDOWS/SYSTEM/IOSUBSYS/VIOSCSI9.MPD", r"C:\WINDOWS\SYSTEM\IOSUBSYS\VIOSCSI9.MPD", "VIOSCSI9.MPD"),
     (("portal98/tray98.exe", "tray98.exe"),            "TOOLS/TRAY98.EXE",                     r"C:\TOOLS\TRAY98.EXE",                     "TRAY98.EXE"),
+    (("portal98/98media.cpl", "98media.cpl"),          "WINDOWS/SYSTEM/98MEDIA.CPL",           r"C:\WINDOWS\SYSTEM\98MEDIA.CPL",           "98MEDIA.CPL"),
     (("portal98/portal98.exe", "portal98.exe"),        "TOOLS/PORTAL98.EXE",                   r"C:\TOOLS\PORTAL98.EXE",                   "PORTAL98.EXE"),
     (("portal98/portal_open.exe", "portal_open.exe"),  "TOOLS/PORTALOP.EXE",                   r"C:\TOOLS\PORTALOP.EXE",                   "PORTALOP.EXE"),
     (("portal98/win98bridge.exe", "win98bridge.exe"),  "TOOLS/WIN98BRG.EXE",                   r"C:\TOOLS\WIN98BRG.EXE",                   "WIN98BRG.EXE"),

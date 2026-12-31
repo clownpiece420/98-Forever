@@ -257,6 +257,9 @@ win98 ALL=(root) NOPASSWD: \
   /usr/local/bin/win98-ctl apply-bios-conf, \
   /usr/local/bin/win98-ctl install-staged-deb, \
   /usr/local/bin/win98-ctl remove-staged-pkg, \
+  /usr/local/bin/win98-ctl mount-host-drive, \
+  /usr/local/bin/win98-ctl unmount-host-drive, \
+  /usr/local/bin/win98-ctl unmount-all-host-drives, \
   /usr/local/bin/win98-ctl update --yes, \
   /usr/local/bin/win98-ctl update --yes --no-restart, \
   /bin/systemctl poweroff, \

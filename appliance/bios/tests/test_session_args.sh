@@ -88,6 +88,9 @@ assert_has     "default usb uhci" "$OUT" "piix3-usb-uhci,id=uhci"
 assert_not_has "default no snap"  "$OUT" "-snapshot"
 assert_not_has "default no ioth"  "$OUT" "iothread=ioth0"
 assert_has     "default audio"    "$OUT" "pipewire,id=snd0,timer-period=5000,out.frequency=48000,out.latency=21334,out.buffer-length=32001"
+assert_has     "default 9p remap" "$OUT" "local,id=fsdev0,path="
+assert_has     "default multidevs" "$OUT" "security_model=none,multidevs=remap"
+assert_has     "default floppy0"  "$OUT" "if=floppy,index=0"
 
 # Case 2: Performance tuning (+invtsc, iothread, usb=off, hugepages=off, snapshot, 2048MB)
 cat > "${TMPDIR}/c2.conf" <<'EOF'
@@ -268,6 +271,30 @@ else
   echo "  [FAIL] win98-ctl executed shell syntax from CONF!" >&2
   FAIL=$((FAIL + 1))
 fi
+
+# Case 14: Extra virtual hard disks (extra-disks.json -> vioscsi9 targets 2..7; filters bad/duplicate/OS paths)
+mkdir -p "${TMPDIR}/disks"
+touch "${TMPDIR}/disks/win98.qcow2" "${TMPDIR}/disks/games.qcow2" "${TMPDIR}/disks/archive.img"
+cat > "${TMPDIR}/disks/extra-disks.json" <<EOF
+[
+  {"path": "${TMPDIR}/disks/games.qcow2", "format": "qcow2", "readonly": false},
+  {"path": "${TMPDIR}/disks/archive.img", "format": "raw", "readonly": true},
+  {"path": "${TMPDIR}/disks/win98.qcow2", "format": "qcow2", "readonly": false},
+  {"path": "${TMPDIR}/disks/bad,comma.qcow2", "format": "qcow2", "readonly": false}
+]
+EOF
+cat > "${TMPDIR}/c14.conf" <<EOF
+WIN98_DISK_DIR="${TMPDIR}/disks"
+WIN98_DISK_IMAGE="${TMPDIR}/disks/win98.qcow2"
+WIN98_HOST_CDROM="none"
+EOF
+OUT="$(run_dry "${TMPDIR}/c14.conf")"
+assert_has     "extradisk2 qcow2" "$OUT" "file=${TMPDIR}/disks/games.qcow2,format=qcow2,if=none,id=extradisk2"
+assert_has     "extradisk2 scsi2" "$OUT" "scsi-hd,bus=vscsi0.0,scsi-id=2,id=hd2,drive=extradisk2"
+assert_has     "extradisk3 ro"    "$OUT" "file=${TMPDIR}/disks/archive.img,format=raw,if=none,id=extradisk3,readonly=on"
+assert_has     "extradisk3 scsi3" "$OUT" "scsi-hd,bus=vscsi0.0,scsi-id=3,id=hd3,drive=extradisk3"
+assert_not_has "extradisk no dup" "$OUT" "id=extradisk4"
+assert_not_has "extradisk no bad" "$OUT" "bad,comma.qcow2"
 
 echo "Result: ${PASS} assertions passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]

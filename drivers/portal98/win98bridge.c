@@ -1398,11 +1398,13 @@ static void ensure_registry_setup(void) {
         { ".opus", "Portal98.Audio" },
         { ".webp", "Portal98.Image" },
         { ".svg",  "Portal98.Image" },
-        { ".deb",  "Portal98.Deb"   }
+        { ".deb",  "Portal98.Deb"   },
+        { ".iso",  "Portal98.ISO"   }
     };
     const char *open_cmd = "\"C:\\TOOLS\\PORTALOP.EXE\" \"%1\"";
     const char *def_ico  = "C:\\TOOLS\\ICONS\\browser_desk.ico,0";
     const char *deb_ico  = "C:\\TOOLS\\ICONS\\debpkg.ico,0";
+    const char *iso_ico  = "C:\\TOOLS\\ICONS\\isodisc.ico,0";
     size_t i;
 
     /* 1) Auto-start win98bridge.exe early via RunServices (pre-Explorer so L:\ &
@@ -1453,6 +1455,12 @@ static void ensure_registry_setup(void) {
             reg_set_sz(HKEY_CLASSES_ROOT, "Portal98.Deb\\DefaultIcon", "", deb_ico);
         }
     }
+    /* #71: Explorer double-click & right-click "Mount to Virtual CD (D:)" for .iso disc images */
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, "Portal98.ISO", "", "CD/DVD Disc Image");
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, "Portal98.ISO\\DefaultIcon", "", iso_ico);
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, "Portal98.ISO\\shell", "", "Mount");
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, "Portal98.ISO\\shell\\Mount", "", "Mount to Virtual CD (D:)");
+    reg_set_sz_if_empty(HKEY_CLASSES_ROOT, "Portal98.ISO\\shell\\Mount\\command", "", open_cmd);
     seed_progid_once("Portal98File",   "Linux Portal Document/Media",       def_ico, open_cmd);
 
     for (i = 0; i < sizeof(modern_exts) / sizeof(modern_exts[0]); i++) {

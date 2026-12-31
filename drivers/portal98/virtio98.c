@@ -1076,6 +1076,7 @@ static void do_install_tools(HWND hwnd) {
     total++; ok += copy_tool(root, "PORTAL98\\PORTAL98.EXE",    "C:\\TOOLS\\PORTAL98.EXE");
     total++; ok += copy_tool(root, "PORTAL98\\WIN98BRIDGE.EXE", "C:\\TOOLS\\WIN98BRG.EXE");
     total++; ok += copy_tool(root, "PORTAL98\\TRAY98.EXE",      "C:\\TOOLS\\TRAY98.EXE");
+    total++; ok += copy_tool(root, "PORTAL98\\98MEDIA.CPL",     "C:\\WINDOWS\\SYSTEM\\98MEDIA.CPL");
     total++; ok += copy_tool(root, "PORTAL98\\PORTAL_OPEN.EXE", "C:\\TOOLS\\PORTALOP.EXE");
     total++; ok += copy_tool(root, "VIOGPU9\\VIOGPUDD.DLL",     "C:\\WINDOWS\\SYSTEM\\VIOGPUDD.DLL");
     total++; ok += copy_tool(root, "VIOGPU9\\GLIDE2X.DLL",      "C:\\WINDOWS\\SYSTEM\\GLIDE2X.DLL");

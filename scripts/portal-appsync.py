@@ -96,6 +96,16 @@ BUILTIN_SVGS = {
       <circle cx="45" cy="43" r="14" fill="#c70039" stroke="#ffffff" stroke-width="2.5"/>
       <path d="M45 34 C50 34 53 38 52 43 C51 47 47 50 43 49 C40 48 39 45 40 42 C41 40 44 39 46 41 C47 42 47 44 45 45" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
     </svg>""",
+    "iso-disc": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+      <circle cx="32" cy="32" r="27" fill="#d8e2ee" stroke="#2c3e50" stroke-width="2.6"/>
+      <path d="M32 5 A27 27 0 0 1 56 19 L32 32 Z" fill="#7dd3fc" opacity="0.72"/>
+      <path d="M56 19 A27 27 0 0 1 52 50 L32 32 Z" fill="#c4b5fd" opacity="0.58"/>
+      <path d="M32 59 A27 27 0 0 1 8 45 L32 32 Z" fill="#93c5fd" opacity="0.65"/>
+      <path d="M8 45 A27 27 0 0 1 12 14 L32 32 Z" fill="#fde68a" opacity="0.55"/>
+      <circle cx="32" cy="32" r="27" fill="none" stroke="#2c3e50" stroke-width="2.6"/>
+      <circle cx="32" cy="32" r="11" fill="#e2e8f0" stroke="#475569" stroke-width="2"/>
+      <circle cx="32" cy="32" r="5" fill="#ffffff" stroke="#334155" stroke-width="1.8"/>
+    </svg>""",
 }
 
 
@@ -1151,6 +1161,12 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
     if write_if_changed(os.path.join(icons_dir, "debpkg.ico"), deb_ico_bytes):
         changed = True
     managed_icos.add("debpkg.ico")
+
+    # Dedicated crisp .iso disc image file-type icon (used by HKCR\Portal98.ISO\DefaultIcon) (#71)
+    iso_ico_bytes = build_win98_ico(renderer, "builtin:iso-disc", fallback_svg_key="iso-disc")
+    if write_if_changed(os.path.join(icons_dir, "isodisc.ico"), iso_ico_bytes):
+        changed = True
+    managed_icos.add("isodisc.ico")
 
     shortcut_prefs = load_shortcut_prefs()
     core_desktop_names = {

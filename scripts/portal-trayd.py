@@ -20,6 +20,7 @@ Provides:
 import configparser
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import re
@@ -70,6 +71,7 @@ TMSG_GET_FG_RECT = 10
 TMSG_DEB_INFO = 11
 TMSG_DEB_PROGRESS = 12
 TMSG_GUEST_SHUTDOWN = 13
+TMSG_MEDIA_STATE = 14
 
 TMSG_HELLO = 100
 TMSG_ICON_CLICK = 101
@@ -79,6 +81,7 @@ TMSG_WIFI_REQ = 104
 TMSG_SYSMON_REQ = 105
 TMSG_FG_RECT = 106
 TMSG_DEB_REQ = 107
+TMSG_MEDIA_REQ = 108
 
 TCLICK_LEFT = 0
 TCLICK_RIGHT = 1
@@ -91,6 +94,7 @@ TMENU_SUBMENU = 0x08
 
 TDLG_WIFI = 1
 TDLG_SYSMON = 2
+TDLG_MEDIA = 3
 
 TWIFI_REFRESH = 0
 TWIFI_SCAN = 1
@@ -115,6 +119,36 @@ TSYSMON_MAX_PROCS = 64
 TRES_GENERAL = 0
 TRES_WIFI = 1
 TRES_SYSMON = 2
+TRES_MEDIA = 3
+
+# Drives & Media Control Panel wire constants (#71 - match tray_proto.h bit-for-bit!)
+HOST_DRIVES_JSON = os.path.join(RUN_DIR, "host-drives.json")
+ISO_STAGE_DIR = "/var/cache/win98-appliance/iso-stage"
+
+TMEDIA_MAX_HDRIVES = 12
+TMEDIA_MAX_VDISKS = 6
+TMEDIA_FLAG_RO = 0x01
+
+TMEDIA_REFRESH = 0
+TMEDIA_CD_MOUNT = 1
+TMEDIA_CD_PHYS = 2
+TMEDIA_CD_EJECT = 3
+TMEDIA_FLP_MOUNT = 4
+TMEDIA_FLP_EJECT = 5
+TMEDIA_HDRV_MOUNT = 6
+TMEDIA_HDRV_UNMOUNT = 7
+TMEDIA_VDISK_ATTACH = 8
+TMEDIA_VDISK_CREATE = 9
+TMEDIA_VDISK_DETACH = 10
+
+MEDIA_HDRIVE_FMT = "<24s32s16s32sIBBcB"
+MEDIA_VDISK_FMT = "<192s12sIBBBB"
+MEDIA_STATE_FMT = "<BBBBBBBB160s32s160s128s"
+MEDIA_REQ_FMT = "<BBHI64s260s"
+assert struct.calcsize(MEDIA_HDRIVE_FMT) == 112
+assert struct.calcsize(MEDIA_VDISK_FMT) == 212
+assert struct.calcsize(MEDIA_STATE_FMT) == 488
+assert struct.calcsize(MEDIA_REQ_FMT) == 332
 
 # Seamless .deb Setup Wizard wire constants (#65 - match tray_proto.h bit-for-bit!)
 TDEB_MAX_SM_FOLDERS = 24
@@ -562,6 +596,17 @@ SVG_DEB_PKG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <line x1="20" y1="10.5" x2="44" y2="21.5" stroke="#fff3d6" stroke-width="3.5" stroke-linecap="round"/>
   <circle cx="45" cy="43" r="14" fill="#c70039" stroke="#ffffff" stroke-width="2.5"/>
   <path d="M45 34 C50 34 53 38 52 43 C51 47 47 50 43 49 C40 48 39 45 40 42 C41 40 44 39 46 41 C47 42 47 44 45 45" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+</svg>"""
+
+SVG_DISC_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <circle cx="32" cy="32" r="27" fill="#d8e2ee" stroke="#2c3e50" stroke-width="2.6"/>
+  <path d="M32 5 A27 27 0 0 1 56 19 L32 32 Z" fill="#7dd3fc" opacity="0.72"/>
+  <path d="M56 19 A27 27 0 0 1 52 50 L32 32 Z" fill="#c4b5fd" opacity="0.58"/>
+  <path d="M32 59 A27 27 0 0 1 8 45 L32 32 Z" fill="#93c5fd" opacity="0.65"/>
+  <path d="M8 45 A27 27 0 0 1 12 14 L32 32 Z" fill="#fde68a" opacity="0.55"/>
+  <circle cx="32" cy="32" r="27" fill="none" stroke="#2c3e50" stroke-width="2.6"/>
+  <circle cx="32" cy="32" r="11" fill="#e2e8f0" stroke="#475569" stroke-width="2"/>
+  <circle cx="32" cy="32" r="5" fill="#ffffff" stroke="#334155" stroke-width="1.8"/>
 </svg>"""
 
 
@@ -1347,6 +1392,828 @@ class HostUsbBackend:
                 return True, "OK"
         except Exception as e:
             return False, str(e)
+
+
+class HostMediaBackend:
+    """Live QEMU CD/DVD + Floppy hot-swap, opt-in Host Drives (M:..Z:), and Extra Virtual Disks (#71)."""
+
+    def __init__(self, data_dir: str, c_mount: str, disk_dir: str, disk_image: str, golden_image: str):
+        self.data_dir = os.path.realpath(data_dir) if os.path.isdir(data_dir) else data_dir
+        self.c_mount = os.path.normpath(c_mount)
+        self.disk_dir = disk_dir
+        self.disk_image = disk_image
+        self.golden_image = golden_image
+        self.extra_disks_json = os.path.join(self.disk_dir, "extra-disks.json")
+        self._lock = threading.Lock()
+        # Map staged cache path -> friendly original Win98 display label
+        self._staged_labels: dict[str, str] = {}
+
+    @staticmethod
+    def qmp_cmd(payload: dict, timeout: float = 4.0) -> tuple[bool, object]:
+        if not os.path.exists(QMP_SOCK):
+            return False, "QMP socket unavailable"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(QMP_SOCK)
+                f = s.makefile("rwb", buffering=0)
+                f.readline()  # QMP greeting
+                f.write(b'{"execute":"qmp_capabilities"}\n')
+                while True:
+                    ln = f.readline()
+                    if not ln:
+                        return False, "QMP closed during handshake"
+                    msg = json.loads(ln.decode("utf-8", errors="replace"))
+                    if "event" not in msg:
+                        break
+                f.write((json.dumps(payload) + "\n").encode("utf-8"))
+                while True:
+                    ln = f.readline()
+                    if not ln:
+                        return False, "QMP closed before reply"
+                    msg = json.loads(ln.decode("utf-8", errors="replace"))
+                    if "event" in msg:
+                        continue
+                    if "error" in msg:
+                        return False, msg["error"].get("desc", "QMP error")
+                    return True, msg.get("return")
+        except Exception as e:
+            return False, str(e)
+
+    @staticmethod
+    def _decode_mountinfo_path(s: str) -> str:
+        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+    def _active_drive_mounts(self) -> dict[str, dict]:
+        """Return {safe_label: {'mountpoint': mp, 'readonly': bool}} for active mounts in .win98-drives."""
+        drives_root = os.path.join(self.data_dir, ".win98-drives")
+        pfx = drives_root + "/"
+        out: dict[str, dict] = {}
+        try:
+            with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="ignore") as mf:
+                for ln in mf:
+                    parts = ln.split()
+                    if len(parts) < 6:
+                        continue
+                    mp = self._decode_mountinfo_path(parts[4])
+                    if not mp.startswith(pfx):
+                        continue
+                    rel = mp[len(pfx):]
+                    if "/" in rel or not rel:
+                        continue
+                    mopts = set(parts[5].split(","))
+                    # Also inspect superblock options after " - "
+                    if "-" in parts:
+                        di = parts.index("-")
+                        if di + 3 < len(parts):
+                            mopts |= set(parts[di + 3].split(","))
+                    out[rel] = {"mountpoint": mp, "readonly": ("ro" in mopts)}
+        except OSError:
+            pass
+        return out
+
+    def load_host_drives_map(self) -> dict[str, dict]:
+        try:
+            with open(HOST_DRIVES_JSON, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+        return {}
+
+    def save_host_drives_map(self, mapping: dict[str, dict]) -> None:
+        tmp = f"{HOST_DRIVES_JSON}.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(mapping, f, indent=2)
+                f.flush()
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, HOST_DRIVES_JSON)
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _fnv1a_32(data: bytes) -> int:
+        h = 2166136261
+        for b in data:
+            h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+        return h
+
+    def _resolve_viofs_path(self, base_dir: str, rel_parts: list[str]) -> str:
+        cur = base_dir
+        for comp in rel_parts:
+            if not comp or comp == ".":
+                continue
+            direct = os.path.join(cur, comp)
+            if os.path.exists(direct) or not os.path.isdir(cur):
+                cur = direct
+                continue
+            cl = comp.lower()
+            is_u = len(cl) >= 11 and cl.startswith("~u") and cl[10] == "_"
+            found = comp
+            try:
+                entries = os.listdir(cur)
+            except OSError:
+                entries = []
+            if is_u:
+                pfx = cl[:11]
+                for e in entries:
+                    if f"~u{self._fnv1a_32(os.fsencode(e)):08x}_" == pfx:
+                        found = e
+                        break
+            if found == comp:
+                for e in entries:
+                    if e.lower() == cl:
+                        found = e
+                        break
+            cur = os.path.join(cur, found)
+        return cur
+
+    def resolve_win98_path(self, raw: str) -> str:
+        s = (raw or "").strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            s = s[1:-1]
+        if not s:
+            return ""
+        if s.startswith("/"):
+            return s
+        sl = s.lower().replace("/", "\\")
+        if sl.startswith("c:\\") or sl == "c:":
+            rest = s[3:] if len(s) > 3 else ""
+            parts = [p for p in rest.replace("\\", "/").split("/") if p]
+            return os.path.join(self.c_mount, *parts) if parts else self.c_mount
+        if sl.startswith("l:\\") or sl == "l:":
+            rest = s[3:] if len(s) > 3 else ""
+            parts = [p for p in rest.replace("\\", "/").split("/") if p]
+            return self._resolve_viofs_path(self.data_dir, parts)
+        if len(sl) >= 2 and sl[1] == ":" and "e" <= sl[0] <= "z" and (len(sl) == 2 or sl[2] == "\\"):
+            hmap = self.load_host_drives_map()
+            rec = hmap.get(sl[0].upper())
+            if isinstance(rec, dict):
+                mp = str(rec.get("mountpoint", "")).strip()
+                if mp and os.path.isdir(mp):
+                    rest = s[3:] if len(s) > 3 else ""
+                    parts = [p for p in rest.replace("\\", "/").split("/") if p]
+                    return self._resolve_viofs_path(mp, parts)
+        if sl.startswith("\\\\viofs\\linux\\") or sl == "\\\\viofs\\linux":
+            rest = s[len("\\\\viofs\\linux"):].lstrip("\\/")
+            parts = [p for p in rest.replace("\\", "/").split("/") if p]
+            return self._resolve_viofs_path(self.data_dir, parts)
+        if sl.startswith("\\\\viofs\\drv_"):
+            tail = s[len("\\\\viofs\\"):].replace("/", "\\")
+            segs = [p for p in tail.split("\\") if p]
+            if segs and segs[0].lower().startswith("drv_"):
+                mp = os.path.join(self.data_dir, ".win98-drives", segs[0][4:])
+                if os.path.isdir(mp):
+                    return self._resolve_viofs_path(mp, segs[1:])
+        if sl.startswith("\\\\linuxhost\\shared\\") or sl == "\\\\linuxhost\\shared":
+            rest = s[len("\\\\linuxhost\\shared"):].lstrip("\\/")
+            parts = [p for p in rest.replace("\\", "/").split("/") if p]
+            return self._resolve_viofs_path(os.path.join(self.data_dir, "shared"), parts)
+        return s
+
+    def is_on_win98_c(self, linux_path: str) -> bool:
+        if not linux_path:
+            return False
+        norm = os.path.normpath(os.path.abspath(linux_path))
+        return norm == self.c_mount or norm.startswith(self.c_mount + "/")
+
+    def linux_to_display(self, linux_path: str) -> str:
+        if not linux_path:
+            return ""
+        if linux_path in self._staged_labels:
+            return self._staged_labels[linux_path]
+        norm = os.path.normpath(linux_path)
+        if norm.startswith("/dev/sr"):
+            return f"Physical CD/DVD ({norm})"
+        if norm.startswith(self.c_mount + "/"):
+            return "C:\\" + norm[len(self.c_mount) + 1:].replace("/", "\\")
+        hmap = self.load_host_drives_map()
+        for letter, rec in sorted(hmap.items()):
+            mp = os.path.normpath(str((rec or {}).get("mountpoint", "")))
+            if mp and mp != "/" and norm.startswith(mp + "/"):
+                return f"{letter}:\\" + norm[len(mp) + 1:].replace("/", "\\")
+        if norm.startswith(self.data_dir + "/"):
+            rel = norm[len(self.data_dir) + 1:]
+            if not rel.startswith("."):
+                return "L:\\" + rel.replace("/", "\\")
+        if norm.startswith(self.disk_dir + "/"):
+            return os.path.basename(norm)
+        return norm
+
+    def _get_stage_dir(self) -> str:
+        for cand in (ISO_STAGE_DIR, "/tmp/win98-iso-stage"):
+            try:
+                os.makedirs(cand, mode=0o755, exist_ok=True)
+                if os.access(cand, os.W_OK):
+                    return cand
+            except OSError:
+                continue
+        return tempfile.gettempdir()
+
+    def stage_c_file(self, linux_path: str) -> tuple[bool, str]:
+        """Copy a file stored on Win98 C:\\ FUSE mount to host cache so QEMU never deadlocks."""
+        try:
+            st = os.stat(linux_path)
+        except OSError as e:
+            return False, f"Cannot read file on C:\\: {e}"
+        if st.st_size <= 0:
+            return False, "File is empty"
+        stage_dir = self._get_stage_dir()
+        base = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(linux_path))[:64] or "disc.iso"
+        key = hashlib.sha256(f"{linux_path}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:12]
+        dst = os.path.join(stage_dir, f"{key}_{base}")
+        if os.path.isfile(dst):
+            try:
+                if os.path.getsize(dst) == st.st_size:
+                    self._staged_labels[dst] = f"{self.linux_to_display(linux_path)} (cached)"
+                    return True, dst
+            except OSError:
+                pass
+        tmp = f"{dst}.tmp.{os.getpid()}"
+        try:
+            with open(linux_path, "rb") as src_f, open(tmp, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dst)
+        except OSError as e:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            return False, f"Failed to stage C:\\ image to host cache: {e}"
+        # Trim cache to 4 most-recently used staged images (never delete currently mounted dst)
+        try:
+            cands = sorted(
+                (p for p in glob.glob(os.path.join(stage_dir, "*")) if os.path.isfile(p) and not p.endswith(".tmp")),
+                key=lambda p: os.path.getmtime(p),
+                reverse=True,
+            )
+            for old_p in cands[4:]:
+                if os.path.abspath(old_p) != os.path.abspath(dst):
+                    try:
+                        os.unlink(old_p)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        self._staged_labels[dst] = f"{self.linux_to_display(linux_path)} (cached)"
+        return True, dst
+
+    @staticmethod
+    def detect_physical_cd() -> str:
+        for cand in sorted(glob.glob("/dev/sr[0-9]*")):
+            if os.path.exists(cand) and os.access(cand, os.R_OK):
+                return cand
+        return ""
+
+    def cd_mount(self, raw_path: str) -> tuple[bool, str]:
+        lpath = self.resolve_win98_path(raw_path)
+        if not lpath or not os.path.isfile(lpath):
+            return False, f"ISO image not found: {raw_path}"
+        if not lpath.lower().endswith((".iso", ".img", ".bin")):
+            return False, "Selected file is not a disc image (.iso)"
+        mount_path = os.path.realpath(lpath)
+        staged = False
+        if self.is_on_win98_c(lpath):
+            ok_s, res_s = self.stage_c_file(lpath)
+            if not ok_s:
+                return False, res_s
+            mount_path = res_s
+            staged = True
+        ok, res = self.qmp_cmd({
+            "execute": "blockdev-change-medium",
+            "arguments": {"id": "cdrom0", "filename": mount_path, "format": "raw"},
+        })
+        if not ok:
+            return False, f"Mount CD failed: {res}"
+        bn = os.path.basename(lpath)
+        note = " (staged safely from C:\\)" if staged else ""
+        return True, f"Mounted {bn} to Virtual CD (D:){note}"
+
+    def cd_mount_physical(self) -> tuple[bool, str]:
+        sr = self.detect_physical_cd()
+        if not sr:
+            return False, "No readable physical CD/DVD drive (/dev/sr*) detected."
+        ok, res = self.qmp_cmd({
+            "execute": "blockdev-change-medium",
+            "arguments": {"id": "cdrom0", "filename": sr, "format": "raw"},
+        })
+        if not ok:
+            return False, f"Attach physical CD failed: {res}"
+        return True, f"Attached physical CD/DVD drive ({sr}) to D:"
+
+    def cd_eject(self) -> tuple[bool, str]:
+        ok, res = self.qmp_cmd({"execute": "eject", "arguments": {"id": "cdrom0", "force": True}})
+        if not ok:
+            return False, f"Eject CD failed: {res}"
+        return True, "Virtual CD (D:) ejected."
+
+    def floppy_mount(self, raw_path: str, readonly: bool = False) -> tuple[bool, str]:
+        lpath = self.resolve_win98_path(raw_path)
+        if not lpath or not os.path.isfile(lpath):
+            return False, f"Floppy image not found: {raw_path}"
+        if not lpath.lower().endswith((".img", ".ima", ".flp", ".vfd")):
+            return False, "Selected file is not a floppy image (.img / .ima / .flp)"
+        mount_path = os.path.realpath(lpath)
+        if self.is_on_win98_c(lpath):
+            if not readonly:
+                return False, "Floppy images on C:\\ must be Read-Only (or move to L:\\ for write access)."
+            ok_s, res_s = self.stage_c_file(lpath)
+            if not ok_s:
+                return False, res_s
+            mount_path = res_s
+        ro_mode = "read-only" if readonly else "read-write"
+        ok, res = self.qmp_cmd({
+            "execute": "blockdev-change-medium",
+            "arguments": {
+                "device": "floppy0",
+                "filename": mount_path,
+                "format": "raw",
+                "read-only-mode": ro_mode,
+            },
+        })
+        if not ok:
+            return False, f"Insert floppy failed: {res}"
+        mode_s = "Read-Only" if readonly else "Read-Write"
+        return True, f"Inserted {os.path.basename(lpath)} into Floppy (A:) [{mode_s}]"
+
+    def floppy_eject(self) -> tuple[bool, str]:
+        ok, res = self.qmp_cmd({"execute": "eject", "arguments": {"device": "floppy0", "force": True}})
+        if not ok:
+            return False, f"Eject floppy failed: {res}"
+        return True, "Floppy (A:) ejected."
+
+    def _protected_block_devs(self) -> set[str]:
+        prot: set[str] = set()
+        for p in ("/", "/boot", "/boot/efi", "/var", "/usr", "/etc",
+                  self.data_dir, self.disk_dir, os.path.dirname(self.disk_image)):
+            if not p or not os.path.exists(p):
+                continue
+            rc, out = run_cmd(["findmnt", "-n", "-o", "SOURCE", "--target", p], timeout=2.0)
+            src = (out or "").strip().split("[")[0] if rc == 0 else ""
+            if src.startswith("/dev/"):
+                try:
+                    prot.add(os.path.realpath(src))
+                except OSError:
+                    prot.add(src)
+        return prot
+
+    def list_host_drives(self) -> list[dict]:
+        """List non-OS / non-VM-disk host partitions (EXPLICIT OPT-IN ONLY — none auto-mounted!)."""
+        rc, out = run_cmd(
+            ["lsblk", "-J", "-b", "-o", "NAME,KNAME,PATH,TYPE,FSTYPE,MOUNTPOINTS,SIZE,LABEL,RM"],
+            timeout=3.0,
+        )
+        if rc != 0 or not out.strip().startswith("{"):
+            return []
+        try:
+            tree = json.loads(out).get("blockdevices", [])
+        except Exception:
+            return []
+
+        prot_devs = self._protected_block_devs()
+        prot_mps = {"/", "/boot", "/boot/efi", "/var", "/usr", "/etc", "[SWAP]"}
+        active_mps = self._active_drive_mounts()
+        hmap = self.load_host_drives_map()
+        drives_root = os.path.join(self.data_dir, ".win98-drives")
+
+        # Prune stale entries from host-drives.json that are no longer mounted
+        clean_map = {}
+        for ltr, rec in hmap.items():
+            if not isinstance(rec, dict):
+                continue
+            lbl = str(rec.get("label", ""))
+            if lbl and lbl in active_mps:
+                clean_map[ltr] = rec
+        if clean_map != hmap:
+            self.save_host_drives_map(clean_map)
+            hmap = clean_map
+
+        # Build reverse lookup by dev or label
+        by_dev: dict[str, tuple[str, dict]] = {}
+        by_lbl: dict[str, tuple[str, dict]] = {}
+        for ltr, rec in hmap.items():
+            if rec.get("dev"):
+                by_dev[str(rec["dev"])] = (ltr, rec)
+            if rec.get("label"):
+                by_lbl[str(rec["label"])] = (ltr, rec)
+
+        results: list[dict] = []
+
+        def walk(nodes, parent_rm: bool = False):
+            for n in nodes or []:
+                name = str(n.get("name") or "")
+                kname = str(n.get("kname") or name)
+                npath = str(n.get("path") or f"/dev/{name}")
+                real_n = os.path.realpath(npath) if os.path.exists(npath) else npath
+                mps = [m for m in (n.get("mountpoints") or []) if m]
+                rm = bool(n.get("rm")) or parent_rm
+                children = n.get("children") or []
+                if any(m in prot_mps for m in mps):
+                    prot_devs.add(real_n)
+                if children:
+                    walk(children, parent_rm=rm)
+                    continue
+                if any(name.startswith(p) for p in ("loop", "zram", "ram", "sr", "fd", "nbd")):
+                    continue
+                if real_n in prot_devs:
+                    continue
+                fstype = str(n.get("fstype") or "").strip().lower()
+                if not fstype or fstype in ("swap", "lvm2_member", "crypto_luks", "linux_raid_member", "zfs_member"):
+                    continue
+                raw_lbl = str(n.get("label") or "").strip()
+                safe_lbl = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_lbl).strip("_")[:24] or name
+                size_b = int(n.get("size") or 0)
+                size_mb = max(1, size_b // (1024 * 1024)) if size_b > 0 else 0
+
+                mounted = False
+                ro = False
+                letter = ""
+                share = f"DRV_{safe_lbl}"
+
+                # Match active mount either by host-drives.json record or direct .win98-drives mountpoint
+                if name in by_dev:
+                    letter, rec = by_dev[name]
+                    mlbl = str(rec.get("label", safe_lbl))
+                    if mlbl in active_mps:
+                        mounted = True
+                        ro = bool(active_mps[mlbl]["readonly"])
+                        share = f"DRV_{mlbl}"
+                else:
+                    for m in mps:
+                        if m.startswith(drives_root + "/"):
+                            mlbl = m[len(drives_root) + 1:].split("/", 1)[0]
+                            if mlbl in active_mps:
+                                mounted = True
+                                ro = bool(active_mps[mlbl]["readonly"])
+                                share = f"DRV_{mlbl}"
+                                if mlbl in by_lbl:
+                                    letter = by_lbl[mlbl][0]
+                                break
+
+                results.append({
+                    "dev": name,
+                    "kname": kname,
+                    "label": raw_lbl or name,
+                    "safe_label": safe_lbl,
+                    "fs": fstype,
+                    "share": share,
+                    "size_mb": min(0xFFFFFFFF, size_mb),
+                    "mounted": mounted,
+                    "readonly": ro,
+                    "drive_letter": letter,
+                    "removable": rm,
+                })
+
+        walk(tree)
+        return results[:TMEDIA_MAX_HDRIVES]
+
+    def mount_host_drive(self, dev: str, req_label: str, readonly: bool, pref_letter: int) -> tuple[bool, str]:
+        dev = (dev or "").strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$", dev):
+            return False, f"Invalid block device: {dev}"
+        safe_label = re.sub(r"[^A-Za-z0-9_-]+", "_", (req_label or "").strip()).strip("_")[:24] or dev
+        # Ensure unique safe_label among already-mounted host drives
+        active = self._active_drive_mounts()
+        hmap = self.load_host_drives_map()
+        if safe_label in active:
+            # Check if it's already mounted for this exact dev
+            for ltr, rec in hmap.items():
+                if rec.get("dev") == dev and rec.get("label") == safe_label:
+                    return True, f"{safe_label} is already mounted as {ltr}:\\"
+            safe_label = f"{safe_label[:16]}_{dev[:7]}"
+
+        # Pick letter (prefer Win98's suggested free letter M..Z)
+        used_letters = set(hmap.keys()) | {"A", "B", "C", "D", "L"}
+        letter = ""
+        if 69 <= pref_letter <= 90:
+            cand = chr(pref_letter)
+            if cand not in used_letters:
+                letter = cand
+        if not letter:
+            for c in "MNOPQRSTUVWXYZEFGHIJK":
+                if c not in used_letters:
+                    letter = c
+                    break
+        if not letter:
+            return False, "No free Windows 98 drive letters available."
+
+        staged = os.path.join(RUN_DIR, "pending-host-mount.json")
+        tmp = f"{staged}.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"dev": dev, "label": safe_label, "readonly": bool(readonly)}, f)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, staged)
+        except OSError as e:
+            return False, f"Failed to stage mount request: {e}"
+
+        rc, out = run_cmd(["sudo", "-n", "/usr/local/bin/win98-ctl", "mount-host-drive"], timeout=15.0)
+        res = {}
+        for ln in reversed((out or "").splitlines()):
+            ln = ln.strip()
+            if ln.startswith("{") and ln.endswith("}"):
+                try:
+                    res = json.loads(ln)
+                    break
+                except Exception:
+                    pass
+        if rc != 0 or not res.get("ok"):
+            err = res.get("error") or (out or "").strip() or f"mount-host-drive failed (rc={rc})"
+            return False, str(err)[:150]
+
+        actual_lbl = str(res.get("label") or safe_label)
+        hmap[letter] = {
+            "dev": dev,
+            "label": actual_lbl,
+            "share": str(res.get("share") or f"DRV_{actual_lbl}"),
+            "mountpoint": str(res.get("mountpoint") or os.path.join(self.data_dir, ".win98-drives", actual_lbl)),
+            "readonly": bool(readonly),
+            "fstype": str(res.get("fstype") or ""),
+        }
+        self.save_host_drives_map(hmap)
+        mode_s = "Read-Only" if readonly else "Read-Write"
+        return True, f"Mounted /dev/{dev} ({actual_lbl}) as {letter}:\\ [{mode_s}]"
+
+    def unmount_host_drive(self, arg: str) -> tuple[bool, str]:
+        arg = (arg or "").strip()
+        hmap = self.load_host_drives_map()
+        label = arg
+        if label.lower().startswith("drv_"):
+            label = label[4:]
+        rm_letter = ""
+        for ltr, rec in list(hmap.items()):
+            if rec.get("label") == label or rec.get("dev") == arg or rec.get("share") == arg:
+                label = str(rec.get("label") or label)
+                rm_letter = ltr
+                break
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$", label):
+            return False, f"Unknown mounted host drive: {arg}"
+
+        staged = os.path.join(RUN_DIR, "pending-host-unmount.json")
+        tmp = f"{staged}.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"label": label}, f)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, staged)
+        except OSError as e:
+            return False, f"Failed to stage unmount request: {e}"
+
+        rc, out = run_cmd(["sudo", "-n", "/usr/local/bin/win98-ctl", "unmount-host-drive"], timeout=15.0)
+        res = {}
+        for ln in reversed((out or "").splitlines()):
+            ln = ln.strip()
+            if ln.startswith("{") and ln.endswith("}"):
+                try:
+                    res = json.loads(ln)
+                    break
+                except Exception:
+                    pass
+        if rc != 0 or not res.get("ok"):
+            err = res.get("error") or (out or "").strip() or f"unmount failed (rc={rc})"
+            return False, str(err)[:150]
+
+        if rm_letter and rm_letter in hmap:
+            hmap.pop(rm_letter, None)
+            self.save_host_drives_map(hmap)
+        ltr_s = f" ({rm_letter}:)" if rm_letter else ""
+        return True, f"Safely ejected {label}{ltr_s}"
+
+    def _load_extra_disks(self) -> list[dict]:
+        try:
+            with open(self.extra_disks_json, "r", encoding="utf-8") as f:
+                items = json.load(f)
+            if isinstance(items, list):
+                return [it for it in items if isinstance(it, dict) and it.get("path")][:TMEDIA_MAX_VDISKS]
+        except Exception:
+            pass
+        return []
+
+    def _save_extra_disks(self, items: list[dict]) -> tuple[bool, str]:
+        try:
+            os.makedirs(self.disk_dir, exist_ok=True)
+            tmp = f"{self.extra_disks_json}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items[:TMEDIA_MAX_VDISKS], f, indent=2)
+                f.flush()
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.extra_disks_json)
+            return True, ""
+        except OSError as e:
+            return False, f"Cannot save extra-disks.json: {e}"
+
+    @staticmethod
+    def _probe_disk_info(path: str) -> tuple[str, int]:
+        """Return (format, virtual_size_mb) using qemu-img info."""
+        rc, out = run_cmd(["qemu-img", "info", "--output=json", path], timeout=4.0)
+        if rc == 0 and out.strip().startswith("{"):
+            try:
+                info = json.loads(out)
+                fmt = str(info.get("format") or "raw").lower()
+                if fmt not in ("qcow2", "raw", "vmdk", "vpc"):
+                    fmt = "raw"
+                vsz = int(info.get("virtual-size") or 0)
+                return fmt, max(1, vsz // (1024 * 1024)) if vsz > 0 else 0
+            except Exception:
+                pass
+        ext = os.path.splitext(path)[1].lower()
+        fmt = {".qcow2": "qcow2", ".vmdk": "vmdk", ".vhd": "vpc"}.get(ext, "raw")
+        try:
+            sz = os.path.getsize(path) // (1024 * 1024)
+        except OSError:
+            sz = 0
+        return fmt, sz
+
+    def attach_vdisk(self, raw_path: str, readonly: bool = False) -> tuple[bool, str]:
+        items = self._load_extra_disks()
+        if len(items) >= TMEDIA_MAX_VDISKS:
+            return False, f"Maximum {TMEDIA_MAX_VDISKS} extra virtual disks already attached (SCSI 2..7)."
+        lpath = self.resolve_win98_path(raw_path)
+        if not lpath:
+            return False, "No virtual disk path provided."
+        # Also allow bare filenames inside WIN98_DISK_DIR
+        if not lpath.startswith("/") and "/" not in lpath and "\\" not in lpath:
+            cand = os.path.join(self.disk_dir, lpath)
+            if os.path.isfile(cand):
+                lpath = cand
+        if not os.path.isfile(lpath):
+            return False, f"Virtual disk image not found: {raw_path}"
+        if self.is_on_win98_c(lpath):
+            return False, "Cannot attach a virtual disk on C:\\ (move it to L:\\ or a host drive first)."
+        rp = os.path.realpath(lpath)
+        if "," in rp or ":" in rp:
+            return False, "Disk path cannot contain commas or colons."
+        blocked = {os.path.realpath(self.disk_image), os.path.realpath(self.golden_image)}
+        if rp in blocked:
+            return False, "Cannot attach the main Windows 98 system disk as an extra disk."
+        if any(os.path.realpath(str(it.get("path", ""))) == rp for it in items):
+            return False, "That virtual disk is already attached."
+        fmt, sz_mb = self._probe_disk_info(rp)
+        items.append({"path": rp, "format": fmt, "readonly": bool(readonly)})
+        ok, err = self._save_extra_disks(items)
+        if not ok:
+            return False, err
+        return True, f"Attached {os.path.basename(rp)} ({fmt}, {sz_mb} MB) — restart Win98 to activate."
+
+    def create_vdisk(self, name_or_path: str, size_gb: int) -> tuple[bool, str]:
+        items = self._load_extra_disks()
+        if len(items) >= TMEDIA_MAX_VDISKS:
+            return False, f"Maximum {TMEDIA_MAX_VDISKS} extra virtual disks already attached (SCSI 2..7)."
+        if size_gb < 1 or size_gb > 2048:
+            return False, "Disk size must be between 1 GB and 2048 GB."
+        raw = (name_or_path or "").strip()
+        if not raw:
+            return False, "Please enter a name for the new virtual disk."
+        if ":" in raw or "\\" in raw or "/" in raw:
+            lpath = self.resolve_win98_path(raw)
+            if self.is_on_win98_c(lpath):
+                return False, "Cannot create a virtual disk on C:\\ (save to L:\\ or leave as bare name)."
+            if not lpath.lower().endswith(".qcow2"):
+                lpath += ".qcow2"
+            parent = os.path.dirname(lpath)
+            if not parent or not os.path.isdir(parent):
+                return False, f"Target folder does not exist: {parent}"
+        else:
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._")[:48]
+            if not safe:
+                return False, "Invalid virtual disk name."
+            if not safe.lower().endswith(".qcow2"):
+                safe += ".qcow2"
+            os.makedirs(self.disk_dir, exist_ok=True)
+            lpath = os.path.join(self.disk_dir, safe)
+        if "," in lpath or ":" in lpath:
+            return False, "Target path cannot contain commas or colons."
+        if os.path.exists(lpath):
+            return False, f"File already exists: {os.path.basename(lpath)}"
+        rc, out = run_cmd(["qemu-img", "create", "-f", "qcow2", lpath, f"{size_gb}G"], timeout=15.0)
+        if rc != 0:
+            return False, f"qemu-img create failed: {(out or '').strip()[:100]}"
+        try:
+            os.chmod(lpath, 0o644)
+        except OSError:
+            pass
+        rp = os.path.realpath(lpath)
+        items.append({"path": rp, "format": "qcow2", "readonly": False})
+        ok, err = self._save_extra_disks(items)
+        if not ok:
+            return False, err
+        return True, f"Created {os.path.basename(rp)} ({size_gb} GB) — restart Win98 & run FDISK/Format."
+
+    def detach_vdisk(self, idx: int, arg_path: str = "") -> tuple[bool, str]:
+        items = self._load_extra_disks()
+        if not items:
+            return False, "No extra virtual disks are attached."
+        if 0 <= idx < len(items):
+            rem = items.pop(idx)
+        else:
+            return False, "Select a virtual disk to detach."
+        ok, err = self._save_extra_disks(items)
+        if not ok:
+            return False, err
+        return True, f"Detached {os.path.basename(str(rem.get('path', '')))} (file kept on disk) — restart Win98."
+
+    def query_state(self) -> dict:
+        with self._lock:
+            ok_qb, blk_list = self.qmp_cmd({"execute": "query-block"}, timeout=2.5)
+            blocks = blk_list if (ok_qb and isinstance(blk_list, list)) else []
+
+            cd_inserted = False
+            cd_is_phys = False
+            cd_label = ""
+            flp_inserted = False
+            flp_ro = False
+            flp_label = ""
+            live_extra_paths: set[str] = set()
+
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                dev = str(b.get("device") or "")
+                qdev = str(b.get("qdev") or "")
+                ins = b.get("inserted") if isinstance(b.get("inserted"), dict) else None
+                fname = str(ins.get("file") or "") if ins else ""
+                if dev == "hostcd0" or qdev == "cdrom0" or qdev.endswith("/cdrom0"):
+                    if fname:
+                        cd_inserted = True
+                        cd_is_phys = fname.startswith("/dev/sr")
+                        cd_label = self.linux_to_display(fname)
+                elif dev == "floppy0":
+                    if fname:
+                        flp_inserted = True
+                        flp_ro = bool(ins.get("ro"))
+                        flp_label = self.linux_to_display(fname)
+                elif dev.startswith("extradisk") and fname:
+                    live_extra_paths.add(os.path.realpath(fname))
+
+            phys_dev = self.detect_physical_cd()
+            hdrives = self.list_host_drives()
+
+            cfg_disks = self._load_extra_disks()
+            vdisks = []
+            cfg_real_set: set[str] = set()
+            for idx, it in enumerate(cfg_disks):
+                p = str(it.get("path") or "")
+                rp = os.path.realpath(p) if os.path.exists(p) else p
+                cfg_real_set.add(rp)
+                fmt, sz_mb = self._probe_disk_info(p) if os.path.isfile(p) else (str(it.get("format") or "qcow2"), 0)
+                vdisks.append({
+                    "path": self.linux_to_display(p),
+                    "format": fmt,
+                    "size_mb": min(0xFFFFFFFF, sz_mb),
+                    "scsi_id": 2 + idx,
+                    "readonly": bool(it.get("readonly")),
+                    "active_in_vm": (rp in live_extra_paths),
+                })
+
+            vdisk_reboot_req = (cfg_real_set != live_extra_paths)
+            return {
+                "cd_inserted": cd_inserted,
+                "cd_is_phys": cd_is_phys,
+                "cd_phys_avail": bool(phys_dev),
+                "cd_phys_dev": phys_dev,
+                "cd_label": cd_label,
+                "flp_inserted": flp_inserted,
+                "flp_ro": flp_ro,
+                "flp_label": flp_label,
+                "hdrives": hdrives,
+                "vdisks": vdisks,
+                "vdisk_reboot_req": vdisk_reboot_req,
+                "default_disk_dir": self.disk_dir,
+            }
+
+    def handle_req(self, op: int, flags: int, param: int, arg: str, path: str) -> tuple[bool, str]:
+        ro = bool(flags & TMEDIA_FLAG_RO)
+        if op == TMEDIA_REFRESH:
+            return True, "Refreshed."
+        if op == TMEDIA_CD_MOUNT:
+            return self.cd_mount(path)
+        if op == TMEDIA_CD_PHYS:
+            return self.cd_mount_physical()
+        if op == TMEDIA_CD_EJECT:
+            return self.cd_eject()
+        if op == TMEDIA_FLP_MOUNT:
+            return self.floppy_mount(path, readonly=ro)
+        if op == TMEDIA_FLP_EJECT:
+            return self.floppy_eject()
+        if op == TMEDIA_HDRV_MOUNT:
+            return self.mount_host_drive(arg, path, readonly=ro, pref_letter=param)
+        if op == TMEDIA_HDRV_UNMOUNT:
+            return self.unmount_host_drive(arg)
+        if op == TMEDIA_VDISK_ATTACH:
+            return self.attach_vdisk(path, readonly=ro)
+        if op == TMEDIA_VDISK_CREATE:
+            return self.create_vdisk(path, int(param))
+        if op == TMEDIA_VDISK_DETACH:
+            return self.detach_vdisk(int(param), arg)
+        return False, f"Unknown media op ({op})"
 
 
 class HostSysMonBackend:
@@ -2213,6 +3080,10 @@ class PortalTrayDaemon:
         self.log_dir = os.environ.get("WIN98_LOG_DIR", "/var/log/win98-appliance")
         self.data_dir = os.environ.get("WIN98_DATA_DIR") or os.path.expanduser("~")
         self.c_mount = os.environ.get("WIN98_C_MOUNT", "/mnt/win98/C")
+        self.disk_dir = os.environ.get("WIN98_DISK_DIR", "/var/lib/win98-disks")
+        self.disk_image = os.environ.get("WIN98_DISK_IMAGE", os.path.join(self.disk_dir, "win98.qcow2"))
+        self.golden_image = os.environ.get("WIN98_GOLDEN_IMAGE", os.path.join(self.disk_dir, "win98-golden.qcow2.bak"))
+        self.media = HostMediaBackend(self.data_dir, self.c_mount, self.disk_dir, self.disk_image, self.golden_image)
         self.update_status_path = "/var/cache/win98-appliance/updates/status.json"
         self.update_status: dict = {}
         self._notified_update_ver = ""
@@ -2440,6 +3311,76 @@ class PortalTrayDaemon:
 
     def send_open_dialog(self, dlg_id: int) -> None:
         self.send_msg(TMSG_OPEN_DIALOG, struct.pack("<B3s", dlg_id, b"\x00\x00\x00"))
+
+    def send_media_state(self, st: dict | None = None) -> None:
+        if st is None:
+            st = self.media.query_state()
+        hdrives = list(st.get("hdrives") or [])[:TMEDIA_MAX_HDRIVES]
+        vdisks = list(st.get("vdisks") or [])[:TMEDIA_MAX_VDISKS]
+        buf = bytearray(struct.pack(
+            MEDIA_STATE_FMT,
+            1 if st.get("cd_inserted") else 0,
+            1 if st.get("cd_is_phys") else 0,
+            1 if st.get("cd_phys_avail") else 0,
+            1 if st.get("flp_inserted") else 0,
+            1 if st.get("flp_ro") else 0,
+            len(hdrives),
+            len(vdisks),
+            1 if st.get("vdisk_reboot_req") else 0,
+            cp1252_fixed(str(st.get("cd_label") or ""), 160),
+            cp1252_fixed(str(st.get("cd_phys_dev") or ""), 32),
+            cp1252_fixed(str(st.get("flp_label") or ""), 160),
+            cp1252_fixed(str(st.get("default_disk_dir") or ""), 128),
+        ))
+        for d in hdrives:
+            ltr_s = str(d.get("drive_letter") or "")
+            ltr_b = ltr_s[0].upper().encode("ascii", errors="ignore") if ltr_s else b"\x00"
+            if len(ltr_b) != 1:
+                ltr_b = b"\x00"
+            buf += struct.pack(
+                MEDIA_HDRIVE_FMT,
+                cp1252_fixed(str(d.get("dev") or ""), 24),
+                cp1252_fixed(str(d.get("label") or ""), 32),
+                cp1252_fixed(str(d.get("fs") or ""), 16),
+                cp1252_fixed(str(d.get("share") or ""), 32),
+                int(d.get("size_mb") or 0) & 0xFFFFFFFF,
+                1 if d.get("mounted") else 0,
+                1 if d.get("readonly") else 0,
+                ltr_b,
+                1 if d.get("removable") else 0,
+            )
+        for v in vdisks:
+            buf += struct.pack(
+                MEDIA_VDISK_FMT,
+                cp1252_fixed(str(v.get("path") or ""), 192),
+                cp1252_fixed(str(v.get("format") or "qcow2"), 12),
+                int(v.get("size_mb") or 0) & 0xFFFFFFFF,
+                int(v.get("scsi_id") or 2) & 0xFF,
+                1 if v.get("readonly") else 0,
+                1 if v.get("active_in_vm") else 0,
+                0,
+            )
+        self.send_msg(TMSG_MEDIA_STATE, bytes(buf))
+
+    def _mount_iso_explorer_worker(self, iso_path: str) -> None:
+        ico = self.renderer.render_svg(SVG_DISC_ICON, 32)
+        if self.media.is_on_win98_c(iso_path):
+            self.send_notify(
+                "Virtual CD (D:)",
+                "Staging disc image from C:\\...",
+                f"Caching {os.path.basename(iso_path)} safely to host before mounting.",
+                bgra32=ico, timeout_ms=4000,
+            )
+        ok, msg = self.media.cd_mount(iso_path)
+        self.send_media_state()
+        if ok:
+            nid = self.send_notify("Virtual CD (D:)", "Disc Image Mounted", msg, bgra32=ico, timeout_ms=5000)
+            with self.notif_lock:
+                self.notif_open_paths[nid] = "D:\\"
+            time.sleep(0.35)
+            send_unix_cmd(BRIDGE_SOCK, "SHELL_EXEC EXPLORER.EXE\tD:\\\t\n", timeout=2.5)
+        else:
+            self.send_notify("Virtual CD (D:)", "Failed to Mount ISO", msg, bgra32=ico, timeout_ms=7000)
 
     def send_deb_info(self, session_id: int, info: dict) -> bool:
         folders = list(info.get("folders") or [])[:TDEB_MAX_SM_FOLDERS]
@@ -2981,19 +3922,28 @@ class PortalTrayDaemon:
                 self.send_open_dialog(TDLG_SYSMON)
             else:
                 upd = self._load_update_status()
+                m_st = self.media.query_state()
                 items = [
                     {"id": 1, "flags": 0, "label": "Open Host System Monitor..."},
-                    {"id": 2, "flags": 0, "label": "Open Linux Terminal"},
-                    {"id": 3, "flags": TMENU_SEP, "label": ""},
-                    {"id": 4, "flags": 0, "label": "Sync Linux Apps & Icons"},
-                    {"id": 5, "flags": TMENU_SEP, "label": ""},
+                    {"id": 2, "flags": 0, "label": "Drives & Media..."},
                 ]
                 acts = {
                     1: ("open_sysmon", None),
-                    2: ("open_term", None),
-                    4: ("sync_apps", None),
+                    2: ("open_media", None),
                 }
-                mid = 6
+                mid = 3
+                if m_st.get("cd_inserted"):
+                    items.append({"id": mid, "flags": 0, "label": "Eject Virtual CD (D:)"})
+                    acts[mid] = ("eject_cd", None)
+                    mid += 1
+                items.append({"id": mid, "flags": 0, "label": "Open Linux Terminal"})
+                acts[mid] = ("open_term", None)
+                mid += 1
+                items.append({"id": mid, "flags": TMENU_SEP, "label": ""}); mid += 1
+                items.append({"id": mid, "flags": 0, "label": "Sync Linux Apps & Icons"})
+                acts[mid] = ("sync_apps", None)
+                mid += 1
+                items.append({"id": mid, "flags": TMENU_SEP, "label": ""}); mid += 1
                 if upd.get("update_available") and upd.get("latest"):
                     ver = str(upd.get("latest"))[:16]
                     items.append({"id": mid, "flags": 0, "label": f"Install Update v{ver} (Snapshot + Reboot)"})
@@ -3065,6 +4015,14 @@ class PortalTrayDaemon:
                 self.sysmon_open_until = time.time() + 120.0
                 self.send_sysmon_data()
                 self.send_open_dialog(TDLG_SYSMON)
+            elif kind == "open_media":
+                self.send_media_state()
+                self.send_open_dialog(TDLG_MEDIA)
+            elif kind == "eject_cd":
+                ok, msg = self.media.cd_eject()
+                self.send_media_state()
+                self.send_notify("Virtual CD (D:)", "Virtual CD Ejected" if ok else "Eject Failed",
+                                 msg, bgra32=self.renderer.render_svg(SVG_DISC_ICON, 32), timeout_ms=4000)
             elif kind == "open_term":
                 send_unix_cmd(BRIDGE_SOCK, "LAUNCH_PORTAL term\t\n")
             elif kind == "sync_apps":
@@ -3837,6 +4795,18 @@ class PortalTrayDaemon:
                     threading.Thread(target=self._run_deb_install, args=(sid, sess, flags, sm_folder), daemon=True).start()
                 else:
                     threading.Thread(target=self._run_deb_remove, args=(sid, sess), daemon=True).start()
+        elif mtype == TMSG_MEDIA_REQ and len(payload) >= 332:
+            op, flags, _, param, arg_b, path_b = struct.unpack(MEDIA_REQ_FMT, payload[:332])
+            arg_s = arg_b.split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
+            path_s = path_b.split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
+            def _do_media():
+                if op == TMEDIA_REFRESH:
+                    self.send_media_state()
+                    return
+                ok, msg = self.media.handle_req(op, flags, param, arg_s, path_s)
+                self.send_action_result(ok, TRES_MEDIA, msg)
+                self.send_media_state()
+            threading.Thread(target=_do_media, daemon=True).start()
 
     # -------------------------------------------------------------------------
     # TCP Server Thread (127.0.0.1:9900) & Unix Control Socket Thread
@@ -4090,6 +5060,22 @@ class PortalTrayDaemon:
                         self.send_sysmon_data()
                         self.send_open_dialog(TDLG_SYSMON)
                         c.sendall(b"OK\n")
+                    elif line == "OPEN_MEDIA":
+                        self.send_media_state()
+                        self.send_open_dialog(TDLG_MEDIA)
+                        c.sendall(b"OK\n")
+                    elif line.startswith("MOUNT_ISO "):
+                        iso_raw = line[10:].strip()
+                        iso_p = self.media.resolve_win98_path(iso_raw)
+                        if iso_p and os.path.isfile(iso_p):
+                            threading.Thread(
+                                target=self._mount_iso_explorer_worker,
+                                args=(iso_p,),
+                                daemon=True,
+                            ).start()
+                            c.sendall(b"OK\n")
+                        else:
+                            c.sendall(b"ERR not_found\n")
                     elif line == "SHUTDOWN":
                         with self.conn_lock:
                             has_cli = bool(self.client_sock)

@@ -1,0 +1,9 @@
+#include <windows.h>
+
+101 ICON "media_cpl.ico"
+
+STRINGTABLE
+BEGIN
+    102 "Drives & Media"
+    103 "Mount ISO disc images, floppy disks, opt-in host drives, and virtual hard disks."
+END

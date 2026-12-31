@@ -185,8 +185,12 @@ typedef struct vio_vq {
 
 typedef struct viofs_res {
     void *ifs_res;
+    u32   root_fid;         /* P9_ROOT_FID for LINUX, or walked fid under .win98-drives/<name> for DRV_<name> */
+    u8    is_home_root;     /* 1 = L:\ home root (filter dotfiles/.qcow2), 0 = mounted host drive share */
+    u8    pad0;
     u16   cwc_name;
     u16   wsz_name[64];
+    struct viofs_res *next;
 } viofs_res_t;
 
 typedef struct viofs_file {
@@ -202,9 +206,9 @@ typedef struct viofs_find {
     u64  cookie;
     u32  attr_mask;
     u8   is_root;
+    u8   filter_root;
     u8   eof;
     u8   dot_state;         /* 0='.', 1='..', 2=entries */
-    u8   pad;
     int  match_sem;
     u16  pat[VIOFS_MAX_NAME_WCH];
     u8  *buf;               /* buffered Rreaddir data */
@@ -216,10 +220,11 @@ typedef struct viofs_dos_srch {
     u8   used;
     u8   gen;
     u8   is_root;
+    u8   filter_root;
     u8   eof;
     u8   dot_state;
     u8   f_attr;
-    u16  pad;
+    u8   pad;
     u32  dir_fid;
     u64  cookie;
     char fcb_pat[11];
@@ -274,7 +279,7 @@ typedef struct viofs_dev {
 
     int   provider_id;
     void *mutex;
-    viofs_res_t *active_res;
+    viofs_res_t *res_list;
 
     u32 ops_count;
 
@@ -883,6 +888,7 @@ static int errno_to_dos(u32 err) {
         case LINUX_EROFS:       return IFS_ERR_WRITE_PROTECT;
         case LINUX_EBUSY:       return IFS_ERR_SHARING_VIOLATION;
         case LINUX_EEXIST:      return IFS_ERR_FILE_EXISTS;
+        case LINUX_EXDEV:       return IFS_ERR_NOT_SAME_DEVICE;
         case LINUX_EINVAL:      return IFS_ERR_INVALID_PARAMETER;
         case LINUX_EMFILE:      return IFS_ERR_TOO_MANY_OPEN_FILES;
         case LINUX_ENOSPC:      return IFS_ERR_DISK_FULL;
@@ -1333,13 +1339,23 @@ static u32 resolve_in_dir(u32 dir_fid, int is_root, const u16 *pwc, u32 cwc,
     return LINUX_ENOENT;
 }
 
+static u32 res_root_fid(const viofs_res_t *res) {
+    return (res && res->root_fid != P9_NOFID) ? res->root_fid : P9_ROOT_FID;
+}
+
+static int res_is_home(const viofs_res_t *res) {
+    return (!res || res->is_home_root) ? 1 : 0;
+}
+
 /* Walk an IFSMgr ParsedPath skipping the last `skip_last` components.
  * Returns a fresh walked fid in *out_fid (caller must p9_clunk!),
- * sets *out_is_root = 1 if walked result is the root directory. */
-static u32 walk_ppath(const ifs_ppath_t *pp, u32 skip_last, u32 *out_fid, int *out_is_root) {
+ * sets *out_is_root = 1 if walked result is the share root directory. */
+static u32 walk_ppath(const viofs_res_t *res, const ifs_ppath_t *pp, u32 skip_last,
+                      u32 *out_fid, int *out_is_root) {
     const u8 *end = (const u8 *)pp + pp->pp_totalLength;
     const ifs_pe_t *pe;
     u32 count = 0, i, cur_fid, err;
+    int home_root = res_is_home(res);
     char *real_name = g_fs.scr->walk_name;
     u16 real_len = 0;
 
@@ -1348,13 +1364,13 @@ static u32 walk_ppath(const ifs_ppath_t *pp, u32 skip_last, u32 *out_fid, int *o
     if (skip_last > count) skip_last = count;
     count -= skip_last;
 
-    err = p9_walk_clone(P9_ROOT_FID, &cur_fid);
+    err = p9_walk_clone(res_root_fid(res), &cur_fid);
     if (err) return err;
 
     for (pe = pp->pp_elements, i = 0; i < count; pe = IFS_NEXT_PE(pe), i++) {
         u32 next_fid = P9_NOFID;
         u32 cwc = IFS_PE_CWC(pe);
-        err = resolve_in_dir(cur_fid, (i == 0), pe->pe_unichars, cwc,
+        err = resolve_in_dir(cur_fid, (i == 0 && home_root), pe->pe_unichars, cwc,
                              real_name, VIOFS_MAX_NAME_UTF8, &real_len);
         if (err) {
             p9_clunk(cur_fid);
@@ -1507,10 +1523,35 @@ static int is_our_server(const ifs_pe_t *pe) {
     return 1;
 }
 
+static int share_name_eq_nocase(const u16 *a, u32 alen, const u16 *b, u32 blen) {
+    u32 i;
+    if (alen != blen) return 0;
+    for (i = 0; i < alen; i++) {
+        u16 ca = a[i], cb = b[i];
+        if (ca >= 'a' && ca <= 'z') ca = (u16)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (u16)(cb - 'a' + 'A');
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+static int share_is_drv_prefix(const u16 *pwc, u32 cwc) {
+    static const char pfx[] = "DRV_";
+    u32 i;
+    if (cwc <= 4u) return 0;
+    for (i = 0; i < 4u; i++) {
+        u16 c = pwc[i];
+        if (c >= 'a' && c <= 'z') c = (u16)(c - 'a' + 'A');
+        if (c != (u16)(u8)pfx[i]) return 0;
+    }
+    return 1;
+}
+
 static int __cdecl viofs_net_connect(ifs_ioreq_t *pir) {
     ifs_ppath_t *pp = pir->ir_ppath;
     ifs_pe_t *pe_srv, *pe_shr;
     u32 cwc_shr;
+    viofs_res_t *found = 0, *cur;
 
     if (!pp || IFS_IS_ROOT(pp)) {
         pir->ir_error = IFS_ERR_BAD_NETPATH;
@@ -1538,31 +1579,86 @@ static int __cdecl viofs_net_connect(ifs_ioreq_t *pir) {
         pir->ir_error = IFS_ERR_UNEXP_NET_ERR;
         return pir->ir_error;
     }
-    if (!g_fs.active_res) {
+    for (cur = g_fs.res_list; cur; cur = cur->next) {
+        if (share_name_eq_nocase(cur->wsz_name, cur->cwc_name, pe_shr->pe_unichars, cwc_shr)) {
+            found = cur;
+            break;
+        }
+    }
+    if (!found) {
         viofs_res_t *res;
+        u32 share_fid = P9_ROOT_FID;
+        u8  is_home   = 1u;
+
         if (pir->ir_options & RESOPT_NO_CREATE) {
             FS_UNLOCK();
             pir->ir_error = IFS_ERR_BAD_NET_NAME;
             return pir->ir_error;
         }
+
+        if (share_is_drv_prefix(pe_shr->pe_unichars, cwc_shr)) {
+            /* \\VIOFS\DRV_<name> -> walked root fid under .win98-drives/<name> (hidden from L:\!) */
+            char sub[64];
+            u32 i, slen = 0, dir_fid = P9_NOFID, sub_fid = P9_NOFID, err;
+            p9_attr_t attr;
+            for (i = 4u; i < cwc_shr && slen + 1u < sizeof(sub); i++) {
+                u16 c = pe_shr->pe_unichars[i];
+                if (c < 0x20u || c > 0x7Eu || c == '/' || c == '\\') { slen = 0; break; }
+                sub[slen++] = (char)c;
+            }
+            sub[slen] = '\0';
+            if (slen == 0 || (slen == 1u && sub[0] == '.') ||
+                (slen == 2u && sub[0] == '.' && sub[1] == '.')) {
+                FS_UNLOCK();
+                pir->ir_error = IFS_ERR_BAD_NET_NAME;
+                return pir->ir_error;
+            }
+            err = p9_walk_one(P9_ROOT_FID, ".win98-drives", 13u, &dir_fid);
+            if (!err) {
+                err = p9_walk_one(dir_fid, sub, (u16)slen, &sub_fid);
+                p9_clunk(dir_fid);
+            }
+            if (!err) {
+                err = p9_getattr(sub_fid, &attr);
+                if (!err && (attr.mode & P9_S_IFMT) != P9_S_IFDIR) err = LINUX_ENOTDIR;
+            }
+            if (err) {
+                if (sub_fid != P9_NOFID) p9_clunk(sub_fid);
+                FS_UNLOCK();
+                pir->ir_error = IFS_ERR_BAD_NET_NAME;
+                return pir->ir_error;
+            }
+            share_fid = sub_fid;
+            is_home   = 0u;
+        }
+
         res = (viofs_res_t *)vmm_HeapAllocate(sizeof(*res), HEAPZEROINIT);
         if (!res) {
+            if (share_fid != P9_ROOT_FID && share_fid != P9_NOFID) p9_clunk(share_fid);
             FS_UNLOCK();
             pir->ir_error = IFS_ERR_NOT_ENOUGH_MEMORY;
             return pir->ir_error;
         }
-        res->ifs_res  = pir->ir_fh;
-        res->cwc_name = (u16)cwc_shr;
+        res->ifs_res      = pir->ir_fh;
+        res->root_fid     = share_fid;
+        res->is_home_root = is_home;
+        res->cwc_name     = (u16)cwc_shr;
         k_memcpy(res->wsz_name, pe_shr->pe_unichars, cwc_shr * 2u);
-        g_fs.active_res = res;
-        dbg_str("[viofs9] Connected \\\\VIOFS\\LINUX\r\n");
+        res->next         = g_fs.res_list;
+        g_fs.res_list     = res;
+        found             = res;
+        if (is_home) {
+            dbg_str("[viofs9] Connected \\\\VIOFS\\LINUX\r\n");
+        } else {
+            dbg_str("[viofs9] Connected host drive share \\\\VIOFS\\DRV_...\r\n");
+        }
     } else {
-        pir->ir_fh = g_fs.active_res->ifs_res;
+        pir->ir_fh = found->ifs_res;
     }
-    pir->ir_rh = g_fs.active_res;
+    pir->ir_rh = found;
     FS_UNLOCK();
 
-    pir->ir_length = 2u; /* ir_pathSkip = 2 (skip \\VIOFS and LINUX) */
+    pir->ir_length = 2u; /* ir_pathSkip = 2 (skip \\VIOFS and <share>) */
     pir->ir_aux1   = (u32)&g_volfuncs;
     if (pir->ir_flags == RESTYPE_WILD) pir->ir_flags = RESTYPE_DISK;
     pir->ir_error = 0;
@@ -1571,8 +1667,18 @@ static int __cdecl viofs_net_connect(ifs_ioreq_t *pir) {
 
 static int __cdecl fs_disconnect(ifs_ioreq_t *pir) {
     viofs_res_t *res = (viofs_res_t *)pir->ir_rh;
+    viofs_res_t **pp;
     FS_LOCK();
-    if (g_fs.active_res == res) g_fs.active_res = 0;
+    for (pp = &g_fs.res_list; *pp; pp = &(*pp)->next) {
+        if (*pp == res) {
+            *pp = res->next;
+            break;
+        }
+    }
+    if (res && res->root_fid != P9_NOFID && res->root_fid != P9_ROOT_FID) {
+        p9_clunk(res->root_fid);
+        res->root_fid = P9_NOFID;
+    }
     FS_UNLOCK();
     if (res) vmm_HeapFree(res, 0);
     pir->ir_error = 0;
@@ -1628,13 +1734,14 @@ static int __cdecl fs_query(ifs_ioreq_t *pir) {
  * Volume Functions: GetDiskInfo, FileAttributes, Dir, Delete, Rename, Flush
  * ========================================================================= */
 static int __cdecl fs_getdiskinfo(ifs_ioreq_t *pir) {
+    viofs_res_t *res = (viofs_res_t *)pir->ir_rh;
     u32 bsize = 4096u, err;
     u64 blocks = 0, bavail = 0;
     u32 spc, maxc, c_lo, c_hi, f_lo, f_hi;
     u32 tot_b_lo, tot_b_hi, fr_b_lo, fr_b_hi;
 
     FS_LOCK();
-    err = p9_statfs(P9_ROOT_FID, &bsize, &blocks, &bavail);
+    err = p9_statfs(res_root_fid(res), &bsize, &blocks, &bavail);
     FS_UNLOCK();
     if (err) {
         pir->ir_error = (s16)errno_to_dos(err);
@@ -1677,13 +1784,14 @@ static int __cdecl fs_flush(ifs_ioreq_t *pir) {
 }
 
 static int __cdecl fs_attrib(ifs_ioreq_t *pir) {
+    viofs_res_t *res = (viofs_res_t *)pir->ir_rh;
     u32 fid = P9_NOFID, err;
     p9_attr_t attr;
     int is_root = 0;
     u8 fl = pir->ir_flags;
 
     FS_LOCK();
-    err = walk_ppath(pir->ir_ppath, 0, &fid, &is_root);
+    err = walk_ppath(res, pir->ir_ppath, 0, &fid, &is_root);
     if (err) {
         FS_UNLOCK();
         pir->ir_error = (s16)errno_to_dos(err);
@@ -1754,6 +1862,8 @@ static int __cdecl fs_attrib(ifs_ioreq_t *pir) {
 }
 
 static int query_83_or_long_path(ifs_ioreq_t *pir, int want_short) {
+    viofs_res_t *res = (viofs_res_t *)pir->ir_rh;
+    int home_root = res_is_home(res);
     const ifs_ppath_t *in_pp = pir->ir_ppath;
     ifs_ppath_t *out_pp = (ifs_ppath_t *)pir->ir_aux1;
     const u8 *end = (const u8 *)in_pp + in_pp->pp_totalLength;
@@ -1764,7 +1874,7 @@ static int query_83_or_long_path(ifs_ioreq_t *pir, int want_short) {
     char *real_name = g_fs.scr->walk_name;
     u16 real_len = 0;
 
-    err = p9_walk_clone(P9_ROOT_FID, &cur_fid);
+    err = p9_walk_clone(res_root_fid(res), &cur_fid);
     if (err) return errno_to_dos(err);
 
     for (pe = in_pp->pp_elements; (const u8 *)pe < end && pe->pe_length > 2u; pe = IFS_NEXT_PE(pe), depth++) {
@@ -1773,7 +1883,7 @@ static int query_83_or_long_path(ifs_ioreq_t *pir, int want_short) {
         u32 wlen, out_wlen, k;
         char s83[13];
 
-        err = resolve_in_dir(cur_fid, (depth == 0), pe->pe_unichars, IFS_PE_CWC(pe),
+        err = resolve_in_dir(cur_fid, (depth == 0 && home_root), pe->pe_unichars, IFS_PE_CWC(pe),
                              real_name, VIOFS_MAX_NAME_UTF8, &real_len);
         if (err) { p9_clunk(cur_fid); return IFS_ERR_PATH_NOT_FOUND; }
         err = p9_walk_one(cur_fid, real_name, real_len, &next_fid);
@@ -1806,6 +1916,8 @@ static int query_83_or_long_path(ifs_ioreq_t *pir, int want_short) {
 }
 
 static int __cdecl fs_dir(ifs_ioreq_t *pir) {
+    viofs_res_t *res = (viofs_res_t *)pir->ir_rh;
+    int home_root = res_is_home(res);
     u32 fid = P9_NOFID, err;
     int is_root = 0;
     char name[VIOFS_MAX_NAME_UTF8];
@@ -1816,7 +1928,7 @@ static int __cdecl fs_dir(ifs_ioreq_t *pir) {
         case CHECK_DIR: {
             p9_attr_t attr;
             if (IFS_IS_ROOT(pir->ir_ppath)) { FS_UNLOCK(); pir->ir_error = 0; return 0; }
-            err = walk_ppath(pir->ir_ppath, 0, &fid, &is_root);
+            err = walk_ppath(res, pir->ir_ppath, 0, &fid, &is_root);
             if (!err) {
                 err = p9_getattr(fid, &attr);
                 p9_clunk(fid);
@@ -1837,14 +1949,14 @@ static int __cdecl fs_dir(ifs_ioreq_t *pir) {
 
         case CREATE_DIR: {
             if (IFS_IS_ROOT(pir->ir_ppath)) { FS_UNLOCK(); pir->ir_error = IFS_ERR_ACCESS_DENIED; return pir->ir_error; }
-            err = walk_ppath(pir->ir_ppath, 1u, &fid, &is_root);
+            err = walk_ppath(res, pir->ir_ppath, 1u, &fid, &is_root);
             if (err) {
                 FS_UNLOCK();
                 pir->ir_error = (s16)(err == LINUX_ENOENT ? IFS_ERR_PATH_NOT_FOUND : errno_to_dos(err));
                 return pir->ir_error;
             }
             /* Check if case-insensitive / alias entry already exists */
-            if (resolve_in_dir(fid, is_root, IFS_LAST_PE(pir->ir_ppath)->pe_unichars,
+            if (resolve_in_dir(fid, is_root && home_root, IFS_LAST_PE(pir->ir_ppath)->pe_unichars,
                                IFS_PE_CWC(IFS_LAST_PE(pir->ir_ppath)), name, sizeof(name), &nlen) == 0) {
                 p9_clunk(fid);
                 FS_UNLOCK();
@@ -1853,7 +1965,7 @@ static int __cdecl fs_dir(ifs_ioreq_t *pir) {
             }
             nlen = (u16)build_new_utf8_name(pir->ir_ppath, pir->ir_length, (const u16 *)pir->ir_aux2,
                                             name, sizeof(name));
-            if (nlen == 0 || (is_root && is_blocked_root_name(name, nlen))) {
+            if (nlen == 0 || (is_root && home_root && is_blocked_root_name(name, nlen))) {
                 p9_clunk(fid);
                 FS_UNLOCK();
                 pir->ir_error = IFS_ERR_ACCESS_DENIED;
@@ -1868,13 +1980,13 @@ static int __cdecl fs_dir(ifs_ioreq_t *pir) {
 
         case DELETE_DIR: {
             if (IFS_IS_ROOT(pir->ir_ppath)) { FS_UNLOCK(); pir->ir_error = IFS_ERR_ACCESS_DENIED; return pir->ir_error; }
-            err = walk_ppath(pir->ir_ppath, 1u, &fid, &is_root);
+            err = walk_ppath(res, pir->ir_ppath, 1u, &fid, &is_root);
             if (err) {
                 FS_UNLOCK();
                 pir->ir_error = (s16)(err == LINUX_ENOENT ? IFS_ERR_PATH_NOT_FOUND : errno_to_dos(err));
                 return pir->ir_error;
             }
-            err = resolve_in_dir(fid, is_root, IFS_LAST_PE(pir->ir_ppath)->pe_unichars,
+            err = resolve_in_dir(fid, is_root && home_root, IFS_LAST_PE(pir->ir_ppath)->pe_unichars,
                                  IFS_PE_CWC(IFS_LAST_PE(pir->ir_ppath)), name, sizeof(name), &nlen);
             if (!err) err = p9_unlinkat(fid, name, nlen, P9_AT_REMOVEDIR);
             p9_clunk(fid);
@@ -1907,9 +2019,10 @@ static int __cdecl fs_delete(ifs_ioreq_t *pir) {
     }
 
     FS_LOCK();
-    err = walk_ppath(pir->ir_ppath, 1u, &pfid, &is_root);
+    err = walk_ppath((viofs_res_t *)pir->ir_rh, pir->ir_ppath, 1u, &pfid, &is_root);
     if (!err) {
-        err = resolve_in_dir(pfid, is_root, IFS_LAST_PE(pir->ir_ppath)->pe_unichars,
+        err = resolve_in_dir(pfid, is_root && res_is_home((viofs_res_t *)pir->ir_rh),
+                             IFS_LAST_PE(pir->ir_ppath)->pe_unichars,
                              IFS_PE_CWC(IFS_LAST_PE(pir->ir_ppath)), name, sizeof(name), &nlen);
     }
     if (!err) {
@@ -1949,23 +2062,27 @@ static int __cdecl fs_rename(ifs_ioreq_t *pir) {
     }
 
     FS_LOCK();
-    err = walk_ppath(pp_src, 1u, &spfid, &s_root);
-    if (!err) {
-        err = resolve_in_dir(spfid, s_root, IFS_LAST_PE(pp_src)->pe_unichars,
-                             IFS_PE_CWC(IFS_LAST_PE(pp_src)), sname, VIOFS_MAX_NAME_UTF8, &slen);
-    }
-    if (!err) {
-        err = walk_ppath(pp_dst, 1u, &dpfid, &d_root);
-    }
-    if (!err) {
-        dlen = (u16)build_new_utf8_name(pp_dst, pir->ir_pos, (const u16 *)pir->ir_aux2, dname, VIOFS_MAX_NAME_UTF8);
-        if (dlen == 0 || (d_root && is_blocked_root_name(dname, dlen))) {
-            err = LINUX_EACCES;
-        } else if (resolve_in_dir(dpfid, d_root, IFS_LAST_PE(pp_dst)->pe_unichars,
-                                  IFS_PE_CWC(IFS_LAST_PE(pp_dst)), exist, VIOFS_MAX_NAME_UTF8, &elen) == 0) {
-            /* Allow in-place case-only rename of the exact same entry */
-            if (!(s_root == d_root && elen == slen && k_streq(exist, sname)))
-                err = LINUX_EEXIST;
+    {
+        viofs_res_t *res = (viofs_res_t *)pir->ir_rh;
+        int home_root = res_is_home(res);
+        err = walk_ppath(res, pp_src, 1u, &spfid, &s_root);
+        if (!err) {
+            err = resolve_in_dir(spfid, s_root && home_root, IFS_LAST_PE(pp_src)->pe_unichars,
+                                 IFS_PE_CWC(IFS_LAST_PE(pp_src)), sname, VIOFS_MAX_NAME_UTF8, &slen);
+        }
+        if (!err) {
+            err = walk_ppath(res, pp_dst, 1u, &dpfid, &d_root);
+        }
+        if (!err) {
+            dlen = (u16)build_new_utf8_name(pp_dst, pir->ir_pos, (const u16 *)pir->ir_aux2, dname, VIOFS_MAX_NAME_UTF8);
+            if (dlen == 0 || (d_root && home_root && is_blocked_root_name(dname, dlen))) {
+                err = LINUX_EACCES;
+            } else if (resolve_in_dir(dpfid, d_root && home_root, IFS_LAST_PE(pp_dst)->pe_unichars,
+                                      IFS_PE_CWC(IFS_LAST_PE(pp_dst)), exist, VIOFS_MAX_NAME_UTF8, &elen) == 0) {
+                /* Allow in-place case-only rename of the exact same entry */
+                if (!(s_root == d_root && elen == slen && k_streq(exist, sname)))
+                    err = LINUX_EEXIST;
+            }
         }
     }
     if (!err) err = p9_renameat(spfid, sname, slen, dpfid, dname, dlen);
@@ -2013,54 +2130,58 @@ static int __cdecl fs_open(ifs_ioreq_t *pir) {
     else open_flags = P9_DOTL_RDONLY;
 
     FS_LOCK();
-    err = walk_ppath(pir->ir_ppath, 1u, &pfid, &is_root);
-    if (!err) {
-        /* Resolve existing entry first (supports lossless ~uXXXXXXXX round-trip edits!) */
-        if (resolve_in_dir(pfid, is_root, IFS_LAST_PE(pir->ir_ppath)->pe_unichars,
-                           IFS_PE_CWC(IFS_LAST_PE(pir->ir_ppath)), name, VIOFS_MAX_NAME_UTF8, &nlen) == 0) {
-            existed = 1;
-        } else {
-            existed = 0;
-        }
-
-        if (existed) {
-            if (!(act & (ACTION_EXISTS_OPEN | ACTION_TRUNCATE))) {
-                err = LINUX_EEXIST;
+    {
+        viofs_res_t *res = (viofs_res_t *)pir->ir_rh;
+        int home_root = res_is_home(res);
+        err = walk_ppath(res, pir->ir_ppath, 1u, &pfid, &is_root);
+        if (!err) {
+            /* Resolve existing entry first (supports lossless ~uXXXXXXXX round-trip edits!) */
+            if (resolve_in_dir(pfid, is_root && home_root, IFS_LAST_PE(pir->ir_ppath)->pe_unichars,
+                               IFS_PE_CWC(IFS_LAST_PE(pir->ir_ppath)), name, VIOFS_MAX_NAME_UTF8, &nlen) == 0) {
+                existed = 1;
             } else {
-                err = p9_walk_one(pfid, name, nlen, &ffid);
-                if (!err) {
-                    err = p9_getattr(ffid, &attr);
-                    if (!err && (attr.mode & P9_S_IFMT) == P9_S_IFDIR)
-                        err = LINUX_EISDIR;
-                }
-                if (!err) {
-                    u32 of = open_flags;
-                    if (act & ACTION_TRUNCATE) of |= P9_DOTL_TRUNC;
-                    err = p9_lopen(ffid, of);
-                }
-                if (!err && (act & ACTION_TRUNCATE)) {
-                    (void)p9_getattr(ffid, &attr);
-                }
-                ret_act = (act & ACTION_TRUNCATE) ? ACTION_REPLACED : ACTION_OPENED;
+                existed = 0;
             }
-        } else {
-            if (!(act & ACTION_NEXISTS_CREATE)) {
-                err = LINUX_ENOENT;
-            } else {
-                nlen = (u16)build_new_utf8_name(pir->ir_ppath, pir->ir_length,
-                                                (const u16 *)pir->ir_aux2, name, VIOFS_MAX_NAME_UTF8);
-                if (nlen == 0 || (is_root && is_blocked_root_name(name, nlen))) {
-                    err = LINUX_EACCES;
+
+            if (existed) {
+                if (!(act & (ACTION_EXISTS_OPEN | ACTION_TRUNCATE))) {
+                    err = LINUX_EEXIST;
                 } else {
-                    u32 mode = (pir->ir_length & FA_READONLY) ? 0444u : 0644u;
-                    /* Tlcreate consumes pfid -> becomes the open file fid! */
-                    err = p9_lcreate(pfid, name, nlen, open_flags | P9_DOTL_CREAT, mode);
+                    err = p9_walk_one(pfid, name, nlen, &ffid);
                     if (!err) {
-                        ffid = pfid;
-                        pfid = P9_NOFID;
+                        err = p9_getattr(ffid, &attr);
+                        if (!err && (attr.mode & P9_S_IFMT) == P9_S_IFDIR)
+                            err = LINUX_EISDIR;
+                    }
+                    if (!err) {
+                        u32 of = open_flags;
+                        if (act & ACTION_TRUNCATE) of |= P9_DOTL_TRUNC;
+                        err = p9_lopen(ffid, of);
+                    }
+                    if (!err && (act & ACTION_TRUNCATE)) {
                         (void)p9_getattr(ffid, &attr);
                     }
-                    ret_act = ACTION_CREATED;
+                    ret_act = (act & ACTION_TRUNCATE) ? ACTION_REPLACED : ACTION_OPENED;
+                }
+            } else {
+                if (!(act & ACTION_NEXISTS_CREATE)) {
+                    err = LINUX_ENOENT;
+                } else {
+                    nlen = (u16)build_new_utf8_name(pir->ir_ppath, pir->ir_length,
+                                                    (const u16 *)pir->ir_aux2, name, VIOFS_MAX_NAME_UTF8);
+                    if (nlen == 0 || (is_root && home_root && is_blocked_root_name(name, nlen))) {
+                        err = LINUX_EACCES;
+                    } else {
+                        u32 mode = (pir->ir_length & FA_READONLY) ? 0444u : 0644u;
+                        /* Tlcreate consumes pfid -> becomes the open file fid! */
+                        err = p9_lcreate(pfid, name, nlen, open_flags | P9_DOTL_CREAT, mode);
+                        if (!err) {
+                            ffid = pfid;
+                            pfid = P9_NOFID;
+                            (void)p9_getattr(ffid, &attr);
+                        }
+                        ret_act = ACTION_CREATED;
+                    }
                 }
             }
         }
@@ -2382,9 +2503,9 @@ typedef struct viofs_find2 {
     u64  cookie;
     u32  attr_mask;
     u8   is_root;
+    u8   filter_root;
     u8   eof;
     u8   dot_state;
-    u8   pad;
     int  match_sem;
     u16  pat[VIOFS_MAX_NAME_WCH];
     u8  *buf;
@@ -2396,10 +2517,11 @@ typedef struct viofs_dos2 {
     u8   used;
     u8   gen;
     u8   is_root;
+    u8   filter_root;
     u8   eof;
     u8   dot_state;
     u8   f_attr;
-    u16  pad;
+    u8   pad;
     u32  open_fid;
     u32  walk_fid;
     u64  cookie;
@@ -2438,7 +2560,7 @@ static int win32_find_fill(viofs_find2_t *ff, ifs_find_data_t *fd) {
         return 0;
     }
 
-    while (dir_stream_next(ff->open_fid, ff->is_root, &ff->eof, &ff->cookie,
+    while (dir_stream_next(ff->open_fid, ff->filter_root, &ff->eof, &ff->cookie,
                            &ff->buf, &ff->buf_len, &ff->buf_off,
                            ename, &nlen)) {
         u16 *win16 = g_fs.scr->find_win16;
@@ -2522,7 +2644,7 @@ static int __cdecl fs_findopen(ifs_ioreq_t *pir) {
     ff->attr_mask = pir->ir_length & 0xFFFFu;
 
     FS_LOCK();
-    err = walk_ppath(pir->ir_ppath, 1u, &wfid, &is_root);
+    err = walk_ppath((viofs_res_t *)pir->ir_rh, pir->ir_ppath, 1u, &wfid, &is_root);
     if (!err) err = p9_walk_clone(wfid, &ofid);
     if (!err) err = p9_lopen(ofid, P9_DOTL_RDONLY | P9_DOTL_DIRECTORY);
     if (err) {
@@ -2534,9 +2656,10 @@ static int __cdecl fs_findopen(ifs_ioreq_t *pir) {
         return pir->ir_error;
     }
 
-    ff->walk_fid = wfid;
-    ff->open_fid = ofid;
-    ff->is_root  = (u8)is_root;
+    ff->walk_fid    = wfid;
+    ff->open_fid    = ofid;
+    ff->is_root     = (u8)is_root;
+    ff->filter_root = (u8)(is_root && res_is_home((viofs_res_t *)pir->ir_rh));
 
     r = win32_find_fill(ff, (ifs_find_data_t *)pir->ir_data);
     if (r) {
@@ -2615,7 +2738,7 @@ static int dos_srch_fill(viofs_dos2_t *ds, ifs_srch_entry_t *out) {
     u16 nlen = 0;
     p9_attr_t attr;
 
-    while (dir_stream_next(ds->open_fid, ds->is_root, &ds->eof, &ds->cookie,
+    while (dir_stream_next(ds->open_fid, ds->filter_root, &ds->eof, &ds->cookie,
                            &ds->buf, &ds->buf_len, &ds->buf_off,
                            ename, &nlen)) {
         u16 *win16 = g_fs.scr->find_win16;
@@ -2693,7 +2816,7 @@ static int __cdecl fs_search(ifs_ioreq_t *pir) {
         ds->f_attr = fattr;
         to_fcb_name(pat, ds->fcb_pat);
 
-        err = walk_ppath(pir->ir_ppath, 1u, &wfid, &is_root);
+        err = walk_ppath((viofs_res_t *)pir->ir_rh, pir->ir_ppath, 1u, &wfid, &is_root);
         if (!err) err = p9_walk_clone(wfid, &ofid);
         if (!err) err = p9_lopen(ofid, P9_DOTL_RDONLY | P9_DOTL_DIRECTORY);
         if (err) {
@@ -2703,9 +2826,10 @@ static int __cdecl fs_search(ifs_ioreq_t *pir) {
             pir->ir_error = (s16)errno_to_dos(err);
             return pir->ir_error;
         }
-        ds->walk_fid = wfid;
-        ds->open_fid = ofid;
-        ds->is_root  = (u8)is_root;
+        ds->walk_fid    = wfid;
+        ds->open_fid    = ofid;
+        ds->is_root     = (u8)is_root;
+        ds->filter_root = (u8)(is_root && res_is_home((viofs_res_t *)pir->ir_rh));
         ds->used     = 1;
 
         k_memcpy(se->sk_pattern, ds->fcb_pat, 11u);

@@ -47,6 +47,8 @@ import urllib.parse
 
 RUN_DIR = "/run/win98-appliance"
 BRIDGE_SOCK = os.path.join(RUN_DIR, "win98-bridge.sock")
+TRAY_SOCK = os.path.join(RUN_DIR, "portal-tray.sock")
+HOST_DRIVES_JSON = os.path.join(RUN_DIR, "host-drives.json")
 WIN98_C_MNT = os.environ.get("WIN98_C_MOUNT", "/mnt/win98/C")
 WIN98_HOME = os.environ.get("WIN98_DATA_DIR") or os.path.expanduser("~") or "/var/lib/win98"
 WIN98_SHARED = (
@@ -260,8 +262,20 @@ def resolve_viofs_path(base_dir: str, rel_parts: list[str]) -> str:
     return cur
 
 
+def load_host_drives_map() -> dict[str, dict]:
+    """Load active opt-in host-drive letter mappings written by portal-trayd."""
+    try:
+        with open(HOST_DRIVES_JSON, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
 def win98_to_linux_path(raw: str) -> str:
-    """Translate Win98 C:\\, L:\\, \\\\LINUXHOST\\SHARED\\, \\\\VIOFS\\LINUX\\ -> Linux path."""
+    """Translate Win98 C:\\, L:\\, opt-in M:\\..Z:\\, \\\\LINUXHOST\\SHARED\\, \\\\VIOFS\\* -> Linux path."""
     s = raw.strip()
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
         s = s[1:-1]
@@ -274,6 +288,16 @@ def win98_to_linux_path(raw: str) -> str:
         rest = s[3:] if len(s) > 3 else ""
         parts = [p for p in rest.replace("\\", "/").split("/") if p]
         return resolve_viofs_path(WIN98_HOME, parts)
+    if len(sl) >= 2 and sl[1] == ":" and "e" <= sl[0] <= "z" and (len(sl) == 2 or sl[2] == "\\"):
+        drv_key = sl[0].upper()
+        hmap = load_host_drives_map()
+        rec = hmap.get(drv_key)
+        if isinstance(rec, dict):
+            mp = str(rec.get("mountpoint", "")).strip()
+            if mp and os.path.isdir(mp):
+                rest = s[3:] if len(s) > 3 else ""
+                parts = [p for p in rest.replace("\\", "/").split("/") if p]
+                return resolve_viofs_path(mp, parts)
     if sl.startswith("\\\\linuxhost\\shared\\") or sl == "\\\\linuxhost\\shared":
         rest = s[len("\\\\linuxhost\\shared"):].lstrip("\\/")
         parts = [p for p in rest.replace("\\", "/").split("/") if p]
@@ -282,11 +306,19 @@ def win98_to_linux_path(raw: str) -> str:
         rest = s[len("\\\\viofs\\linux"):].lstrip("\\/")
         parts = [p for p in rest.replace("\\", "/").split("/") if p]
         return resolve_viofs_path(WIN98_HOME, parts)
+    if sl.startswith("\\\\viofs\\drv_"):
+        tail = s[len("\\\\viofs\\"):].replace("/", "\\")
+        segs = [p for p in tail.split("\\") if p]
+        if segs and segs[0].lower().startswith("drv_"):
+            lbl = segs[0][4:]
+            mp = os.path.join(WIN98_HOME, ".win98-drives", lbl)
+            if lbl and os.path.isdir(mp):
+                return resolve_viofs_path(mp, segs[1:])
     return s
 
 
 def linux_to_win98_path(path: str) -> str | None:
-    """Translate Linux /mnt/win98/C/... -> C:\\... OR $WIN98_DATA_DIR/... -> L:\\..."""
+    """Translate Linux /mnt/win98/C/... -> C:\\..., mounted host drives -> M:\\..., or $WIN98_DATA_DIR/... -> L:\\..."""
     if not path:
         return None
     norm = os.path.abspath(path)
@@ -296,6 +328,22 @@ def linux_to_win98_path(path: str) -> str | None:
     if norm.startswith(c_root + "/"):
         rel = norm[len(c_root) + 1:]
         return "C:\\" + rel.replace("/", "\\")
+
+    # Check active opt-in host drives BEFORE WIN98_HOME (since mountpoints live in .win98-drives/)
+    hmap = load_host_drives_map()
+    for drv_letter, rec in sorted(hmap.items()):
+        if not isinstance(rec, dict) or len(drv_letter) != 1:
+            continue
+        mp = os.path.normpath(str(rec.get("mountpoint", "")))
+        if not mp or mp == "/":
+            continue
+        if norm == mp:
+            return f"{drv_letter.upper()}:\\"
+        if norm.startswith(mp + "/"):
+            rel = norm[len(mp) + 1:]
+            parts = [p for p in rel.split("/") if p]
+            wparts = [linux_name_to_win98(p) for p in parts]
+            return f"{drv_letter.upper()}:\\" + "\\".join(wparts)
 
     h_root = os.path.normpath(WIN98_HOME)
     if norm == h_root:
@@ -836,6 +884,25 @@ def main() -> int:
             except OSError:
                 pass
         return launch_or_reuse_linux_app("term", "", is_browser=False)
+
+    # 3b2) CD/DVD Disc Images (.iso): mount to VirtIO-SCSI D: via portal-trayd (#71)
+    if ext == ".iso" and os.path.isfile(local_path):
+        resp = send_unix_cmd(TRAY_SOCK, f"MOUNT_ISO {local_path}\n", timeout=60.0)
+        if resp and resp.startswith("OK"):
+            return 0
+        # Fallback to win98-ctl cd-insert ONLY if file is NOT on FUSE C:\ (prevents QEMU deadlock!)
+        c_root = os.path.normpath(WIN98_C_MNT)
+        norm_iso = os.path.normpath(os.path.abspath(local_path))
+        if norm_iso != c_root and not norm_iso.startswith(c_root + "/"):
+            if shutil.which("win98-ctl"):
+                rc = subprocess.run(
+                    ["win98-ctl", "cd-insert", local_path],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ).returncode
+                if rc == 0:
+                    shell_exec_win98("D:\\")
+                    return 0
+        return 1
 
     # 3c) Linux -> Win98 routing via live Win98 HKCR authority (zero loops!)
     if not from_win98 and win_path:

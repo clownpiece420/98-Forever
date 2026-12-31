@@ -1040,10 +1040,15 @@ cleanup() {
     sleep 0.08
   done
   fusermount3 -uz "${WIN98_C_MOUNT}" 2>/dev/null || true
+  if [[ -d "${WIN98_DATA_DIR}/.win98-drives" ]] && \
+     awk -v p="${WIN98_DATA_DIR}/.win98-drives/" 'index($5, p) == 1 { found=1; exit } END { exit !found }' /proc/self/mountinfo 2>/dev/null; then
+    sudo -n /usr/local/bin/win98-ctl unmount-all-host-drives 2>/dev/null || true
+  fi
   rm -f "${AUDIO_FIFO}" "${PORTAL_SHM}" "${QEMU_DBUS_SOCK}" "${PORTAL_DBUS_SOCK}" \
         "${BRIDGE_CTRL_SOCK}" "${COMPOSITOR_CTRL_SOCK}" "${RUN_DIR}/portal-tray.sock" \
         "${RUN_DIR}"/portal-slot-*.sock "${RUN_DIR}"/portal-slot-*.info \
-        "${RUN_DIR}"/portal-term-*.sock \
+        "${RUN_DIR}"/portal-term-*.sock "${RUN_DIR}/host-drives.json" \
+        "${RUN_DIR}/pending-host-mount.json" "${RUN_DIR}/pending-host-unmount.json" \
         "${RUN_DIR}/qmp.sock" "${RUN_DIR}/qmp-events.sock" "${RUN_DIR}/qemu-exit-reason" \
         "${RUN_DIR}/monitor.sock" "${RUN_DIR}/state.env" "${RUN_DIR}/xinitrc"
 }
@@ -1318,6 +1323,8 @@ KREOF
       DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" WIN98_TRAY_PORT="${WIN98_TRAY_PORT}" \
       WIN98_ICON_PRIORITY="${WIN98_ICON_PRIORITY}" WIN98_LOG_DIR="${WIN98_LOG_DIR}" \
       WIN98_DATA_DIR="${WIN98_DATA_DIR}" WIN98_C_MOUNT="${WIN98_C_MOUNT}" \
+      WIN98_DISK_DIR="${WIN98_DISK_DIR}" WIN98_DISK_IMAGE="${WIN98_DISK_IMAGE}" \
+      WIN98_GOLDEN_IMAGE="${WIN98_GOLDEN_IMAGE}" \
       WIN98_AUTO_UPDATE_CHECK="${WIN98_AUTO_UPDATE_CHECK}" \
       WIN98_UPDATE_CHANNEL="${WIN98_UPDATE_CHANNEL}" \
       WIN98_UPDATE_REPO="${WIN98_UPDATE_REPO}" \
@@ -1654,6 +1661,45 @@ build_qemu_args() {
   fi
   if [[ -n "${boot_floppy}" ]]; then
     QEMU_ARGS+=(-drive "file=${boot_floppy},format=raw,if=floppy,readonly=on")
+  else
+    QEMU_ARGS+=(-drive "if=floppy,index=0")
+  fi
+  # Extra user-attached virtual hard disks (vioscsi9 targets 2..7, managed via Drives & Media Control Panel)
+  local extra_disks_json="${WIN98_DISK_DIR}/extra-disks.json"
+  if [[ -r "${extra_disks_json}" ]]; then
+    local scsi_tid=2
+    while IFS=$'\t' read -r ed_path ed_fmt ed_ro; do
+      [[ -n "${ed_path}" && -f "${ed_path}" && ${scsi_tid} -le 7 ]] || continue
+      local ro_opt=""
+      [[ "${ed_ro}" == "1" ]] && ro_opt=",readonly=on"
+      QEMU_ARGS+=(
+        -drive "file=${ed_path},format=${ed_fmt},if=none,id=extradisk${scsi_tid}${ro_opt}"
+        -device "scsi-hd,bus=vscsi0.0,scsi-id=${scsi_tid},id=hd${scsi_tid},drive=extradisk${scsi_tid}"
+      )
+      scsi_tid=$((scsi_tid + 1))
+    done < <(python3 - "${extra_disks_json}" "${WIN98_DISK_IMAGE}" "${WIN98_GOLDEN_IMAGE}" <<'PYED' 2>/dev/null || true
+import json, os, sys
+jpath, main_d, gold_d = sys.argv[1], os.path.realpath(sys.argv[2]), os.path.realpath(sys.argv[3])
+try:
+    items = json.load(open(jpath, "r", encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+if not isinstance(items, list):
+    sys.exit(0)
+seen = {main_d, gold_d}
+for it in items[:6]:
+    if not isinstance(it, dict): continue
+    p = str(it.get("path", "")).strip()
+    fmt = str(it.get("format", "qcow2")).strip().lower()
+    if fmt not in ("qcow2", "raw", "vmdk", "vpc"): fmt = "raw"
+    ro = "1" if it.get("readonly") else "0"
+    if not p or "," in p or ":" in p or not p.startswith("/") or not os.path.isfile(p): continue
+    rp = os.path.realpath(p)
+    if rp in seen: continue
+    seen.add(rp)
+    print(f"{rp}\t{fmt}\t{ro}")
+PYED
+    )
   fi
   QEMU_ARGS+=(
     -netdev "${USERNET_OPTS}"
@@ -1675,9 +1721,12 @@ build_qemu_args() {
       -device "ivshmem-plain,memdev=portalmem,addr=0x9"
     )
   fi
-  # Native Ring-0 VirtIO-9P Linux Home Drive (L:\ -> /var/lib/win98) (#25)
+  # Native Ring-0 VirtIO-9P Linux Home Drive (L:\ -> WIN98_DATA_DIR, plus explicit per-share host drives via multidevs=remap) (#25)
+  if [[ "${WIN98_DRY_RUN}" != "1" ]]; then
+    mkdir -p "${WIN98_DATA_DIR}/.win98-drives" 2>/dev/null || true
+  fi
   QEMU_ARGS+=(
-    -fsdev "local,id=fsdev0,path=${WIN98_DATA_DIR},security_model=none"
+    -fsdev "local,id=fsdev0,path=${WIN98_DATA_DIR},security_model=none,multidevs=remap"
     -device "virtio-9p-pci,fsdev=fsdev0,mount_tag=linuxhost,addr=0xa,disable-legacy=on,disable-modern=off"
   )
   if [[ -n "${WIN98_EXTRA_QEMU_ARGS}" ]]; then

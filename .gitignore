@@ -21,6 +21,8 @@
 *.EXE
 *.dll
 *.DLL
+*.cpl
+*.CPL
 *.vxd
 *.VXD
 *.drv

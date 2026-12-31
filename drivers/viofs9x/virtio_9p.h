@@ -116,6 +116,7 @@
 #define LINUX_EBUSY         16u
 #define LINUX_EEXIST        17u
 #define LINUX_EXDEV         18u
+#define LINUX_EXDEV         18u
 #define LINUX_ENOTDIR       20u
 #define LINUX_EISDIR        21u
 #define LINUX_EINVAL        22u

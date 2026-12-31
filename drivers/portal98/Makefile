@@ -1,14 +1,15 @@
 # Makefile for Win98SE <-> Linux Host App Portal (Stage 1, Stage 2 IVSHMEM, Stage 3 GPU DMA-BUF)
 CC      := gcc
 MINGW   := i686-w64-mingw32-gcc
+WINDRES := i686-w64-mingw32-windres
 
 .PHONY: all host guest clean compositor
 
-all: portal-hostd libwin98_nv550_sync.so portal98.exe win98bridge.exe portal_open.exe tray98.exe virtio98.exe
+all: portal-hostd libwin98_nv550_sync.so portal98.exe win98bridge.exe portal_open.exe tray98.exe 98media.cpl virtio98.exe
 
 host: win98-compositor portal-hostd win98-fuse libwin98_nv550_sync.so libVkLayer_win98_nv550_sync.so
 
-guest: portal98.exe win98bridge.exe portal_open.exe tray98.exe virtio98.exe
+guest: portal98.exe win98bridge.exe portal_open.exe tray98.exe 98media.cpl virtio98.exe
 
 libwin98_nv550_sync.so: nv550_sync_shim.c
 	$(CC) -O2 -Wall -Wextra -shared -fPIC -o $@ nv550_sync_shim.c -ldl -lpthread
@@ -29,7 +30,13 @@ portal_open.exe: portal_open.c portal_proto.h
 	$(MINGW) -Os -s -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ portal_open.c -lkernel32 -lws2_32
 
 tray98.exe: tray98.c tray_proto.h
-	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ tray98.c -lkernel32 -luser32 -lgdi32 -lshell32 -lcomctl32 -lws2_32
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ tray98.c -lkernel32 -luser32 -lgdi32 -lshell32 -lcomctl32 -lcomdlg32 -lmpr -lws2_32
+
+media_cpl.res: media_cpl.rc media_cpl.ico
+	$(WINDRES) -O coff -i media_cpl.rc -o $@
+
+98media.cpl: media_cpl.c media_cpl.def media_cpl.res
+	$(MINGW) -Os -s -fno-builtin -Wall -Wextra -shared -nostdlib -e _DllMain@12 -Wl,--enable-stdcall-fixup,--kill-at -o $@ media_cpl.c media_cpl.def media_cpl.res -lkernel32 -luser32
 
 virtio98.exe: virtio98.c
 	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ virtio98.c -lkernel32 -luser32 -lgdi32 -ladvapi32 -lwinmm -lws2_32
@@ -69,7 +76,7 @@ win98-compositor: win98_compositor.c wl_syncobj_merger.c wl_syncobj_merger.h wl_
 clean:
 	rm -f portal-hostd win98-compositor win98-fuse \
 		libwin98_nv550_sync.so libVkLayer_win98_nv550_sync.so \
-		portal98.exe win98bridge.exe portal_open.exe tray98.exe virtio98.exe \
+		portal98.exe win98bridge.exe portal_open.exe tray98.exe 98media.cpl media_cpl.res virtio98.exe \
 		xdg-shell-*.c xdg-shell-*.h linux-dmabuf-*.c linux-dmabuf-*.h \
 		xwayland-shell-*.c xwayland-shell-*.h linux-drm-syncobj-*.c linux-drm-syncobj-*.h \
 		viewporter-*.c viewporter-*.h tearing-control-v1-*.c tearing-control-v1-*.h \

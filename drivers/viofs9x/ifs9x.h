@@ -141,6 +141,7 @@ typedef signed short s16;
 #define IFS_ERR_ACCESS_DENIED       5
 #define IFS_ERR_INVALID_HANDLE      6
 #define IFS_ERR_NOT_ENOUGH_MEMORY   8
+#define IFS_ERR_NOT_SAME_DEVICE     17
 #define IFS_ERR_NO_MORE_FILES       18
 #define IFS_ERR_WRITE_PROTECT       19
 #define IFS_ERR_NOT_READY           21

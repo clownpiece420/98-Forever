@@ -50,6 +50,7 @@
 #define TMSG_DEB_INFO       11u  /* Host opens/populates Win98 .deb Setup Wizard (#65) */
 #define TMSG_DEB_PROGRESS   12u  /* Host streams live APT install/remove progress & log (#65) */
 #define TMSG_GUEST_SHUTDOWN 13u  /* Host requests clean Win98SE shutdown (power button / service stop) */
+#define TMSG_MEDIA_STATE    14u  /* Host pushes live CD/Floppy/Host Drives/Virtual Disks state (#71) */
 
 /* Message types: Win98 -> Host */
 #define TMSG_HELLO          100u
@@ -60,6 +61,7 @@
 #define TMSG_SYSMON_REQ     105u
 #define TMSG_FG_RECT        106u /* Win98 replies with GetForegroundWindow rect + fullscreen flag */
 #define TMSG_DEB_REQ        107u /* Win98 user confirms Install / Remove / Launch / Cancel (#65) */
+#define TMSG_MEDIA_REQ      108u /* Win98 Drives & Media Control Panel action request (#71) */
 
 /* Click button codes */
 #define TCLICK_LEFT         0u
@@ -75,6 +77,7 @@
 /* Dialog open IDs */
 #define TDLG_WIFI           1u
 #define TDLG_SYSMON         2u
+#define TDLG_MEDIA          3u
 
 /* Wi-Fi request opcodes */
 #define TWIFI_REFRESH       0u
@@ -103,6 +106,25 @@
 #define TRES_GENERAL        0u
 #define TRES_WIFI           1u
 #define TRES_SYSMON         2u
+#define TRES_MEDIA          3u
+
+/* Drives & Media Control Panel constants (#71) */
+#define TMEDIA_MAX_HDRIVES  12u
+#define TMEDIA_MAX_VDISKS   6u
+
+#define TMEDIA_FLAG_RO      0x01u
+
+#define TMEDIA_REFRESH      0u
+#define TMEDIA_CD_MOUNT     1u
+#define TMEDIA_CD_PHYS      2u
+#define TMEDIA_CD_EJECT     3u
+#define TMEDIA_FLP_MOUNT    4u
+#define TMEDIA_FLP_EJECT    5u
+#define TMEDIA_HDRV_MOUNT   6u
+#define TMEDIA_HDRV_UNMOUNT 7u
+#define TMEDIA_VDISK_ATTACH 8u
+#define TMEDIA_VDISK_CREATE 9u
+#define TMEDIA_VDISK_DETACH 10u
 
 /* Seamless .deb Package Setup Wizard constants (#65) */
 #define TDEB_MAX_SM_FOLDERS 24u
@@ -356,6 +378,57 @@ typedef struct tray_deb_req {
     char     start_menu_folder[64];
     char     launch_slug[32];
 } tray_deb_req_t;
+
+/* Drives & Media Control Panel payloads (#71) */
+typedef struct tray_media_hdrive {
+    char     dev[24];              /* e.g. "sdb1", "nvme1n1p2" */
+    char     label[32];            /* Partition label or sanitized name */
+    char     fs[16];               /* e.g. "ntfs", "exfat", "ext4", "vfat" */
+    char     share[32];            /* 9P share name suffix: "DRV_<SafeLabel>" */
+    uint32_t size_mb;              /* Partition size in MiB */
+    uint8_t  mounted;              /* 1 = explicitly mounted in .win98-drives */
+    uint8_t  readonly;             /* 1 = mounted read-only */
+    char     drive_letter;         /* 'M'..'Z' when mounted, 0 otherwise */
+    uint8_t  removable;            /* 1 = USB / removable drive */
+} tray_media_hdrive_t;
+
+typedef struct tray_media_vdisk {
+    char     path[192];            /* Display path */
+    char     format[12];           /* "qcow2", "raw", "vmdk", "vpc" */
+    uint32_t size_mb;              /* Virtual disk size in MiB */
+    uint8_t  scsi_id;              /* vioscsi9 target ID (2..7) */
+    uint8_t  readonly;             /* 1 = read-only */
+    uint8_t  active_in_vm;         /* 1 = active in running QEMU, 0 = pending Win98 restart */
+    uint8_t  pad;
+} tray_media_vdisk_t;
+
+typedef struct tray_media_state {
+    uint8_t  cd_inserted;          /* 1 = ISO or physical CD inserted in cdrom0 */
+    uint8_t  cd_is_phys;           /* 1 = physical /dev/sr* attached */
+    uint8_t  cd_phys_avail;        /* 1 = host has a physical /dev/sr* drive */
+    uint8_t  flp_inserted;         /* 1 = floppy image inserted in floppy0 */
+    uint8_t  flp_ro;               /* 1 = floppy is read-only */
+    uint8_t  hdrive_count;         /* 0..TMEDIA_MAX_HDRIVES */
+    uint8_t  vdisk_count;          /* 0..TMEDIA_MAX_VDISKS */
+    uint8_t  vdisk_reboot_req;     /* 1 = extra-disks.json differs from live QEMU targets */
+    char     cd_label[160];        /* Friendly Win98/basename of current CD/ISO */
+    char     cd_phys_dev[32];      /* e.g. "/dev/sr0" or "" */
+    char     flp_label[160];       /* Friendly Win98/basename of current floppy image */
+    char     default_disk_dir[128];/* Hint for where created disks are saved */
+    /* Followed by:
+     *   hdrive_count * tray_media_hdrive_t
+     *   vdisk_count  * tray_media_vdisk_t
+     */
+} tray_media_state_t;
+
+typedef struct tray_media_req {
+    uint8_t  op;                   /* TMEDIA_* */
+    uint8_t  flags;                /* TMEDIA_FLAG_* */
+    uint16_t pad;
+    uint32_t param;                /* Size in GB (CREATE), drive letter ASCII (HDRV_MOUNT), or idx (DETACH) */
+    char     arg[64];              /* dev ("sdb1") or safe label ("GamesSSD") */
+    char     path[260];            /* Win98 or Linux file path */
+} tray_media_req_t;
 
 #pragma pack(pop)
 

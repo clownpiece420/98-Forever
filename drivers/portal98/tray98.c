@@ -22,14 +22,34 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <commdlg.h>
+#include <winnetwk.h>
 #include <stdint.h>
 #include "tray_proto.h"
+
+#ifndef OPENFILENAME_SIZE_VERSION_400A
+#define OPENFILENAME_SIZE_VERSION_400A 76u
+#endif
+#ifndef SHCNE_DRIVEADD
+#define SHCNE_DRIVEADD     0x00000100L
+#endif
+#ifndef SHCNE_DRIVEREMOVED
+#define SHCNE_DRIVEREMOVED 0x00000080L
+#endif
+#ifndef SHCNF_PATHA
+#define SHCNF_PATHA        0x0001u
+#endif
+extern void WINAPI SHChangeNotify(LONG wEventId, UINT uFlags, LPCVOID dwItem1, LPCVOID dwItem2);
 
 typedef char _chk_tray_sysmon_data_sz[(sizeof(tray_sysmon_data_t) == 196) ? 1 : -1];
 typedef char _chk_tray_proc_info_sz[(sizeof(tray_proc_info_t) == 128) ? 1 : -1];
 typedef char _chk_tray_deb_info_sz[(sizeof(tray_deb_info_t) == 904) ? 1 : -1];
 typedef char _chk_tray_deb_prog_sz[(sizeof(tray_deb_progress_t) == 204) ? 1 : -1];
 typedef char _chk_tray_deb_req_sz[(sizeof(tray_deb_req_t) == 104) ? 1 : -1];
+typedef char _chk_tray_media_hd_sz[(sizeof(tray_media_hdrive_t) == 112) ? 1 : -1];
+typedef char _chk_tray_media_vd_sz[(sizeof(tray_media_vdisk_t) == 212) ? 1 : -1];
+typedef char _chk_tray_media_st_sz[(sizeof(tray_media_state_t) == 488) ? 1 : -1];
+typedef char _chk_tray_media_req_sz[(sizeof(tray_media_req_t) == 332) ? 1 : -1];
 
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
@@ -47,6 +67,7 @@ typedef char _chk_tray_deb_req_sz[(sizeof(tray_deb_req_t) == 104) ? 1 : -1];
 #define WM_TRAY_CB      (WM_APP + 1)
 #define WM_APP_NETMSG   (WM_APP + 2)
 #define WM_APP_NETDISC  (WM_APP + 3)
+#define WM_APP_OPEN_MEDIA (WM_APP + 4)
 
 #define MAX_TRAY_ICONS  32
 #define MAX_TOASTS      4
@@ -125,6 +146,56 @@ typedef char _chk_tray_deb_req_sz[(sizeof(tray_deb_req_t) == 104) ? 1 : -1];
 #define DEB_CLIENT_W        500
 #define DEB_CLIENT_H        356
 #define DEB_LOG_MAX_CHARS   24000u
+
+/* Drives & Media Control Panel Control IDs (#71) */
+#define IDC_MD_TAB          401
+#define IDC_MD_STATUS       402
+#define IDC_MD_REFRESH      403
+#define IDC_MD_CLOSE        404
+/* Tab 0: CD/DVD (D:) */
+#define IDC_MD_CD_GRP       410
+#define IDC_MD_CD_LBL       411
+#define IDC_MD_CD_CUR       412
+#define IDC_MD_CD_MOUNT     413
+#define IDC_MD_CD_PHYS      414
+#define IDC_MD_CD_EJECT     415
+#define IDC_MD_CD_OPEN      416
+#define IDC_MD_CD_PHYSLBL   417
+#define IDC_MD_CD_TIP       418
+/* Tab 1: Floppy (A:) */
+#define IDC_MD_FLP_GRP      420
+#define IDC_MD_FLP_LBL      421
+#define IDC_MD_FLP_CUR      422
+#define IDC_MD_FLP_RO       423
+#define IDC_MD_FLP_MOUNT    424
+#define IDC_MD_FLP_EJECT    425
+#define IDC_MD_FLP_OPEN     426
+#define IDC_MD_FLP_TIP      427
+/* Tab 2: Host Drives (Opt-In M:..Z:) */
+#define IDC_MD_HD_NOTE      430
+#define IDC_MD_HD_LIST      431
+#define IDC_MD_HD_RO        432
+#define IDC_MD_HD_MOUNT     433
+#define IDC_MD_HD_EJECT     434
+#define IDC_MD_HD_OPEN      435
+#define IDC_MD_HD_REFRESH   436
+/* Tab 3: Virtual Disks (SCSI 2..7) */
+#define IDC_MD_VD_LIST      440
+#define IDC_MD_VD_RO        441
+#define IDC_MD_VD_ATTACH    442
+#define IDC_MD_VD_DETACH    443
+#define IDC_MD_VD_REBOOT    444
+#define IDC_MD_VD_GRP_NEW   445
+#define IDC_MD_VD_LBL_NAME  446
+#define IDC_MD_VD_NAME      447
+#define IDC_MD_VD_LBL_SIZE  448
+#define IDC_MD_VD_SIZE      449
+#define IDC_MD_VD_CREATE    450
+#define IDC_MD_VD_HINT      451
+#define IDC_MD_VD_NOTE      452
+
+#define MEDIA_CLIENT_W      524
+#define MEDIA_CLIENT_H      382
 
 /* =========================================================================
  * Zero-CRT Utility Helpers
@@ -2534,6 +2605,733 @@ static void tray_handle_deb_progress(const uint8_t *buf, uint32_t len) {
 }
 
 /* =========================================================================
+ * Native Win98 Drives & Media Control Panel Dialog (#71)
+ * ========================================================================= */
+static HWND                 g_media_hwnd = NULL;
+static int                  g_media_tab  = 0;
+static int                  g_media_open_on_hello = 0;
+static tray_media_state_t   g_media_state;
+static tray_media_hdrive_t  g_media_hdrives[TMEDIA_MAX_HDRIVES];
+static uint8_t              g_media_hdrive_cnt = 0;
+static tray_media_vdisk_t   g_media_vdisks[TMEDIA_MAX_VDISKS];
+static uint8_t              g_media_vdisk_cnt  = 0;
+
+static const uint32_t k_vdisk_sizes_gb[] = { 2u, 4u, 8u, 16u, 32u, 64u, 128u };
+
+static void media_format_size_mb(uint32_t mb, char *out, size_t cap) {
+    char num[16];
+    out[0] = '\0';
+    if (mb >= 1024u) {
+        uint32_t gb10 = (mb * 10u + 512u) / 1024u;
+        u32_to_str(gb10 / 10u, num);
+        s_copy(out, num, cap);
+        if ((gb10 % 10u) != 0u && gb10 < 1000u) {
+            s_cat(out, ".", cap);
+            u32_to_str(gb10 % 10u, num);
+            s_cat(out, num, cap);
+        }
+        s_cat(out, " GB", cap);
+    } else {
+        u32_to_str(mb, num);
+        s_copy(out, num, cap);
+        s_cat(out, " MB", cap);
+    }
+}
+
+static int media_send_req(uint8_t op, uint8_t flags, uint32_t param, const char *arg, const char *path) {
+    tray_media_req_t req;
+    m_zero(&req, sizeof(req));
+    req.op    = op;
+    req.flags = flags;
+    req.param = param;
+    if (arg)  s_copy(req.arg,  arg,  sizeof(req.arg));
+    if (path) s_copy(req.path, path, sizeof(req.path));
+    return send_host_msg(TMSG_MEDIA_REQ, &req, sizeof(req));
+}
+
+static char media_pick_free_drive_letter(void) {
+    DWORD mask = GetLogicalDrives();
+    char c;
+    /* Prefer M..Z first, then E..K (never A, B, C, D, L) */
+    for (c = 'M'; c <= 'Z'; c++) {
+        if ((mask & (1u << (c - 'A'))) == 0u) return c;
+    }
+    for (c = 'E'; c <= 'K'; c++) {
+        if ((mask & (1u << (c - 'A'))) == 0u) return c;
+    }
+    return 0;
+}
+
+static void media_sync_host_drive_letters(void) {
+    uint8_t i;
+    for (i = 0; i < g_media_hdrive_cnt; i++) {
+        const tray_media_hdrive_t *d = &g_media_hdrives[i];
+        char local[4], remote[96], cur_rem[128], root_p[4];
+        DWORD cur_len = sizeof(cur_rem);
+        NETRESOURCEA nr;
+        DWORD rc;
+        if (!d->mounted || d->drive_letter < 'E' || d->drive_letter > 'Z' || !d->share[0]) {
+            continue;
+        }
+        local[0] = d->drive_letter; local[1] = ':'; local[2] = '\0';
+        root_p[0] = d->drive_letter; root_p[1] = ':'; root_p[2] = '\\'; root_p[3] = '\0';
+        s_copy(remote, "\\\\VIOFS\\", sizeof(remote));
+        s_cat(remote, d->share, sizeof(remote));
+
+        if (WNetGetConnectionA(local, cur_rem, &cur_len) == NO_ERROR &&
+            s_icmp(cur_rem, remote) == 0) {
+            continue; /* Already connected to this exact 9P share */
+        }
+
+        m_zero(&nr, sizeof(nr));
+        nr.dwType       = RESOURCETYPE_DISK;
+        nr.lpLocalName  = local;
+        nr.lpRemoteName = remote;
+        rc = WNetAddConnection2A(&nr, NULL, NULL, 0); /* Session-only: NO CONNECT_UPDATE_PROFILE! */
+        if (rc == NO_ERROR || rc == ERROR_ALREADY_ASSIGNED) {
+            SHChangeNotify(SHCNE_DRIVEADD, SHCNF_PATHA, root_p, NULL);
+        } else if (g_media_hwnd && IsWindow(g_media_hwnd)) {
+            char msg[128];
+            s_copy(msg, "Host mounted ", sizeof(msg));
+            s_cat(msg, d->label, sizeof(msg));
+            s_cat(msg, ", but mapping ", sizeof(msg));
+            s_cat(msg, local, sizeof(msg));
+            s_cat(msg, " failed (Win32 err ", sizeof(msg));
+            s_cat_u32(msg, rc, sizeof(msg));
+            s_cat(msg, ").", sizeof(msg));
+            SetDlgItemTextA(g_media_hwnd, IDC_MD_STATUS, msg);
+        }
+    }
+}
+
+static int media_pick_open_file(HWND owner, const char *title, const char *filter,
+                                const char *init_dir, char *out_path, DWORD out_cap) {
+    OPENFILENAMEA ofn;
+    if (!out_path || out_cap < 4u) return 0;
+    out_path[0] = '\0';
+    m_zero(&ofn, sizeof(ofn));
+    ofn.lStructSize     = OPENFILENAME_SIZE_VERSION_400A;
+    ofn.hwndOwner       = owner;
+    ofn.lpstrFilter     = filter;
+    ofn.nFilterIndex    = 1;
+    ofn.lpstrFile       = out_path;
+    ofn.nMaxFile        = out_cap;
+    ofn.lpstrInitialDir = init_dir;
+    ofn.lpstrTitle      = title;
+    ofn.Flags           = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    return GetOpenFileNameA(&ofn) ? 1 : 0;
+}
+
+static void media_update_hd_buttons(HWND hwnd) {
+    HWND hlv = GetDlgItem(hwnd, IDC_MD_HD_LIST);
+    int sel = hlv ? (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED) : -1;
+    int valid = (sel >= 0 && sel < (int)g_media_hdrive_cnt);
+    int mounted = (valid && g_media_hdrives[sel].mounted != 0u);
+    EnableWindow(GetDlgItem(hwnd, IDC_MD_HD_MOUNT), valid && !mounted);
+    EnableWindow(GetDlgItem(hwnd, IDC_MD_HD_EJECT), mounted);
+    EnableWindow(GetDlgItem(hwnd, IDC_MD_HD_OPEN),  mounted && g_media_hdrives[sel].drive_letter >= 'E');
+}
+
+static void media_update_vd_buttons(HWND hwnd) {
+    HWND hlv = GetDlgItem(hwnd, IDC_MD_VD_LIST);
+    int sel = hlv ? (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED) : -1;
+    int valid = (sel >= 0 && sel < (int)g_media_vdisk_cnt);
+    EnableWindow(GetDlgItem(hwnd, IDC_MD_VD_DETACH), valid);
+    EnableWindow(GetDlgItem(hwnd, IDC_MD_VD_ATTACH), g_media_vdisk_cnt < TMEDIA_MAX_VDISKS);
+    EnableWindow(GetDlgItem(hwnd, IDC_MD_VD_CREATE), g_media_vdisk_cnt < TMEDIA_MAX_VDISKS);
+    ShowWindow(GetDlgItem(hwnd, IDC_MD_VD_REBOOT),
+               (g_media_tab == 3 && g_media_state.vdisk_reboot_req) ? SW_SHOW : SW_HIDE);
+}
+
+static void media_apply_tab(HWND hwnd, int tab) {
+    static const int t0_ids[] = {
+        IDC_MD_CD_GRP, IDC_MD_CD_LBL, IDC_MD_CD_CUR, IDC_MD_CD_MOUNT,
+        IDC_MD_CD_PHYS, IDC_MD_CD_EJECT, IDC_MD_CD_OPEN, IDC_MD_CD_PHYSLBL, IDC_MD_CD_TIP
+    };
+    static const int t1_ids[] = {
+        IDC_MD_FLP_GRP, IDC_MD_FLP_LBL, IDC_MD_FLP_CUR, IDC_MD_FLP_RO,
+        IDC_MD_FLP_MOUNT, IDC_MD_FLP_EJECT, IDC_MD_FLP_OPEN, IDC_MD_FLP_TIP
+    };
+    static const int t2_ids[] = {
+        IDC_MD_HD_NOTE, IDC_MD_HD_LIST, IDC_MD_HD_RO,
+        IDC_MD_HD_MOUNT, IDC_MD_HD_EJECT, IDC_MD_HD_OPEN, IDC_MD_HD_REFRESH
+    };
+    static const int t3_ids[] = {
+        IDC_MD_VD_LIST, IDC_MD_VD_RO, IDC_MD_VD_ATTACH, IDC_MD_VD_DETACH, IDC_MD_VD_REBOOT,
+        IDC_MD_VD_GRP_NEW, IDC_MD_VD_LBL_NAME, IDC_MD_VD_NAME,
+        IDC_MD_VD_LBL_SIZE, IDC_MD_VD_SIZE, IDC_MD_VD_CREATE, IDC_MD_VD_HINT, IDC_MD_VD_NOTE
+    };
+    size_t i;
+    if (tab < 0 || tab > 3) tab = 0;
+    g_media_tab = tab;
+    SendDlgItemMessageA(hwnd, IDC_MD_TAB, TCM_SETCURSEL, (WPARAM)tab, 0);
+
+    for (i = 0; i < sizeof(t0_ids) / sizeof(t0_ids[0]); i++)
+        ShowWindow(GetDlgItem(hwnd, t0_ids[i]), (tab == 0) ? SW_SHOW : SW_HIDE);
+    for (i = 0; i < sizeof(t1_ids) / sizeof(t1_ids[0]); i++)
+        ShowWindow(GetDlgItem(hwnd, t1_ids[i]), (tab == 1) ? SW_SHOW : SW_HIDE);
+    for (i = 0; i < sizeof(t2_ids) / sizeof(t2_ids[0]); i++)
+        ShowWindow(GetDlgItem(hwnd, t2_ids[i]), (tab == 2) ? SW_SHOW : SW_HIDE);
+    for (i = 0; i < sizeof(t3_ids) / sizeof(t3_ids[0]); i++)
+        ShowWindow(GetDlgItem(hwnd, t3_ids[i]), (tab == 3) ? SW_SHOW : SW_HIDE);
+
+    media_update_hd_buttons(hwnd);
+    media_update_vd_buttons(hwnd);
+}
+
+static void media_refresh_ui(void) {
+    HWND hlv;
+    char buf[224], szs[32];
+    int i, prev_hd = -1, prev_vd = -1;
+
+    if (!g_media_hwnd || !IsWindow(g_media_hwnd)) return;
+
+    /* Tab 0: CD/DVD (D:) */
+    if (g_media_state.cd_inserted && g_media_state.cd_label[0]) {
+        SetDlgItemTextA(g_media_hwnd, IDC_MD_CD_CUR, g_media_state.cd_label);
+    } else {
+        SetDlgItemTextA(g_media_hwnd, IDC_MD_CD_CUR, "(Empty - no disc inserted)");
+    }
+    EnableWindow(GetDlgItem(g_media_hwnd, IDC_MD_CD_PHYS),  g_media_state.cd_phys_avail != 0u);
+    EnableWindow(GetDlgItem(g_media_hwnd, IDC_MD_CD_EJECT), g_media_state.cd_inserted != 0u);
+    EnableWindow(GetDlgItem(g_media_hwnd, IDC_MD_CD_OPEN),  g_media_state.cd_inserted != 0u);
+    if (g_media_state.cd_phys_avail && g_media_state.cd_phys_dev[0]) {
+        s_copy(buf, "Host physical optical drive detected: ", sizeof(buf));
+        s_cat(buf, g_media_state.cd_phys_dev, sizeof(buf));
+        SetDlgItemTextA(g_media_hwnd, IDC_MD_CD_PHYSLBL, buf);
+    } else {
+        SetDlgItemTextA(g_media_hwnd, IDC_MD_CD_PHYSLBL, "No physical host CD/DVD drive (/dev/sr*) detected.");
+    }
+
+    /* Tab 1: Floppy (A:) */
+    if (g_media_state.flp_inserted && g_media_state.flp_label[0]) {
+        s_copy(buf, g_media_state.flp_label, sizeof(buf));
+        s_cat(buf, g_media_state.flp_ro ? "  [Read-Only]" : "  [Read-Write]", sizeof(buf));
+        SetDlgItemTextA(g_media_hwnd, IDC_MD_FLP_CUR, buf);
+    } else {
+        SetDlgItemTextA(g_media_hwnd, IDC_MD_FLP_CUR, "(Empty - no floppy inserted)");
+    }
+    EnableWindow(GetDlgItem(g_media_hwnd, IDC_MD_FLP_EJECT), g_media_state.flp_inserted != 0u);
+    EnableWindow(GetDlgItem(g_media_hwnd, IDC_MD_FLP_OPEN),  g_media_state.flp_inserted != 0u);
+
+    /* Tab 2: Host Drives */
+    hlv = GetDlgItem(g_media_hwnd, IDC_MD_HD_LIST);
+    if (hlv) {
+        prev_hd = (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+        SendMessageA(hlv, WM_SETREDRAW, FALSE, 0);
+        SendMessageA(hlv, LVM_DELETEALLITEMS, 0, 0);
+        for (i = 0; i < (int)g_media_hdrive_cnt; i++) {
+            const tray_media_hdrive_t *d = &g_media_hdrives[i];
+            LVITEMA lvi;
+            char col_drv[8], col_dev[36], col_st[64];
+            if (d->mounted && d->drive_letter >= 'E' && d->drive_letter <= 'Z') {
+                col_drv[0] = d->drive_letter; col_drv[1] = ':'; col_drv[2] = '\0';
+            } else {
+                s_copy(col_drv, "-", sizeof(col_drv));
+            }
+            s_copy(col_dev, d->dev, sizeof(col_dev));
+            if (d->removable) s_cat(col_dev, " [USB]", sizeof(col_dev));
+            media_format_size_mb(d->size_mb, szs, sizeof(szs));
+            s_copy(col_st, szs, sizeof(col_st));
+            if (d->mounted) {
+                s_cat(col_st, d->readonly ? "  Mounted (RO)" : "  Mounted (RW)", sizeof(col_st));
+            } else {
+                s_cat(col_st, "  Not mounted", sizeof(col_st));
+            }
+
+            m_zero(&lvi, sizeof(lvi));
+            lvi.mask    = LVIF_TEXT;
+            lvi.iItem   = i;
+            lvi.pszText = col_drv;
+            SendMessageA(hlv, LVM_INSERTITEMA, 0, (LPARAM)&lvi);
+
+            lvi.iSubItem = 1; lvi.pszText = col_dev;
+            SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&lvi);
+            lvi.iSubItem = 2; lvi.pszText = (char *)d->label;
+            SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&lvi);
+            lvi.iSubItem = 3; lvi.pszText = (char *)d->fs;
+            SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&lvi);
+            lvi.iSubItem = 4; lvi.pszText = col_st;
+            SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&lvi);
+        }
+        if (prev_hd >= 0 && prev_hd < (int)g_media_hdrive_cnt) {
+            LVITEMA sel_i;
+            m_zero(&sel_i, sizeof(sel_i));
+            sel_i.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            sel_i.state     = LVIS_SELECTED | LVIS_FOCUSED;
+            SendMessageA(hlv, LVM_SETITEMSTATE, (WPARAM)prev_hd, (LPARAM)&sel_i);
+        }
+        SendMessageA(hlv, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(hlv, NULL, TRUE);
+    }
+
+    /* Tab 3: Virtual Hard Disks */
+    hlv = GetDlgItem(g_media_hwnd, IDC_MD_VD_LIST);
+    if (hlv) {
+        prev_vd = (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+        SendMessageA(hlv, WM_SETREDRAW, FALSE, 0);
+        SendMessageA(hlv, LVM_DELETEALLITEMS, 0, 0);
+        for (i = 0; i < (int)g_media_vdisk_cnt; i++) {
+            const tray_media_vdisk_t *v = &g_media_vdisks[i];
+            LVITEMA lvi;
+            char col_id[16], col_st[40];
+            s_copy(col_id, "ID ", sizeof(col_id));
+            s_cat_u32(col_id, v->scsi_id, sizeof(col_id));
+            media_format_size_mb(v->size_mb, szs, sizeof(szs));
+            s_copy(col_st, v->active_in_vm ? "Active" : "Pending Restart", sizeof(col_st));
+            if (v->readonly) s_cat(col_st, " (RO)", sizeof(col_st));
+
+            m_zero(&lvi, sizeof(lvi));
+            lvi.mask    = LVIF_TEXT;
+            lvi.iItem   = i;
+            lvi.pszText = col_id;
+            SendMessageA(hlv, LVM_INSERTITEMA, 0, (LPARAM)&lvi);
+
+            lvi.iSubItem = 1; lvi.pszText = (char *)v->path;
+            SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&lvi);
+            lvi.iSubItem = 2; lvi.pszText = (char *)v->format;
+            SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&lvi);
+            lvi.iSubItem = 3; lvi.pszText = szs;
+            SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&lvi);
+            lvi.iSubItem = 4; lvi.pszText = col_st;
+            SendMessageA(hlv, LVM_SETITEMTEXTA, (WPARAM)i, (LPARAM)&lvi);
+        }
+        if (prev_vd >= 0 && prev_vd < (int)g_media_vdisk_cnt) {
+            LVITEMA sel_i;
+            m_zero(&sel_i, sizeof(sel_i));
+            sel_i.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            sel_i.state     = LVIS_SELECTED | LVIS_FOCUSED;
+            SendMessageA(hlv, LVM_SETITEMSTATE, (WPARAM)prev_vd, (LPARAM)&sel_i);
+        }
+        SendMessageA(hlv, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(hlv, NULL, TRUE);
+    }
+
+    if (g_media_state.default_disk_dir[0]) {
+        s_copy(buf, "Saved in host disk directory: ", sizeof(buf));
+        s_cat(buf, g_media_state.default_disk_dir, sizeof(buf));
+        SetDlgItemTextA(g_media_hwnd, IDC_MD_VD_HINT, buf);
+    }
+    if (g_media_state.vdisk_reboot_req) {
+        SetDlgItemTextA(g_media_hwnd, IDC_MD_VD_NOTE,
+                        "Pending virtual disk change detected! Click \"Restart Win98 Now\" so Windows 98 detects the updated SCSI disks.");
+    } else {
+        SetDlgItemTextA(g_media_hwnd, IDC_MD_VD_NOTE,
+                        "Extra virtual hard disks attach on VirtIO-SCSI targets 2..7 (restart Win98 after adding/removing; partition new disks with FDISK).");
+    }
+
+    media_update_hd_buttons(g_media_hwnd);
+    media_update_vd_buttons(g_media_hwnd);
+}
+
+static void media_handle_state(const uint8_t *buf, uint32_t len) {
+    const tray_media_state_t *st;
+    uint8_t hc, vc;
+    uint32_t need;
+
+    if (len < sizeof(tray_media_state_t)) return;
+    st = (const tray_media_state_t *)buf;
+    hc = st->hdrive_count;
+    vc = st->vdisk_count;
+    if (hc > TMEDIA_MAX_HDRIVES) hc = TMEDIA_MAX_HDRIVES;
+    if (vc > TMEDIA_MAX_VDISKS)  vc = TMEDIA_MAX_VDISKS;
+    need = (uint32_t)sizeof(tray_media_state_t) +
+           (uint32_t)hc * (uint32_t)sizeof(tray_media_hdrive_t) +
+           (uint32_t)vc * (uint32_t)sizeof(tray_media_vdisk_t);
+    if (len < need) return;
+
+    m_copy(&g_media_state, st, sizeof(g_media_state));
+    g_media_hdrive_cnt = hc;
+    g_media_vdisk_cnt  = vc;
+    if (hc > 0) {
+        m_copy(g_media_hdrives, buf + sizeof(tray_media_state_t),
+               (size_t)hc * sizeof(tray_media_hdrive_t));
+    }
+    if (vc > 0) {
+        m_copy(g_media_vdisks,
+               buf + sizeof(tray_media_state_t) + (size_t)hc * sizeof(tray_media_hdrive_t),
+               (size_t)vc * sizeof(tray_media_vdisk_t));
+    }
+
+    media_sync_host_drive_letters();
+    media_refresh_ui();
+}
+
+static LRESULT CALLBACK media_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_NOTIFY: {
+            const NMHDR *nh = (const NMHDR *)lp;
+            if (nh && nh->idFrom == IDC_MD_TAB && nh->code == TCN_SELCHANGE) {
+                int sel = (int)SendDlgItemMessageA(hwnd, IDC_MD_TAB, TCM_GETCURSEL, 0, 0);
+                media_apply_tab(hwnd, sel);
+                return 0;
+            }
+            if (nh && nh->idFrom == IDC_MD_HD_LIST) {
+                if (nh->code == LVN_ITEMCHANGED) {
+                    media_update_hd_buttons(hwnd);
+                    return 0;
+                }
+                if (nh->code == NM_DBLCLK) {
+                    HWND hlv = GetDlgItem(hwnd, IDC_MD_HD_LIST);
+                    int sel = hlv ? (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED) : -1;
+                    if (sel >= 0 && sel < (int)g_media_hdrive_cnt &&
+                        g_media_hdrives[sel].mounted && g_media_hdrives[sel].drive_letter >= 'E') {
+                        char root_p[4];
+                        root_p[0] = g_media_hdrives[sel].drive_letter;
+                        root_p[1] = ':'; root_p[2] = '\\'; root_p[3] = '\0';
+                        ShellExecuteA(NULL, "open", root_p, NULL, NULL, SW_SHOWNORMAL);
+                    }
+                    return 0;
+                }
+            }
+            if (nh && nh->idFrom == IDC_MD_VD_LIST && nh->code == LVN_ITEMCHANGED) {
+                media_update_vd_buttons(hwnd);
+                return 0;
+            }
+            break;
+        }
+        case WM_COMMAND: {
+            WORD id = LOWORD(wp);
+            if (id == IDC_MD_CLOSE || id == IDCANCEL) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            if (id == IDC_MD_REFRESH || id == IDC_MD_HD_REFRESH) {
+                SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Refreshing drives & media...");
+                media_send_req(TMEDIA_REFRESH, 0, 0, "", "");
+                return 0;
+            }
+            /* Tab 0: CD/DVD */
+            if (id == IDC_MD_CD_MOUNT) {
+                char path[260];
+                if (media_pick_open_file(hwnd, "Select CD/DVD Disc Image (.iso)",
+                                         "Disc Images (*.iso)\0*.iso\0All Files (*.*)\0*.*\0",
+                                         "L:\\", path, sizeof(path))) {
+                    SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Mounting disc image to Virtual CD (D:)...");
+                    media_send_req(TMEDIA_CD_MOUNT, 0, 0, "", path);
+                }
+                return 0;
+            }
+            if (id == IDC_MD_CD_PHYS) {
+                SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Attaching host physical CD/DVD drive...");
+                media_send_req(TMEDIA_CD_PHYS, 0, 0, "", "");
+                return 0;
+            }
+            if (id == IDC_MD_CD_EJECT) {
+                SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Ejecting Virtual CD (D:)...");
+                media_send_req(TMEDIA_CD_EJECT, 0, 0, "", "");
+                return 0;
+            }
+            if (id == IDC_MD_CD_OPEN) {
+                ShellExecuteA(NULL, "open", "D:\\", NULL, NULL, SW_SHOWNORMAL);
+                return 0;
+            }
+            /* Tab 1: Floppy */
+            if (id == IDC_MD_FLP_MOUNT) {
+                char path[260];
+                if (media_pick_open_file(hwnd, "Select Floppy Disk Image (.img / .ima / .flp)",
+                                         "Floppy Images (*.img;*.ima;*.flp)\0*.img;*.ima;*.flp\0All Files (*.*)\0*.*\0",
+                                         "L:\\", path, sizeof(path))) {
+                    uint8_t fl = (IsDlgButtonChecked(hwnd, IDC_MD_FLP_RO) == BST_CHECKED) ? TMEDIA_FLAG_RO : 0u;
+                    SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Inserting floppy image into A:...");
+                    media_send_req(TMEDIA_FLP_MOUNT, fl, 0, "", path);
+                }
+                return 0;
+            }
+            if (id == IDC_MD_FLP_EJECT) {
+                SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Ejecting Floppy (A:)...");
+                media_send_req(TMEDIA_FLP_EJECT, 0, 0, "", "");
+                return 0;
+            }
+            if (id == IDC_MD_FLP_OPEN) {
+                ShellExecuteA(NULL, "open", "A:\\", NULL, NULL, SW_SHOWNORMAL);
+                return 0;
+            }
+            /* Tab 2: Host Drives */
+            if (id == IDC_MD_HD_MOUNT) {
+                HWND hlv = GetDlgItem(hwnd, IDC_MD_HD_LIST);
+                int sel = hlv ? (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED) : -1;
+                if (sel >= 0 && sel < (int)g_media_hdrive_cnt && !g_media_hdrives[sel].mounted) {
+                    char ltr = media_pick_free_drive_letter();
+                    uint8_t fl = (IsDlgButtonChecked(hwnd, IDC_MD_HD_RO) == BST_CHECKED) ? TMEDIA_FLAG_RO : 0u;
+                    if (!ltr) {
+                        SetDlgItemTextA(hwnd, IDC_MD_STATUS, "No free Windows 98 drive letters available.");
+                        return 0;
+                    }
+                    SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Mounting host partition...");
+                    media_send_req(TMEDIA_HDRV_MOUNT, fl, (uint32_t)(unsigned char)ltr,
+                                   g_media_hdrives[sel].dev, g_media_hdrives[sel].label);
+                }
+                return 0;
+            }
+            if (id == IDC_MD_HD_EJECT) {
+                HWND hlv = GetDlgItem(hwnd, IDC_MD_HD_LIST);
+                int sel = hlv ? (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED) : -1;
+                if (sel >= 0 && sel < (int)g_media_hdrive_cnt && g_media_hdrives[sel].mounted) {
+                    const tray_media_hdrive_t *d = &g_media_hdrives[sel];
+                    if (d->drive_letter >= 'E' && d->drive_letter <= 'Z') {
+                        char local[4], root_p[4];
+                        DWORD rc;
+                        local[0] = d->drive_letter; local[1] = ':'; local[2] = '\0';
+                        root_p[0] = d->drive_letter; root_p[1] = ':'; root_p[2] = '\\'; root_p[3] = '\0';
+                        rc = WNetCancelConnection2A(local, 0, FALSE);
+                        if (rc != NO_ERROR && rc != ERROR_NOT_CONNECTED) {
+                            char err[160];
+                            s_copy(err, "Cannot disconnect ", sizeof(err));
+                            s_cat(err, local, sizeof(err));
+                            s_cat(err, "\\ - close open files or folders on that drive first.", sizeof(err));
+                            SetDlgItemTextA(hwnd, IDC_MD_STATUS, err);
+                            return 0;
+                        }
+                        SHChangeNotify(SHCNE_DRIVEREMOVED, SHCNF_PATHA, root_p, NULL);
+                    }
+                    SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Flushing & safely ejecting host drive...");
+                    media_send_req(TMEDIA_HDRV_UNMOUNT, 0, 0, d->share[0] ? d->share : d->dev, "");
+                }
+                return 0;
+            }
+            if (id == IDC_MD_HD_OPEN) {
+                HWND hlv = GetDlgItem(hwnd, IDC_MD_HD_LIST);
+                int sel = hlv ? (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED) : -1;
+                if (sel >= 0 && sel < (int)g_media_hdrive_cnt &&
+                    g_media_hdrives[sel].mounted && g_media_hdrives[sel].drive_letter >= 'E') {
+                    char root_p[4];
+                    root_p[0] = g_media_hdrives[sel].drive_letter;
+                    root_p[1] = ':'; root_p[2] = '\\'; root_p[3] = '\0';
+                    ShellExecuteA(NULL, "open", root_p, NULL, NULL, SW_SHOWNORMAL);
+                }
+                return 0;
+            }
+            /* Tab 3: Virtual Disks */
+            if (id == IDC_MD_VD_ATTACH) {
+                char path[260];
+                if (media_pick_open_file(hwnd, "Attach Existing Virtual Hard Disk",
+                                         "Virtual Disks (*.qcow2;*.raw;*.img;*.vhd;*.vmdk)\0*.qcow2;*.raw;*.img;*.vhd;*.vmdk\0All Files (*.*)\0*.*\0",
+                                         "L:\\", path, sizeof(path))) {
+                    uint8_t fl = (IsDlgButtonChecked(hwnd, IDC_MD_VD_RO) == BST_CHECKED) ? TMEDIA_FLAG_RO : 0u;
+                    SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Attaching virtual hard disk...");
+                    media_send_req(TMEDIA_VDISK_ATTACH, fl, 0, "", path);
+                }
+                return 0;
+            }
+            if (id == IDC_MD_VD_DETACH) {
+                HWND hlv = GetDlgItem(hwnd, IDC_MD_VD_LIST);
+                int sel = hlv ? (int)SendMessageA(hlv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED) : -1;
+                if (sel >= 0 && sel < (int)g_media_vdisk_cnt) {
+                    SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Detaching virtual hard disk...");
+                    media_send_req(TMEDIA_VDISK_DETACH, 0, (uint32_t)sel, "", "");
+                }
+                return 0;
+            }
+            if (id == IDC_MD_VD_CREATE) {
+                char dname[128];
+                int sidx = (int)SendDlgItemMessageA(hwnd, IDC_MD_VD_SIZE, CB_GETCURSEL, 0, 0);
+                uint32_t gb = (sidx >= 0 && sidx < (int)(sizeof(k_vdisk_sizes_gb) / sizeof(k_vdisk_sizes_gb[0])))
+                              ? k_vdisk_sizes_gb[sidx] : 16u;
+                dname[0] = '\0';
+                GetDlgItemTextA(hwnd, IDC_MD_VD_NAME, dname, sizeof(dname));
+                if (!dname[0]) {
+                    SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Please enter a name for the new virtual disk.");
+                    return 0;
+                }
+                SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Creating new QCOW2 virtual hard disk...");
+                media_send_req(TMEDIA_VDISK_CREATE, 0, gb, "", dname);
+                return 0;
+            }
+            if (id == IDC_MD_VD_REBOOT) {
+                if (MessageBoxA(hwnd,
+                                "Restart Windows 98 SE now to activate the updated virtual hard disks?",
+                                "Drives & Media", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    ExitWindowsEx(EWX_REBOOT, 0);
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static void add_lv_col(HWND hlv, int idx, const char *title, int width) {
+    LVCOLUMNA lvc;
+    m_zero(&lvc, sizeof(lvc));
+    lvc.mask    = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+    lvc.fmt     = LVCFMT_LEFT;
+    lvc.cx      = width;
+    lvc.pszText = (char *)title;
+    SendMessageA(hlv, LVM_INSERTCOLUMNA, (WPARAM)idx, (LPARAM)&lvc);
+}
+
+static void show_media_dialog(void) {
+    if (!g_media_hwnd || !IsWindow(g_media_hwnd)) {
+        RECT wr;
+        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        int sw, sh, dw, dh;
+        HWND htab, hlv, hcmb;
+        TCITEMA tci;
+        size_t i;
+        static const char *k_tabs[4] = { "CD/DVD (D:)", "Floppy (A:)", "Host Drives", "Virtual Disks" };
+        static const char *k_sz_labels[] = { "2 GB", "4 GB", "8 GB", "16 GB", "32 GB", "64 GB", "128 GB" };
+
+        wr.left = 0; wr.top = 0; wr.right = MEDIA_CLIENT_W; wr.bottom = MEDIA_CLIENT_H;
+        AdjustWindowRectEx(&wr, style, FALSE, 0);
+        dw = wr.right - wr.left;
+        dh = wr.bottom - wr.top;
+        sw = GetSystemMetrics(SM_CXSCREEN);
+        sh = GetSystemMetrics(SM_CYSCREEN);
+
+        g_media_hwnd = CreateWindowExA(
+            0, "Win98PortalMediaDlg", "Drives & Media Properties",
+            style, (sw - dw) / 2, (sh - dh) / 2, dw, dh,
+            NULL, NULL, g_hinst, NULL
+        );
+        if (!g_media_hwnd) return;
+
+        /* Tab Control (created first -> stays behind page controls in Z-order) */
+        htab = add_ctrl(g_media_hwnd, 0, WC_TABCONTROLA, "",
+                        TCS_TABS | WS_CLIPSIBLINGS | WS_TABSTOP,
+                        10, 10, 504, 308, IDC_MD_TAB, g_font_ui);
+        for (i = 0; i < 4; i++) {
+            m_zero(&tci, sizeof(tci));
+            tci.mask    = TCIF_TEXT;
+            tci.pszText = (char *)k_tabs[i];
+            SendMessageA(htab, TCM_INSERTITEMA, (WPARAM)i, (LPARAM)&tci);
+        }
+
+        /* Tab 0: CD/DVD (D:) */
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Virtual CD/DVD Drive (D:)", BS_GROUPBOX,
+                 22, 46, 478, 152, IDC_MD_CD_GRP, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "STATIC", "Current Media:", SS_LEFT,
+                 36, 68, 120, 16, IDC_MD_CD_LBL, g_font_ui);
+        add_ctrl(g_media_hwnd, WS_EX_CLIENTEDGE, "EDIT", "(Empty - no disc inserted)",
+                 ES_READONLY | ES_AUTOHSCROLL,
+                 36, 86, 450, 22, IDC_MD_CD_CUR, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Mount ISO...", BS_PUSHBUTTON | WS_TABSTOP,
+                 36, 120, 104, 25, IDC_MD_CD_MOUNT, g_font_bold);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Physical CD/DVD", BS_PUSHBUTTON | WS_TABSTOP,
+                 148, 120, 126, 25, IDC_MD_CD_PHYS, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Eject", BS_PUSHBUTTON | WS_TABSTOP,
+                 282, 120, 80, 25, IDC_MD_CD_EJECT, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Open D:\\", BS_PUSHBUTTON | WS_TABSTOP,
+                 370, 120, 86, 25, IDC_MD_CD_OPEN, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "STATIC", "Checking physical CD/DVD drives...", SS_LEFT,
+                 36, 158, 450, 30, IDC_MD_CD_PHYSLBL, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "STATIC",
+                 "Tip: Double-click or right-click any .ISO file in Windows Explorer to mount it live to Virtual CD (D:) without restarting Windows 98. "
+                 "ISO images stored on L:\\ or mounted host drives mount zero-copy; images on C:\\ are staged safely on the host.",
+                 SS_LEFT, 24, 210, 474, 84, IDC_MD_CD_TIP, g_font_ui);
+
+        /* Tab 1: Floppy (A:) */
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Virtual 3.5\" Floppy Drive (A:)", BS_GROUPBOX,
+                 22, 46, 478, 162, IDC_MD_FLP_GRP, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "STATIC", "Current Floppy Image:", SS_LEFT,
+                 36, 68, 140, 16, IDC_MD_FLP_LBL, g_font_ui);
+        add_ctrl(g_media_hwnd, WS_EX_CLIENTEDGE, "EDIT", "(Empty - no floppy inserted)",
+                 ES_READONLY | ES_AUTOHSCROLL,
+                 36, 86, 450, 22, IDC_MD_FLP_CUR, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Insert as Read-Only (Write-Protected)",
+                 BS_AUTOCHECKBOX | WS_TABSTOP,
+                 36, 116, 260, 18, IDC_MD_FLP_RO, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Insert Floppy...", BS_PUSHBUTTON | WS_TABSTOP,
+                 36, 146, 116, 25, IDC_MD_FLP_MOUNT, g_font_bold);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Eject", BS_PUSHBUTTON | WS_TABSTOP,
+                 160, 146, 80, 25, IDC_MD_FLP_EJECT, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Open A:\\", BS_PUSHBUTTON | WS_TABSTOP,
+                 248, 146, 86, 25, IDC_MD_FLP_OPEN, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "STATIC",
+                 "Floppy images (.img, .ima, .flp) are hot-swapped live via QEMU floppy0. "
+                 "For Read-Write access, keep the floppy image on L:\\ or a mounted host drive.",
+                 SS_LEFT, 24, 220, 474, 74, IDC_MD_FLP_TIP, g_font_ui);
+
+        /* Tab 2: Host Drives (Explicit Opt-In) */
+        add_ctrl(g_media_hwnd, 0, "STATIC",
+                 "Host drives are NOT mounted by default (except L:\\). Select a partition to mount as its own drive letter (M:, N:, ...). Host OS and VM disk partitions are hidden.",
+                 SS_LEFT, 22, 44, 478, 30, IDC_MD_HD_NOTE, g_font_ui);
+        hlv = add_ctrl(g_media_hwnd, WS_EX_CLIENTEDGE, WC_LISTVIEWA, "",
+                       LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+                       22, 78, 478, 182, IDC_MD_HD_LIST, g_font_ui);
+        SendMessageA(hlv, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
+        add_lv_col(hlv, 0, "Drive",        48);
+        add_lv_col(hlv, 1, "Device",       86);
+        add_lv_col(hlv, 2, "Label",       114);
+        add_lv_col(hlv, 3, "FS",           64);
+        add_lv_col(hlv, 4, "Size / Status", 146);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Mount Read-Only", BS_AUTOCHECKBOX | WS_TABSTOP,
+                 22, 274, 122, 18, IDC_MD_HD_RO, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Mount", BS_PUSHBUTTON | WS_TABSTOP,
+                 154, 270, 82, 25, IDC_MD_HD_MOUNT, g_font_bold);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Safely Eject", BS_PUSHBUTTON | WS_TABSTOP,
+                 244, 270, 94, 25, IDC_MD_HD_EJECT, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Open", BS_PUSHBUTTON | WS_TABSTOP,
+                 346, 270, 72, 25, IDC_MD_HD_OPEN, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Rescan", BS_PUSHBUTTON | WS_TABSTOP,
+                 426, 270, 74, 25, IDC_MD_HD_REFRESH, g_font_ui);
+
+        /* Tab 3: Virtual Disks (SCSI 2..7) */
+        hlv = add_ctrl(g_media_hwnd, WS_EX_CLIENTEDGE, WC_LISTVIEWA, "",
+                       LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+                       22, 46, 478, 116, IDC_MD_VD_LIST, g_font_ui);
+        SendMessageA(hlv, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
+        add_lv_col(hlv, 0, "SCSI",        44);
+        add_lv_col(hlv, 1, "Image File", 196);
+        add_lv_col(hlv, 2, "Format",      52);
+        add_lv_col(hlv, 3, "Size",        64);
+        add_lv_col(hlv, 4, "Status",     102);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Read-Only", BS_AUTOCHECKBOX | WS_TABSTOP,
+                 22, 172, 80, 18, IDC_MD_VD_RO, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Attach Existing...", BS_PUSHBUTTON | WS_TABSTOP,
+                 108, 168, 112, 24, IDC_MD_VD_ATTACH, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Detach", BS_PUSHBUTTON | WS_TABSTOP,
+                 228, 168, 70, 24, IDC_MD_VD_DETACH, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Restart Win98 Now", BS_PUSHBUTTON | WS_TABSTOP,
+                 364, 168, 136, 24, IDC_MD_VD_REBOOT, g_font_bold);
+
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Create New Virtual Hard Disk (QCOW2)", BS_GROUPBOX,
+                 22, 200, 478, 72, IDC_MD_VD_GRP_NEW, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "STATIC", "Name:", SS_LEFT,
+                 34, 224, 40, 16, IDC_MD_VD_LBL_NAME, g_font_ui);
+        add_ctrl(g_media_hwnd, WS_EX_CLIENTEDGE, "EDIT", "Games",
+                 ES_AUTOHSCROLL | WS_TABSTOP,
+                 78, 220, 154, 22, IDC_MD_VD_NAME, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "STATIC", "Size:", SS_LEFT,
+                 242, 224, 32, 16, IDC_MD_VD_LBL_SIZE, g_font_ui);
+        hcmb = add_ctrl(g_media_hwnd, 0, "COMBOBOX", "",
+                        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                        276, 220, 86, 130, IDC_MD_VD_SIZE, g_font_ui);
+        for (i = 0; i < sizeof(k_sz_labels) / sizeof(k_sz_labels[0]); i++) {
+            SendMessageA(hcmb, CB_ADDSTRING, 0, (LPARAM)k_sz_labels[i]);
+        }
+        SendMessageA(hcmb, CB_SETCURSEL, 3, 0); /* Default 16 GB */
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Create && Attach", BS_PUSHBUTTON | WS_TABSTOP,
+                 372, 219, 116, 24, IDC_MD_VD_CREATE, g_font_bold);
+        add_ctrl(g_media_hwnd, 0, "STATIC", "Saved in /var/lib/win98-disks", SS_LEFT,
+                 34, 248, 452, 16, IDC_MD_VD_HINT, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "STATIC",
+                 "Extra virtual hard disks attach on VirtIO-SCSI targets 2..7 (restart Win98 after adding/removing; partition new disks with FDISK).",
+                 SS_LEFT, 22, 278, 478, 28, IDC_MD_VD_NOTE, g_font_ui);
+
+        /* Bottom status bar + Refresh / Close buttons */
+        add_ctrl(g_media_hwnd, 0, "STATIC", "Ready", SS_SUNKEN | SS_LEFT,
+                 10, 324, 504, 19, IDC_MD_STATUS, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Refresh", BS_PUSHBUTTON | WS_TABSTOP,
+                 354, 349, 76, 24, IDC_MD_REFRESH, g_font_ui);
+        add_ctrl(g_media_hwnd, 0, "BUTTON", "Close", BS_PUSHBUTTON | WS_TABSTOP,
+                 438, 349, 76, 24, IDC_MD_CLOSE, g_font_ui);
+
+        media_apply_tab(g_media_hwnd, 0);
+    }
+
+    media_refresh_ui();
+    ShowWindow(g_media_hwnd, SW_SHOW);
+    if (IsIconic(g_media_hwnd)) ShowWindow(g_media_hwnd, SW_RESTORE);
+    SetForegroundWindow(g_media_hwnd);
+    media_send_req(TMEDIA_REFRESH, 0, 0, "", "");
+}
+
+/* =========================================================================
  * Main Hidden Window Procedure & Network Receiver Thread
  * ========================================================================= */
 typedef struct net_msg_pkt {
@@ -2615,6 +3413,8 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
                 } else if (ar->target == TRES_SYSMON && g_sm_hwnd) {
                     g_sm_sched_hold_until = 0u;
                     SetDlgItemTextA(g_sm_hwnd, IDC_SM_STATUS, ar->msg);
+                } else if (ar->target == TRES_MEDIA && g_media_hwnd) {
+                    SetDlgItemTextA(g_media_hwnd, IDC_MD_STATUS, ar->msg);
                 }
             }
             break;
@@ -2623,7 +3423,11 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
                 uint8_t did = ((const tray_open_dialog_t *)buf)->dialog_id;
                 if (did == TDLG_WIFI) show_wifi_dialog();
                 else if (did == TDLG_SYSMON) show_sysmon_dialog();
+                else if (did == TDLG_MEDIA) show_media_dialog();
             }
+            break;
+        case TMSG_MEDIA_STATE:
+            media_handle_state(buf, len);
             break;
         case TMSG_CLIP_IMG:
             tray_handle_clip_img(buf, len);
@@ -2680,6 +3484,10 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             deb_handle_net_disconnect();
             return 0;
 
+        case WM_APP_OPEN_MEDIA:
+            show_media_dialog();
+            return 0;
+
         case WM_DESTROY:
             g_quit = 1;
             EnterCriticalSection(&g_tx_cs);
@@ -2723,9 +3531,13 @@ static DWORD WINAPI net_thread_proc(LPVOID unused) {
         g_sock = s;
         LeaveCriticalSection(&g_tx_cs);
 
-        hel.version = 4;
+        hel.version = 5;
         hel.flags   = 0;
         send_host_msg(TMSG_HELLO, &hel, sizeof(hel));
+        if (g_media_open_on_hello && g_hwnd) {
+            g_media_open_on_hello = 0;
+            PostMessageA(g_hwnd, WM_APP_OPEN_MEDIA, 0, 0);
+        }
 
         while (!g_quit) {
             tray_hdr_t h;
@@ -2796,6 +3608,15 @@ void __stdcall WinMainCRTStartup(void) {
         if (str_contains(cmdline, "--quit")) ExitProcess(0);
     }
 
+    if (str_contains(cmdline, "--media")) {
+        HWND cur = FindWindowA("Win98PortalTrayMain", NULL);
+        if (cur) {
+            PostMessageA(cur, WM_APP_OPEN_MEDIA, 0, 0);
+            ExitProcess(0);
+        }
+        g_media_open_on_hello = 1;
+    }
+
     hMutex = CreateMutexA(NULL, FALSE, "Win98PortalTraySingleInstance");
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(hMutex);
@@ -2862,6 +3683,15 @@ void __stdcall WinMainCRTStartup(void) {
     wc.lpszClassName = "Win98PortalDebWizDlg";
     RegisterClassA(&wc);
 
+    m_zero(&wc, sizeof(wc));
+    wc.lpfnWndProc   = media_wndproc;
+    wc.hInstance     = g_hinst;
+    wc.hCursor       = LoadCursorA(NULL, IDC_ARROW);
+    wc.hIcon         = LoadIconA(NULL, IDI_APPLICATION);
+    wc.hbrBackground = GetSysColorBrush(COLOR_3DFACE);
+    wc.lpszClassName = "Win98PortalMediaDlg";
+    RegisterClassA(&wc);
+
     g_wm_taskbar_created = RegisterWindowMessageA("TaskbarCreated");
 
     g_hwnd = CreateWindowExA(0, "Win98PortalTrayMain", "Portal98Tray", 0,
@@ -2871,9 +3701,10 @@ void __stdcall WinMainCRTStartup(void) {
     hThread = CreateThread(NULL, 0, net_thread_proc, NULL, 0, &tid);
 
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
-        if ((g_wifi_hwnd && IsWindowVisible(g_wifi_hwnd) && IsDialogMessageA(g_wifi_hwnd, &msg)) ||
-            (g_sm_hwnd   && IsWindowVisible(g_sm_hwnd)   && IsDialogMessageA(g_sm_hwnd, &msg)) ||
-            (g_deb_hwnd  && IsWindowVisible(g_deb_hwnd)  && IsDialogMessageA(g_deb_hwnd, &msg))) {
+        if ((g_wifi_hwnd  && IsWindowVisible(g_wifi_hwnd)  && IsDialogMessageA(g_wifi_hwnd,  &msg)) ||
+            (g_sm_hwnd    && IsWindowVisible(g_sm_hwnd)    && IsDialogMessageA(g_sm_hwnd,    &msg)) ||
+            (g_deb_hwnd   && IsWindowVisible(g_deb_hwnd)   && IsDialogMessageA(g_deb_hwnd,   &msg)) ||
+            (g_media_hwnd && IsWindowVisible(g_media_hwnd) && IsDialogMessageA(g_media_hwnd, &msg))) {
             continue;
         }
         TranslateMessage(&msg);

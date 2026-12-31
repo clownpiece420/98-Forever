@@ -1,0 +1,3 @@
+LIBRARY "98MEDIA.CPL"
+EXPORTS
+    CPlApplet

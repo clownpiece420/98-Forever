@@ -247,6 +247,13 @@ Usage: win98-ctl <command> [args]
   cd-insert <iso|/dev/sr0|cdrom>
                          Hot-insert an ISO image or physical CD/DVD drive into running Win98SE (VirtIO-SCSI D:)
   cd-eject               Eject the virtual/physical CD-ROM tray in running Win98SE
+  floppy-insert <img|ima|flp> [--ro]
+                         Hot-insert a floppy disk image into running Win98SE (A:)
+  floppy-eject           Eject the virtual floppy disk in running Win98SE
+  mount-host-drive       Mount staged opt-in host partition into .win98-drives (used by Drives & Media UI)
+  unmount-host-drive     Safely sync & unmount a staged opt-in host partition
+  unmount-all-host-drives
+                         Unmount all opt-in host partitions on session exit
   fetch-patcher9x        Download & SHA-256 verify MIT JHRobotics/patcher9x (CPU/TLB & >512MB RAM fix)
   reset-golden           Restore working win98.qcow2 from immutable golden backup
   usb-list               List host USB devices available for passthrough
@@ -491,6 +498,397 @@ s.sendall((json.dumps(cmd) + "\n").encode())
 print(s.recv(4096).decode(errors="replace").strip())
 s.close()
 PY
+    ;;
+
+  floppy-insert)
+    MEDIA="${1:-}"
+    RO_MODE="read-write"
+    shift || true
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --ro|--readonly) RO_MODE="read-only" ;;
+      esac
+      shift
+    done
+    [[ -f "${MEDIA}" ]] || { echo "Usage: win98-ctl floppy-insert </path/to/floppy.img|ima|flp> [--ro]" >&2; exit 1; }
+    [[ -S "${RUN_DIR}/qmp.sock" ]] || { echo "VM QMP socket not active." >&2; exit 1; }
+    MEDIA_ABS="$(readlink -f "${MEDIA}")"
+    python3 - "${RUN_DIR}/qmp.sock" "${MEDIA_ABS}" "${RO_MODE}" <<'PY'
+import json, socket, sys
+sock_path, path, ro_mode = sys.argv[1], sys.argv[2], sys.argv[3]
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(5.0)
+s.connect(sock_path)
+f = s.makefile("rwb", buffering=0)
+f.readline()
+f.write(b'{"execute":"qmp_capabilities"}\n')
+f.readline()
+cmd = {
+    "execute": "blockdev-change-medium",
+    "arguments": {
+        "device": "floppy0",
+        "filename": path,
+        "format": "raw",
+        "read-only-mode": ro_mode,
+    },
+}
+f.write((json.dumps(cmd) + "\n").encode())
+while True:
+    ln = f.readline().decode(errors="replace").strip()
+    if not ln:
+        break
+    try:
+        msg = json.loads(ln)
+    except Exception:
+        print(ln)
+        break
+    if "event" in msg:
+        continue
+    print(ln)
+    break
+s.close()
+PY
+    ;;
+
+  floppy-eject)
+    [[ -S "${RUN_DIR}/qmp.sock" ]] || { echo "VM QMP socket not active." >&2; exit 1; }
+    python3 - "${RUN_DIR}/qmp.sock" <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(5.0)
+s.connect(sys.argv[1])
+f = s.makefile("rwb", buffering=0)
+f.readline()
+f.write(b'{"execute":"qmp_capabilities"}\n')
+f.readline()
+cmd = {"execute": "eject", "arguments": {"device": "floppy0", "force": True}}
+f.write((json.dumps(cmd) + "\n").encode())
+while True:
+    ln = f.readline().decode(errors="replace").strip()
+    if not ln:
+        break
+    try:
+        msg = json.loads(ln)
+    except Exception:
+        print(ln)
+        break
+    if "event" in msg:
+        continue
+    print(ln)
+    break
+s.close()
+PY
+    ;;
+
+  mount-host-drive)
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo /usr/local/bin/win98-ctl mount-host-drive; fi
+    STAGED="${RUN_DIR}/pending-host-mount.json"
+    [[ -f "${STAGED}" && ! -L "${STAGED}" && -s "${STAGED}" ]] || {
+      echo '{"ok":false,"error":"Missing staged host mount request"}'
+      exit 1
+    }
+    python3 - "${STAGED}" "${SVC_USER}" "${WIN98_DATA_DIR}" "${WIN98_DISK_DIR}" "${WIN98_DISK_IMAGE}" <<'PYMNT'
+import json, os, pwd, re, stat, subprocess, sys
+
+staged_path, svc_user, data_dir, disk_dir, disk_img = sys.argv[1:6]
+try:
+    with open(staged_path, "r", encoding="utf-8") as f:
+        req = json.load(f)
+finally:
+    try:
+        os.unlink(staged_path)
+    except OSError:
+        pass
+
+def fail(msg):
+    print(json.dumps({"ok": False, "error": msg}))
+    sys.exit(1)
+
+if not isinstance(req, dict):
+    fail("Invalid mount request payload")
+
+dev = str(req.get("dev", "")).strip()
+raw_label = str(req.get("label", "")).strip()
+readonly = bool(req.get("readonly", False))
+
+if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$", dev):
+    fail(f"Invalid block device name: {dev}")
+for bad_pfx in ("loop", "zram", "ram", "sr", "fd", "nbd"):
+    if dev.startswith(bad_pfx):
+        fail(f"Unsupported device type: {dev}")
+
+dev_path = f"/dev/{dev}"
+try:
+    st = os.stat(dev_path)
+except OSError:
+    fail(f"Block device not found: {dev_path}")
+if not stat.S_ISBLK(st.st_mode):
+    fail(f"Not a block device: {dev_path}")
+
+safe_label = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_label).strip("_")[:24] or dev
+if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$", safe_label):
+    safe_label = re.sub(r"[^A-Za-z0-9_-]+", "_", dev)[:24]
+
+try:
+    pw = pwd.getpwnam(svc_user)
+    svc_uid, svc_gid = pw.pw_uid, pw.pw_gid
+except KeyError:
+    fail(f"Unknown service user: {svc_user}")
+
+if not os.path.isdir(data_dir) or os.path.islink(data_dir):
+    fail(f"Invalid WIN98_DATA_DIR: {data_dir}")
+real_data = os.path.realpath(data_dir)
+drives_root = os.path.join(real_data, ".win98-drives")
+os.makedirs(drives_root, mode=0o755, exist_ok=True)
+try:
+    os.chown(drives_root, svc_uid, svc_gid)
+except OSError:
+    pass
+
+# Identify protected system/appliance partitions via findmnt + lsblk
+def findmnt_source(path):
+    if not path or not os.path.exists(path):
+        return ""
+    r = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "--target", path],
+                       capture_output=True, text=True)
+    src = (r.stdout or "").strip().split("[")[0]
+    if src.startswith("/dev/"):
+        try:
+            return os.path.realpath(src)
+        except OSError:
+            return src
+    return ""
+
+protected_devs = set()
+for p in ("/", "/boot", "/boot/efi", "/var", "/usr", "/etc", real_data, disk_dir, os.path.dirname(disk_img)):
+    s = findmnt_source(p)
+    if s:
+        protected_devs.add(s)
+
+r_blk = subprocess.run(
+    ["lsblk", "-J", "-b", "-o", "NAME,KNAME,PATH,TYPE,FSTYPE,MOUNTPOINTS,SIZE,LABEL"],
+    capture_output=True, text=True,
+)
+if r_blk.returncode != 0:
+    fail("lsblk failed")
+blk_tree = json.loads(r_blk.stdout or "{}").get("blockdevices", [])
+
+target_info = None
+protected_mp_set = {"/", "/boot", "/boot/efi", "/var", "/usr", "/etc", "[SWAP]"}
+
+def walk_blk(nodes):
+    global target_info
+    for n in nodes or []:
+        npath = n.get("path") or f"/dev/{n.get('name', '')}"
+        real_n = os.path.realpath(npath) if os.path.exists(npath) else npath
+        mps = [m for m in (n.get("mountpoints") or []) if m]
+        if any(m in protected_mp_set for m in mps):
+            protected_devs.add(real_n)
+        if n.get("name") == dev or n.get("kname") == dev or real_n == os.path.realpath(dev_path):
+            target_info = n
+        walk_blk(n.get("children"))
+
+walk_blk(blk_tree)
+if target_info is None:
+    fail(f"Device not found in lsblk: {dev}")
+
+real_dev = os.path.realpath(dev_path)
+if real_dev in protected_devs:
+    fail(f"Refusing to mount protected host OS / VM disk partition ({dev})")
+if target_info.get("children"):
+    fail(f"Refusing to mount partitioned whole disk ({dev}); select a partition instead")
+
+fstype = (target_info.get("fstype") or "").strip().lower()
+if not fstype or fstype in ("swap", "lvm2_member", "crypto_luks", "linux_raid_member", "zfs_member"):
+    fail(f"Unsupported or unformatted filesystem on {dev} ({fstype or 'none'})")
+
+target_mp = os.path.join(drives_root, safe_label)
+if os.path.dirname(target_mp) != drives_root or os.path.islink(target_mp):
+    fail("Invalid mount target path")
+
+def decode_mountinfo_path(s):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+active_mps = set()
+with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="ignore") as mf:
+    for ln in mf:
+        parts = ln.split()
+        if len(parts) >= 5:
+            active_mps.add(decode_mountinfo_path(parts[4]))
+
+if target_mp in active_mps:
+    print(json.dumps({
+        "ok": True, "dev": dev, "label": safe_label,
+        "share": f"DRV_{safe_label}", "mountpoint": target_mp,
+        "readonly": readonly, "fstype": fstype, "already_mounted": True,
+    }))
+    sys.exit(0)
+
+os.makedirs(target_mp, mode=0o755, exist_ok=True)
+try:
+    os.chown(target_mp, svc_uid, svc_gid)
+except OSError:
+    pass
+
+existing_mps = [
+    m for m in (target_info.get("mountpoints") or [])
+    if m and m != "[SWAP]" and not m.startswith(drives_root + "/") and os.path.isdir(m)
+]
+
+if existing_mps:
+    src_mp = existing_mps[0]
+    if src_mp in protected_mp_set:
+        fail(f"Refusing to bind-mount protected mountpoint {src_mp}")
+    res = subprocess.run(["mount", "--bind", src_mp, target_mp], capture_output=True, text=True)
+    if res.returncode != 0:
+        try: os.rmdir(target_mp)
+        except OSError: pass
+        fail(f"Bind mount failed: {(res.stderr or res.stdout).strip()}")
+    if readonly:
+        res_ro = subprocess.run(["mount", "-o", "remount,ro,bind", target_mp], capture_output=True, text=True)
+        if res_ro.returncode != 0:
+            subprocess.run(["umount", target_mp], capture_output=True)
+            try: os.rmdir(target_mp)
+            except OSError: pass
+            fail(f"Read-only remount failed: {(res_ro.stderr or res_ro.stdout).strip()}")
+else:
+    opts = ["nosuid", "nodev"]
+    if readonly:
+        opts.append("ro")
+    if fstype in ("vfat", "msdos", "exfat", "ntfs", "ntfs3"):
+        opts.extend([f"uid={svc_uid}", f"gid={svc_gid}", "umask=0022"])
+    cmd = ["mount", "-o", ",".join(opts), dev_path, target_mp]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 and fstype == "ntfs":
+        # Fallback cleanly to kernel ntfs3 driver if ntfs-3g is not installed
+        res = subprocess.run(
+            ["mount", "-t", "ntfs3", "-o", ",".join(opts), dev_path, target_mp],
+            capture_output=True, text=True,
+        )
+    if res.returncode != 0:
+        try: os.rmdir(target_mp)
+        except OSError: pass
+        fail(f"Mount failed ({fstype}): {(res.stderr or res.stdout).strip()}")
+
+print(json.dumps({
+    "ok": True,
+    "dev": dev,
+    "label": safe_label,
+    "share": f"DRV_{safe_label}",
+    "mountpoint": target_mp,
+    "readonly": readonly,
+    "fstype": fstype,
+}))
+PYMNT
+    ;;
+
+  unmount-host-drive)
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo /usr/local/bin/win98-ctl unmount-host-drive; fi
+    STAGED="${RUN_DIR}/pending-host-unmount.json"
+    [[ -f "${STAGED}" && ! -L "${STAGED}" && -s "${STAGED}" ]] || {
+      echo '{"ok":false,"error":"Missing staged host unmount request"}'
+      exit 1
+    }
+    python3 - "${STAGED}" "${WIN98_DATA_DIR}" <<'PYUMNT'
+import json, os, re, subprocess, sys, time
+
+staged_path, data_dir = sys.argv[1:3]
+try:
+    with open(staged_path, "r", encoding="utf-8") as f:
+        req = json.load(f)
+finally:
+    try:
+        os.unlink(staged_path)
+    except OSError:
+        pass
+
+def fail(msg):
+    print(json.dumps({"ok": False, "error": msg}))
+    sys.exit(1)
+
+label = str((req or {}).get("label", "")).strip() if isinstance(req, dict) else ""
+if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$", label):
+    fail(f"Invalid drive label: {label}")
+
+real_data = os.path.realpath(data_dir)
+drives_root = os.path.join(real_data, ".win98-drives")
+target_mp = os.path.join(drives_root, label)
+if os.path.dirname(target_mp) != drives_root or os.path.islink(target_mp):
+    fail("Invalid mount target path")
+
+def decode_mountinfo_path(s):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+active_mps = set()
+with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="ignore") as mf:
+    for ln in mf:
+        parts = ln.split()
+        if len(parts) >= 5:
+            active_mps.add(decode_mountinfo_path(parts[4]))
+
+if target_mp not in active_mps:
+    try:
+        if os.path.isdir(target_mp):
+            os.rmdir(target_mp)
+    except OSError:
+        pass
+    print(json.dumps({"ok": True, "label": label, "already_unmounted": True}))
+    sys.exit(0)
+
+os.sync()
+res = subprocess.run(["umount", target_mp], capture_output=True, text=True)
+if res.returncode != 0:
+    time.sleep(0.35)
+    os.sync()
+    res = subprocess.run(["umount", target_mp], capture_output=True, text=True)
+if res.returncode != 0:
+    err = (res.stderr or res.stdout).strip()
+    if "busy" in err.lower():
+        fail("Drive is busy — close open files or folders on that drive in Windows 98 first.")
+    fail(f"Unmount failed: {err}")
+
+try:
+    os.rmdir(target_mp)
+except OSError:
+    pass
+print(json.dumps({"ok": True, "label": label}))
+PYUMNT
+    ;;
+
+  unmount-all-host-drives)
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo /usr/local/bin/win98-ctl unmount-all-host-drives; fi
+    python3 - "${WIN98_DATA_DIR}" <<'PYUALL'
+import os, re, subprocess, sys
+
+data_dir = sys.argv[1]
+if not os.path.isdir(data_dir):
+    sys.exit(0)
+drives_root = os.path.join(os.path.realpath(data_dir), ".win98-drives")
+pfx = drives_root + "/"
+
+def decode_mountinfo_path(s):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+mps = []
+with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="ignore") as mf:
+    for ln in mf:
+        parts = ln.split()
+        if len(parts) >= 5:
+            mp = decode_mountinfo_path(parts[4])
+            if mp.startswith(pfx):
+                mps.append(mp)
+
+if mps:
+    os.sync()
+    for mp in sorted(set(mps), key=len, reverse=True):
+        res = subprocess.run(["umount", mp], capture_output=True)
+        if res.returncode != 0:
+            subprocess.run(["umount", "-l", mp], capture_output=True)
+        try:
+            os.rmdir(mp)
+        except OSError:
+            pass
+PYUALL
     ;;
 
   set-ram)
