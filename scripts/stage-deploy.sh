@@ -51,6 +51,7 @@ cp "${LAB_ROOT}/drivers/portal98/portal98.exe" \
    "${LAB_ROOT}/drivers/portal98/portal_open.exe" \
    "${LAB_ROOT}/drivers/portal98/tray98.exe" \
    "${LAB_ROOT}/drivers/portal98/98media.cpl" \
+   "${LAB_ROOT}/drivers/portal98/hostcmd.exe" \
    "${LAB_ROOT}/drivers/portal98/virtio98.exe" \
    "${LAB_ROOT}/drivers/portal98/vioportal.inf" \
    "${DEPLOY}/portal98/"

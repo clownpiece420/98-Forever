@@ -101,6 +101,7 @@ win98_install_host_scripts() {
     install -m 0644 "${lab_root}/drivers/portal98/portal_open.exe"   "${rootfs}/usr/local/share/win98-appliance/portal_open.exe"
   fi
   install -m 0755 "${lab_root}/scripts/portal-trayd.py"              "${rootfs}/usr/local/bin/portal-trayd"
+  install -m 0755 "${lab_root}/scripts/portal-filecmd.py"            "${rootfs}/usr/local/bin/portal-filecmd"
   install -m 0755 "${lab_root}/scripts/smb-bridge.sh"                "${rootfs}/usr/local/bin/win98-smb-bridge"
   install -m 0755 "${lab_root}/scripts/audio-bridge.py"              "${rootfs}/usr/local/bin/win98-audio-bridge"
   install -m 0755 "${lab_root}/scripts/win98-audio-sync.py"          "${rootfs}/usr/local/bin/win98-audio-sync"

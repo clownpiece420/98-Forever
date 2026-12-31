@@ -79,6 +79,7 @@ load_appliance_conf() {
   WIN98_PORTAL_PORT="${WIN98_PORTAL_PORT:-9898}"
   WIN98_BRIDGE_PORT="${WIN98_BRIDGE_PORT:-9899}"
   WIN98_TRAY_PORT="${WIN98_TRAY_PORT:-9900}"
+  WIN98_FILECMD_PORT="${WIN98_FILECMD_PORT:-9901}"
   WIN98_C_MOUNT="${WIN98_C_MOUNT:-/mnt/win98/C}"
   WIN98_PROTECT_SYSTEM="${WIN98_PROTECT_SYSTEM:-0}"
   WIN98_SMB_PORT="${WIN98_SMB_PORT:-4139}"
@@ -1008,6 +1009,7 @@ FUSE_PID=""
 APPSYNC_PID=""
 OPENURI_PID=""
 TRAYD_PID=""
+FILECMD_PID=""
 KEYRING_PID=""
 PORTAL_DBUS_PID=""
 NOVNC_PID=""
@@ -1020,7 +1022,7 @@ PW_PIDS=()
 
 cleanup() {
   local p
-  for p in "${PORTAL_PID}" "${AUDIO_SYNC_PID}" "${APPSYNC_PID}" "${TRAYD_PID}" "${KEYRING_PID}" "${OPENURI_PID}" \
+  for p in "${PORTAL_PID}" "${AUDIO_SYNC_PID}" "${APPSYNC_PID}" "${TRAYD_PID}" "${FILECMD_PID}" "${KEYRING_PID}" "${OPENURI_PID}" \
            "${PORTAL_DBUS_PID}" "${FUSE_PID}" "${NOVNC_PID}" "${AUDIO_BRIDGE_PID}" "${DBUS_DISPLAY_PID}" "${SETUP_CTL_PID}" "${QMP_WATCH_PID}" "${CPU_PIN_PID}"; do
     [[ -n "${p}" ]] && kill "${p}" 2>/dev/null || true
   done
@@ -1213,7 +1215,7 @@ nice -n -5 true 2>/dev/null && NICE_CMD="nice -n -5"
 rotate_prev_logs() {
   local f
   for f in debugcon.log compositor.log qemu-stage3.log xorg-kiosk.log \
-           portal-hostd.log portal-trayd.log win98-fuse.log qmp-watcher.log; do
+           portal-hostd.log portal-trayd.log portal-filecmd.log win98-fuse.log qmp-watcher.log; do
     if [[ -s "${WIN98_LOG_DIR}/${f}" ]]; then
       mv -f "${WIN98_LOG_DIR}/${f}" "${WIN98_LOG_DIR}/${f%.log}.prev.log" 2>/dev/null || true
     fi
@@ -1331,6 +1333,15 @@ KREOF
         /usr/local/bin/portal-trayd >"${WIN98_LOG_DIR}/portal-trayd.log" 2>&1 &
       TRAYD_PID=$!
       log "Started portal-trayd on 127.0.0.1:${WIN98_TRAY_PORT} (pid=${TRAYD_PID})"
+    fi
+
+    # Start Host File Commander native transfer daemon (127.0.0.1:9901 -> Win98 HOSTCMD.EXE)
+    if [[ -x /usr/local/bin/portal-filecmd ]]; then
+      WIN98_FILECMD_PORT="${WIN98_FILECMD_PORT}" WIN98_DATA_DIR="${WIN98_DATA_DIR}" \
+      WIN98_C_MOUNT="${WIN98_C_MOUNT}" WIN98_DISK_DIR="${WIN98_DISK_DIR}" \
+        /usr/local/bin/portal-filecmd >"${WIN98_LOG_DIR}/portal-filecmd.log" 2>&1 &
+      FILECMD_PID=$!
+      log "Started portal-filecmd on 127.0.0.1:${WIN98_FILECMD_PORT} (pid=${FILECMD_PID})"
     fi
   fi
 fi
@@ -1934,6 +1945,7 @@ FUSE_PID=${FUSE_PID}
 APPSYNC_PID=${APPSYNC_PID}
 OPENURI_PID=${OPENURI_PID}
 TRAYD_PID=${TRAYD_PID}
+FILECMD_PID=${FILECMD_PID}
 WIN98_C_MOUNT="${WIN98_C_MOUNT}"
 SMB_PID=${SMB_PID}
 EOF

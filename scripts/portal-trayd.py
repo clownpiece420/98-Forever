@@ -201,7 +201,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 # Critical host processes that Host System Monitor will NEVER allow killing
 PROTECTED_PROCS = {
     "qemu-system-i38", "qemu-system-x86", "win98-composito", "win98-session",
-    "portal-hostd", "win98-fuse", "portal-trayd", "portal-appsync",
+    "portal-hostd", "win98-fuse", "portal-trayd", "portal-filecmd", "portal-appsync",
     "portal-xdg-open", "win98-audio-syn", "dbus-daemon", "pipewire",
     "pipewire-pulse", "wireplumber", "openbox", "Xorg", "xinit", "smbd",
     "systemd", "sshd", "bash", "sh", "python3",
@@ -3926,12 +3926,14 @@ class PortalTrayDaemon:
                 items = [
                     {"id": 1, "flags": 0, "label": "Open Host System Monitor..."},
                     {"id": 2, "flags": 0, "label": "Drives & Media..."},
+                    {"id": 3, "flags": 0, "label": "Host File Commander"},
                 ]
                 acts = {
                     1: ("open_sysmon", None),
                     2: ("open_media", None),
+                    3: ("open_hostcmd", None),
                 }
-                mid = 3
+                mid = 4
                 if m_st.get("cd_inserted"):
                     items.append({"id": mid, "flags": 0, "label": "Eject Virtual CD (D:)"})
                     acts[mid] = ("eject_cd", None)
@@ -4018,6 +4020,8 @@ class PortalTrayDaemon:
             elif kind == "open_media":
                 self.send_media_state()
                 self.send_open_dialog(TDLG_MEDIA)
+            elif kind == "open_hostcmd":
+                send_unix_cmd(BRIDGE_SOCK, "SHELL_EXEC C:\\TOOLS\\HOSTCMD.EXE\t\tC:\\TOOLS\n")
             elif kind == "eject_cd":
                 ok, msg = self.media.cd_eject()
                 self.send_media_state()

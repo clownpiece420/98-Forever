@@ -106,6 +106,20 @@ BUILTIN_SVGS = {
       <circle cx="32" cy="32" r="11" fill="#e2e8f0" stroke="#475569" stroke-width="2"/>
       <circle cx="32" cy="32" r="5" fill="#ffffff" stroke="#334155" stroke-width="1.8"/>
     </svg>""",
+    "hostcmd": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+      <rect x="4" y="6" width="56" height="52" rx="4" fill="#c0c0c0" stroke="#1e293b" stroke-width="2.6"/>
+      <rect x="7" y="9" width="50" height="9" fill="#000080"/>
+      <rect x="50" y="11" width="5" height="5" fill="#c0c0c0"/>
+      <rect x="8" y="21" width="22" height="33" fill="#ffffff" stroke="#475569" stroke-width="1.8"/>
+      <rect x="34" y="21" width="22" height="33" fill="#ffffff" stroke="#475569" stroke-width="1.8"/>
+      <rect x="10" y="24" width="18" height="4" fill="#000080"/>
+      <rect x="10" y="31" width="14" height="3" fill="#f59e0b"/>
+      <rect x="10" y="37" width="16" height="3" fill="#64748b"/>
+      <rect x="36" y="24" width="18" height="4" fill="#94a3b8"/>
+      <rect x="36" y="31" width="15" height="3" fill="#f59e0b"/>
+      <rect x="36" y="37" width="13" height="3" fill="#64748b"/>
+      <polygon points="24,42 35,42 35,36 45,45 35,54 35,48 24,48" fill="#16a34a" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>
+    </svg>""",
 }
 
 
@@ -1171,7 +1185,7 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
     shortcut_prefs = load_shortcut_prefs()
     core_desktop_names = {
         "Linux Browser.lnk", "Linux Terminal.lnk", "Discord.lnk",
-        "Linux Drive (L).lnk", "VirGL 3D Demo.lnk",
+        "Linux Drive (L).lnk", "Host File Commander.lnk", "VirGL 3D Demo.lnk",
     }
 
     # Check live HKCR\Portal98App.* state (detects registry rollback even if files remained)
@@ -1304,6 +1318,12 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
          "linuxdrv_desk.ico", "builtin:linux-drive", "linux-drive", "Native VirtIO-9P Linux Home Drive (L:\\)", False,
          ["Shared Folder.exe"]),
     ]
+    if os.path.isfile(os.path.join(WIN98_C, "TOOLS", "HOSTCMD.EXE")):
+        core_desktop.append(
+            ("Host File Commander.lnk", "C:\\TOOLS\\HOSTCMD.EXE", "", "C:\\TOOLS",
+             "hostcmd_desk.ico", "builtin:hostcmd", "hostcmd", "Dual-Pane Host-Native File Transfer Manager", False,
+             [])
+        )
     if os.path.isfile(virgl_tools):
         core_desktop.append(
             ("VirGL 3D Demo.lnk", "C:\\TOOLS\\VIRGL3D.EXE", "", "C:\\TOOLS",

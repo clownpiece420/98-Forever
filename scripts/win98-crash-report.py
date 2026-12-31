@@ -334,6 +334,8 @@ def collect_crash_bundle(
         "portal-hostd.prev.log",
         "portal-trayd.log",
         "portal-trayd.prev.log",
+        "portal-filecmd.log",
+        "portal-filecmd.prev.log",
         "win98-fuse.log",
         "xorg-kiosk.log",
         "qmp-watcher.log",
