@@ -116,6 +116,7 @@ typedef char _chk_tray_deb_req_sz[(sizeof(tray_deb_req_t) == 104) ? 1 : -1];
 #define IDC_DEB_BACK        319
 #define IDC_DEB_NEXT        320
 #define IDC_DEB_CANCEL      321
+#define IDC_DEB_BTN_REBOOT  322
 
 #define DEB_PAGE_WELCOME    0
 #define DEB_PAGE_OPTIONS    1
@@ -321,6 +322,8 @@ static int                g_menu_open = 0;
 static int                g_deb_done_ok = 0;
 static int                g_deb_is_remove = 0;
 static int                g_deb_can_launch = 0;
+static int                g_deb_needs_reboot = 0;
+static int                g_deb_rebooting = 0;
 static int                g_deb_want_desktop = 1;
 static int                g_deb_want_startmenu = 1;
 static char               g_deb_chosen_folder[TDEB_FOLDER_LEN];
@@ -1716,25 +1719,36 @@ static void deb_set_ctrl_vis(HWND hwnd, int id, int vis) {
     if (hc) ShowWindow(hc, vis ? SW_SHOW : SW_HIDE);
 }
 
+static int deb_is_appliance_pkg(void) {
+    return (s_icmp(g_deb_info.pkg_name, "win98-virtio-appliance") == 0);
+}
+
 static void deb_update_welcome_next_label(HWND hwnd) {
-    int want_rm = (g_deb_info.installed_ver[0] != '\0' &&
+    int want_rm = (g_deb_info.installed_ver[0] != '\0' && !deb_is_appliance_pkg() &&
                    IsDlgButtonChecked(hwnd, IDC_DEB_RAD_REMOVE) == BST_CHECKED);
-    SetDlgItemTextA(hwnd, IDC_DEB_NEXT, want_rm ? "Remove >" : "Next >");
+    if (deb_is_appliance_pkg()) {
+        SetDlgItemTextA(hwnd, IDC_DEB_NEXT,
+                        g_deb_info.installed_ver[0] ? "Upgrade" : "Install");
+    } else {
+        SetDlgItemTextA(hwnd, IDC_DEB_NEXT, want_rm ? "Remove >" : "Next >");
+    }
 }
 
 static void deb_apply_page(HWND hwnd, int page) {
     int is_inst_exist = (g_deb_info.installed_ver[0] != '\0');
+    int show_rm_radio = (is_inst_exist && !deb_is_appliance_pkg());
+    int show_reboot   = (page == DEB_PAGE_FINISH && g_deb_done_ok && g_deb_needs_reboot && !g_deb_is_remove);
     HWND hdesc;
 
     g_deb_page = page;
 
     /* Page 0 controls */
     deb_set_ctrl_vis(hwnd, IDC_DEB_DESC, page == DEB_PAGE_WELCOME);
-    deb_set_ctrl_vis(hwnd, IDC_DEB_RAD_INSTALL, page == DEB_PAGE_WELCOME && is_inst_exist);
-    deb_set_ctrl_vis(hwnd, IDC_DEB_RAD_REMOVE,  page == DEB_PAGE_WELCOME && is_inst_exist);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_RAD_INSTALL, page == DEB_PAGE_WELCOME && show_rm_radio);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_RAD_REMOVE,  page == DEB_PAGE_WELCOME && show_rm_radio);
     hdesc = GetDlgItem(hwnd, IDC_DEB_DESC);
     if (hdesc && page == DEB_PAGE_WELCOME) {
-        MoveWindow(hdesc, 176, 170, 310, is_inst_exist ? 76 : 126, TRUE);
+        MoveWindow(hdesc, 176, 170, 310, show_rm_radio ? 76 : 126, TRUE);
     }
 
     /* Page 1 controls */
@@ -1757,7 +1771,12 @@ static void deb_apply_page(HWND hwnd, int page) {
     /* Page 3 controls */
     deb_set_ctrl_vis(hwnd, IDC_DEB_FIN_BODY,   page == DEB_PAGE_FINISH);
     deb_set_ctrl_vis(hwnd, IDC_DEB_CHK_LAUNCH,
-                     page == DEB_PAGE_FINISH && g_deb_done_ok && g_deb_can_launch && !g_deb_is_remove);
+                     page == DEB_PAGE_FINISH && g_deb_done_ok && g_deb_can_launch && !g_deb_needs_reboot && !g_deb_is_remove);
+    deb_set_ctrl_vis(hwnd, IDC_DEB_BTN_REBOOT, show_reboot);
+    if (show_reboot) {
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_BTN_REBOOT), g_deb_rebooting ? FALSE : TRUE);
+        SetDlgItemTextA(hwnd, IDC_DEB_BTN_REBOOT, g_deb_rebooting ? "Restarting..." : "Restart Host Now");
+    }
 
     /* Bottom wizard navigation buttons */
     if (page == DEB_PAGE_WELCOME) {
@@ -1781,10 +1800,10 @@ static void deb_apply_page(HWND hwnd, int page) {
         SetDlgItemTextA(hwnd, IDC_DEB_CANCEL, "Cancel");
     } else {
         /* Finish page: allow < Back on error so user can review full APT output */
-        EnableWindow(GetDlgItem(hwnd, IDC_DEB_BACK), (!g_deb_done_ok) ? TRUE : FALSE);
-        EnableWindow(GetDlgItem(hwnd, IDC_DEB_NEXT), TRUE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_BACK), (!g_deb_done_ok && !g_deb_rebooting) ? TRUE : FALSE);
+        EnableWindow(GetDlgItem(hwnd, IDC_DEB_NEXT), g_deb_rebooting ? FALSE : TRUE);
         EnableWindow(GetDlgItem(hwnd, IDC_DEB_CANCEL), FALSE);
-        SetDlgItemTextA(hwnd, IDC_DEB_NEXT, "Finish");
+        SetDlgItemTextA(hwnd, IDC_DEB_NEXT, show_reboot ? "Restart Later" : "Finish");
         SetDlgItemTextA(hwnd, IDC_DEB_CANCEL, "Cancel");
     }
 
@@ -2033,6 +2052,8 @@ static void deb_start_operation(HWND hwnd, int is_remove) {
     g_deb_done_ok = 0;
     g_deb_is_remove = is_remove;
     g_deb_can_launch = 0;
+    g_deb_needs_reboot = 0;
+    g_deb_rebooting = 0;
     g_deb_launch_slug[0] = '\0';
     g_deb_launch_name[0] = '\0';
     g_deb_log_chars = 0;
@@ -2088,6 +2109,19 @@ static void deb_populate_finish_summary(HWND hwnd) {
         if (g_deb_is_remove) {
             s_copy(body, app_name, sizeof(body));
             s_cat(body, " has been removed from your Linux host and its Windows 98 shortcuts have been cleaned up.\r\n\r\nClick Finish to close Setup.", sizeof(body));
+        } else if (g_deb_needs_reboot) {
+            s_copy(body, app_name, sizeof(body));
+            if (g_deb_info.pkg_ver[0]) {
+                s_cat(body, " (", sizeof(body));
+                s_cat(body, g_deb_info.pkg_ver, sizeof(body));
+                s_cat(body, ")", sizeof(body));
+            }
+            s_cat(body, " has been successfully installed.\r\n\r\n", sizeof(body));
+            if (deb_is_appliance_pkg()) {
+                s_cat(body, "Updated Windows 98 guest files have been staged automatically.\r\n", sizeof(body));
+            }
+            s_cat(body, "A host restart is required to activate the updated system components.\r\n\r\n", sizeof(body));
+            s_cat(body, "Click \"Restart Host Now\" to shut down Windows 98 SE cleanly and reboot, or click \"Restart Later\".", sizeof(body));
         } else {
             s_copy(body, app_name, sizeof(body));
             if (g_deb_info.pkg_ver[0]) {
@@ -2163,10 +2197,30 @@ static LRESULT CALLBACK deb_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+            if (id == IDC_DEB_BTN_REBOOT) {
+                if (!g_deb_running && !g_deb_rebooting && g_deb_page == DEB_PAGE_FINISH &&
+                    g_deb_done_ok && g_deb_needs_reboot && !g_deb_is_remove) {
+                    g_deb_rebooting = 1;
+                    SetDlgItemTextA(hwnd, IDC_DEB_BTN_REBOOT, "Restarting...");
+                    EnableWindow(GetDlgItem(hwnd, IDC_DEB_BTN_REBOOT), FALSE);
+                    EnableWindow(GetDlgItem(hwnd, IDC_DEB_NEXT), FALSE);
+                    SetDlgItemTextA(hwnd, IDC_DEB_FIN_BODY,
+                                    "Arming clean host restart...\r\n\r\nWindows 98 SE will shut down cleanly and reboot the host.");
+                    if (!deb_send_req(TDEB_OP_REBOOT, 0, "", "")) {
+                        g_deb_rebooting = 0;
+                        EnableWindow(GetDlgItem(hwnd, IDC_DEB_BTN_REBOOT), TRUE);
+                        EnableWindow(GetDlgItem(hwnd, IDC_DEB_NEXT), TRUE);
+                        SetDlgItemTextA(hwnd, IDC_DEB_BTN_REBOOT, "Restart Host Now");
+                        SetDlgItemTextA(hwnd, IDC_DEB_FIN_BODY,
+                                        "Could not reach host daemon (portal-trayd). Please restart manually.");
+                    }
+                }
+                return 0;
+            }
             if (id == IDC_DEB_NEXT || id == IDOK) {
-                if (g_deb_running) return 0;
+                if (g_deb_running || g_deb_rebooting) return 0;
                 if (g_deb_page == DEB_PAGE_WELCOME) {
-                    int want_rm = (g_deb_info.installed_ver[0] != '\0' &&
+                    int want_rm = (g_deb_info.installed_ver[0] != '\0' && !deb_is_appliance_pkg() &&
                                    IsDlgButtonChecked(hwnd, IDC_DEB_RAD_REMOVE) == BST_CHECKED);
                     if (want_rm) {
                         char q[192];
@@ -2180,6 +2234,8 @@ static LRESULT CALLBACK deb_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (mb_res == IDYES) {
                             deb_start_operation(hwnd, 1);
                         }
+                    } else if (deb_is_appliance_pkg()) {
+                        deb_start_operation(hwnd, 0);
                     } else {
                         deb_apply_page(hwnd, DEB_PAGE_OPTIONS);
                     }
@@ -2188,7 +2244,7 @@ static LRESULT CALLBACK deb_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (g_deb_page == DEB_PAGE_INSTALL && !g_deb_running) {
                     deb_apply_page(hwnd, DEB_PAGE_FINISH);
                 } else if (g_deb_page == DEB_PAGE_FINISH) {
-                    if (g_deb_done_ok && g_deb_can_launch && !g_deb_is_remove &&
+                    if (g_deb_done_ok && g_deb_can_launch && !g_deb_needs_reboot && !g_deb_is_remove &&
                         IsDlgButtonChecked(hwnd, IDC_DEB_CHK_LAUNCH) == BST_CHECKED &&
                         g_deb_launch_slug[0] != '\0') {
                         deb_send_req(TDEB_OP_LAUNCH, 0, "", g_deb_launch_slug);
@@ -2198,7 +2254,7 @@ static LRESULT CALLBACK deb_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (id == IDC_DEB_CANCEL || id == IDCANCEL) {
-                if (!g_deb_running) {
+                if (!g_deb_running && !g_deb_rebooting) {
                     deb_send_req(TDEB_OP_CANCEL, 0, "", "");
                     ShowWindow(hwnd, SW_HIDE);
                 }
@@ -2207,7 +2263,7 @@ static LRESULT CALLBACK deb_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case WM_CLOSE:
-            if (!g_deb_running) {
+            if (!g_deb_running && !g_deb_rebooting) {
                 deb_send_req(TDEB_OP_CANCEL, 0, "", "");
                 ShowWindow(hwnd, SW_HIDE);
             }
@@ -2290,11 +2346,13 @@ static void ensure_deb_wizard_window(void) {
         if (hlog) SendMessageA(hlog, EM_LIMITTEXT, 65535, 0);
     }
 
-    /* Page 3: Finish Summary + Optional Launch Checkbox */
+    /* Page 3: Finish Summary + Optional Launch Checkbox / Host Restart Button */
     add_ctrl(g_deb_hwnd, 0, "STATIC", "",
              SS_LEFT | SS_NOPREFIX, 176, 66, 310, 166, IDC_DEB_FIN_BODY, g_font_ui);
     add_ctrl(g_deb_hwnd, 0, "BUTTON", "Launch application now",
              BS_AUTOCHECKBOX | WS_TABSTOP, 176, 240, 310, 22, IDC_DEB_CHK_LAUNCH, g_font_bold);
+    add_ctrl(g_deb_hwnd, 0, "BUTTON", "Restart Host Now",
+             BS_DEFPUSHBUTTON | WS_TABSTOP, 176, 238, 152, 26, IDC_DEB_BTN_REBOOT, g_font_bold);
 
     /* Persistent Bottom Wizard Navigation Bar */
     add_ctrl(g_deb_hwnd, 0, "BUTTON", "< Back",  BS_PUSHBUTTON | WS_TABSTOP,    242, 321, 78, 24, IDC_DEB_BACK, g_font_ui);
@@ -2352,6 +2410,8 @@ static void tray_handle_deb_info(const uint8_t *buf, uint32_t len) {
     g_deb_done_ok = 0;
     g_deb_is_remove = 0;
     g_deb_can_launch = 0;
+    g_deb_needs_reboot = 0;
+    g_deb_rebooting = 0;
     g_deb_last_status[0] = '\0';
 
     ensure_deb_wizard_window();
@@ -2440,16 +2500,36 @@ static void tray_handle_deb_progress(const uint8_t *buf, uint32_t len) {
         deb_append_log(g_deb_hwnd, (const char *)(buf + sizeof(*pr)), l_len);
     }
 
+    if (pr->stage == TDEB_STAGE_REBOOTING) {
+        g_deb_rebooting = 1;
+        SetDlgItemTextA(g_deb_hwnd, IDC_DEB_FIN_BODY,
+                        "Shutting down Windows 98 SE cleanly and restarting host...");
+        if (!ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF, 0)) {
+            g_deb_rebooting = 0;
+            EnableWindow(GetDlgItem(g_deb_hwnd, IDC_DEB_BTN_REBOOT), TRUE);
+            EnableWindow(GetDlgItem(g_deb_hwnd, IDC_DEB_NEXT), TRUE);
+            SetDlgItemTextA(g_deb_hwnd, IDC_DEB_BTN_REBOOT, "Restart Host Now");
+            SetDlgItemTextA(g_deb_hwnd, IDC_DEB_FIN_BODY,
+                            "Windows 98 SE could not start shutdown automatically. Please use Start -> Shut Down to reboot the host.");
+        }
+        return;
+    }
+
     if (pr->stage == TDEB_STAGE_DONE_OK || pr->stage == TDEB_STAGE_DONE_ERR) {
         g_deb_running = 0;
         g_deb_done_ok = (pr->stage == TDEB_STAGE_DONE_OK);
         g_deb_is_remove = (pr->is_remove != 0u);
         g_deb_can_launch = (pr->can_launch != 0u);
+        g_deb_needs_reboot = ((pr->extra_flags & TDEB_PFLAG_NEEDS_REBOOT) != 0u);
+        g_deb_rebooting = 0;
         s_copy(g_deb_launch_slug, pr->launch_slug, sizeof(g_deb_launch_slug));
         s_copy(g_deb_launch_name, pr->launch_name, sizeof(g_deb_launch_name));
         deb_populate_finish_summary(g_deb_hwnd);
         deb_apply_page(g_deb_hwnd, DEB_PAGE_FINISH);
         SetForegroundWindow(g_deb_hwnd);
+        if (g_deb_done_ok && g_deb_needs_reboot && !g_deb_is_remove) {
+            SetFocus(GetDlgItem(g_deb_hwnd, IDC_DEB_BTN_REBOOT));
+        }
     }
 }
 

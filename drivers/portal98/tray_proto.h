@@ -115,13 +115,17 @@
 #define TDEB_OP_REMOVE      2u
 #define TDEB_OP_LAUNCH      3u
 #define TDEB_OP_CANCEL      4u
+#define TDEB_OP_REBOOT      5u   /* Request clean Win98 shutdown + host reboot */
 
 #define TDEB_FLAG_DESKTOP   0x01u
 #define TDEB_FLAG_STARTMENU 0x02u
 
-#define TDEB_STAGE_RUNNING  0u
-#define TDEB_STAGE_DONE_OK  1u
-#define TDEB_STAGE_DONE_ERR 2u
+#define TDEB_STAGE_RUNNING   0u
+#define TDEB_STAGE_DONE_OK   1u
+#define TDEB_STAGE_DONE_ERR  2u
+#define TDEB_STAGE_REBOOTING 3u  /* Host armed pending-host-reboot -> guest calls ExitWindowsEx */
+
+#define TDEB_PFLAG_NEEDS_REBOOT 0x0001u /* Show "Restart Host Now" button on Finish page */
 
 #pragma pack(push, 1)
 
@@ -336,7 +340,7 @@ typedef struct tray_deb_progress {
     uint8_t  can_launch;           /* 1 = show "Launch <name> now" on Finish page */
     uint8_t  is_remove;            /* 1 = operation was package removal */
     uint16_t log_len;              /* Bytes of CP1252 log text appended immediately after struct */
-    uint16_t pad;
+    uint16_t extra_flags;          /* TDEB_PFLAG_* bitmask (0 = none; 100% wire-compatible with pad) */
     char     status_line[96];
     char     launch_slug[32];
     char     launch_name[64];

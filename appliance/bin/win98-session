@@ -2400,6 +2400,20 @@ if [[ "${QEMU_RC}" -ne 0 && "${EXIT_REASON}" != "host-signal" && "${EXIT_REASON}
   fi
 fi
 
+# Check if the .deb Setup Wizard requested a clean host reboot after Win98 shut down
+if [[ -f "${RUN_DIR}/pending-host-reboot" ]]; then
+  REBOOT_TS="$(head -n 1 "${RUN_DIR}/pending-host-reboot" 2>/dev/null | tr -dc '0-9')"
+  rm -f "${RUN_DIR}/pending-host-reboot"
+  NOW_TS="$(date +%s)"
+  if [[ -n "${REBOOT_TS}" && $(( NOW_TS - REBOOT_TS )) -le 180 && $(( NOW_TS - REBOOT_TS )) -ge -5 ]]; then
+    log "Package Setup Wizard requested host restart after clean Win98SE shutdown -> rebooting Debian micro-host..."
+    cleanup
+    trap - EXIT INT TERM
+    sudo -n /bin/systemctl reboot 2>/dev/null || sudo -n /usr/bin/systemctl reboot 2>/dev/null || systemctl reboot 2>/dev/null || true
+    exit 0
+  fi
+fi
+
 # Check if guest VIRTIO98.EXE requested a safe RAM upgrade & reboot (skip host poweroff!)
 ACT_FILE=""
 if [[ -f "${WIN98_DATA_DIR}/.pending-appliance-action" ]]; then

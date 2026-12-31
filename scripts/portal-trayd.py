@@ -127,6 +127,7 @@ TDEB_OP_INSTALL = 1
 TDEB_OP_REMOVE = 2
 TDEB_OP_LAUNCH = 3
 TDEB_OP_CANCEL = 4
+TDEB_OP_REBOOT = 5
 
 TDEB_FLAG_DESKTOP = 0x01
 TDEB_FLAG_STARTMENU = 0x02
@@ -134,6 +135,9 @@ TDEB_FLAG_STARTMENU = 0x02
 TDEB_STAGE_RUNNING = 0
 TDEB_STAGE_DONE_OK = 1
 TDEB_STAGE_DONE_ERR = 2
+TDEB_STAGE_REBOOTING = 3
+
+TDEB_PFLAG_NEEDS_REBOOT = 0x0001
 
 DEB_INFO_FMT = "<IIBBBBBBH64s64s48s24s48s64s128s64s384s"
 DEB_PROG_FMT = "<IBBBBHH96s32s64s"
@@ -2224,6 +2228,7 @@ class PortalTrayDaemon:
         self._deb_seq = 1
         self._deb_busy = False
         self._deb_sessions: dict[int, dict] = {}
+        self._deb_reboot_allowed_sid: int = 0
 
         # Active host menus (icon_id -> {menu_item_id: (action_type, arg)})
         self.menu_lock = threading.Lock()
@@ -2468,11 +2473,13 @@ class PortalTrayDaemon:
 
     def send_deb_progress(self, session_id: int, pct: int, stage: int, status_line: str,
                           log_chunk: str = "", can_launch: bool = False, is_remove: bool = False,
-                          launch_slug: str = "", launch_name: str = "") -> bool:
+                          launch_slug: str = "", launch_name: str = "",
+                          needs_reboot: bool = False) -> bool:
         raw_log = b""
         if log_chunk:
             norm = log_chunk.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
             raw_log = norm.encode("cp1252", errors="replace")
+        extra_flags = TDEB_PFLAG_NEEDS_REBOOT if needs_reboot else 0
         # Send in <= 4096 byte chunks so every frame fits comfortably under TRAY_MAX_PAYLOAD
         if len(raw_log) <= 4096:
             payload = struct.pack(
@@ -2483,7 +2490,7 @@ class PortalTrayDaemon:
                 1 if can_launch else 0,
                 1 if is_remove else 0,
                 len(raw_log),
-                0,
+                extra_flags,
                 cp1252_fixed(status_line, 96),
                 cp1252_fixed(launch_slug, 32),
                 cp1252_fixed(launch_name, 64),
@@ -2501,7 +2508,7 @@ class PortalTrayDaemon:
                 1 if (can_launch and is_last) else 0,
                 1 if is_remove else 0,
                 len(chunk),
-                0,
+                extra_flags if is_last else 0,
                 cp1252_fixed(status_line, 96),
                 cp1252_fixed(launch_slug if is_last else "", 32),
                 cp1252_fixed(launch_name if is_last else "", 64),
@@ -3449,6 +3456,8 @@ class PortalTrayDaemon:
         try:
             deb_path = sess["deb_path"]
             pkg_name = sess["pkg_name"]
+            is_appliance_pkg = (pkg_name == "win98-virtio-appliance")
+            reboot_before = os.path.exists("/var/run/reboot-required")
             want_desk = bool(flags & TDEB_FLAG_DESKTOP)
             want_sm = bool(flags & TDEB_FLAG_STARTMENU)
             sm_folder = deb_sanitize_sm_folder(sm_folder_raw)
@@ -3491,8 +3500,45 @@ class PortalTrayDaemon:
                 )
                 return
 
+            if is_appliance_pkg and os.path.isfile("/usr/local/bin/win98-updater"):
+                self.send_deb_progress(
+                    session_id, 88, TDEB_STAGE_RUNNING,
+                    "Staging updated Windows 98 guest drivers...",
+                    log_chunk="\n=== Staging updated Windows 98 SE guest files ===\n",
+                )
+                try:
+                    sp = subprocess.run(
+                        ["/usr/local/bin/win98-updater", "stage-guest", "--json", "--c-mount", self.c_mount],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    sres = json.loads(sp.stdout) if sp.stdout.strip().startswith("{") else {}
+                    if sres.get("mounted"):
+                        scnt = int(sres.get("staged_count") or 0)
+                        smsg = (f"Staged {scnt} updated Win98 guest file(s) -> active after host restart.\n"
+                                if scnt > 0 else "Windows 98 guest drivers already up to date.\n")
+                        self.send_deb_progress(session_id, 92, TDEB_STAGE_RUNNING,
+                                               "Windows 98 guest files staged.", log_chunk=smsg)
+                        pending_sync = "/var/cache/win98-appliance/updates/pending-guest-sync.json"
+                        if os.path.isfile(pending_sync):
+                            try:
+                                os.unlink(pending_sync)
+                            except OSError:
+                                pass
+                    else:
+                        self.send_deb_progress(
+                            session_id, 92, TDEB_STAGE_RUNNING,
+                            "Deferred Win98 guest sync to next boot.",
+                            log_chunk="Note: C:\\ FUSE mount not active; guest drivers will sync on next boot.\n",
+                        )
+                except Exception as e:
+                    self.send_deb_progress(
+                        session_id, 92, TDEB_STAGE_RUNNING,
+                        "Deferred Win98 guest sync to next boot.",
+                        log_chunk=f"WARN: stage-guest deferred: {e}\n",
+                    )
+
             self.send_deb_progress(
-                session_id, 90, TDEB_STAGE_RUNNING,
+                session_id, 94, TDEB_STAGE_RUNNING,
                 "Creating Windows 98 shortcuts and icons...",
                 log_chunk="\n=== Syncing Windows 98 icons & shortcuts ===\n",
             )
@@ -3511,22 +3557,32 @@ class PortalTrayDaemon:
             if os.path.isfile("/usr/local/bin/portal-appsync"):
                 sync_rc, sync_out = run_cmd(["/usr/local/bin/portal-appsync", "--force"], timeout=30.0)
                 if sync_out:
-                    self.send_deb_progress(session_id, 96, TDEB_STAGE_RUNNING,
+                    self.send_deb_progress(session_id, 97, TDEB_STAGE_RUNNING,
                                            "Refreshing Windows 98 Shell...", log_chunk=sync_out)
                 if sync_rc != 0:
-                    self.send_deb_progress(session_id, 96, TDEB_STAGE_RUNNING,
+                    self.send_deb_progress(session_id, 97, TDEB_STAGE_RUNNING,
                                            "Shortcut sync returned a warning.",
                                            log_chunk=f"WARN: portal-appsync exited {sync_rc}\n")
 
-            l_slug, l_name = self._find_launchable_app(desktop_ids, pkg_name)
+            needs_reboot = (
+                is_appliance_pkg
+                or pkg_name.startswith(("linux-image-", "nvidia-driver", "firmware-"))
+                or (not reboot_before and os.path.exists("/var/run/reboot-required"))
+            )
+            with self._deb_lock:
+                self._deb_reboot_allowed_sid = session_id if needs_reboot else 0
+
+            l_slug, l_name = ("", "") if needs_reboot else self._find_launchable_app(desktop_ids, pkg_name)
             self.send_deb_progress(
                 session_id, 100, TDEB_STAGE_DONE_OK,
-                f"{sess['app_title']} installed successfully!",
-                log_chunk="Done!\n",
-                can_launch=bool(l_slug),
+                f"{sess['app_title']} installed — host restart required." if needs_reboot
+                else f"{sess['app_title']} installed successfully!",
+                log_chunk="Done! Host restart recommended to activate changes.\n" if needs_reboot else "Done!\n",
+                can_launch=bool(l_slug) and not needs_reboot,
                 is_remove=False,
                 launch_slug=l_slug,
                 launch_name=l_name or sess["app_title"],
+                needs_reboot=needs_reboot,
             )
         finally:
             try:
@@ -3735,6 +3791,37 @@ class PortalTrayDaemon:
             l_slug = l_raw.split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
             if op == TDEB_OP_LAUNCH:
                 threading.Thread(target=self._run_deb_launch, args=(l_slug,), daemon=True).start()
+            elif op == TDEB_OP_REBOOT:
+                with self._deb_lock:
+                    allowed = (sid != 0 and sid == self._deb_reboot_allowed_sid)
+                    if allowed:
+                        self._deb_reboot_allowed_sid = 0
+                if allowed:
+                    flag_path = os.path.join(RUN_DIR, "pending-host-reboot")
+                    tmp_flag = f"{flag_path}.tmp.{os.getpid()}"
+                    try:
+                        with open(tmp_flag, "w", encoding="ascii") as ff:
+                            ff.write(f"{int(time.time())}\n")
+                            ff.flush()
+                            os.fsync(ff.fileno())
+                        os.chmod(tmp_flag, 0o644)
+                        os.replace(tmp_flag, flag_path)
+                        sys.stderr.write(
+                            f"[portal-trayd] Armed {flag_path} for session #{sid}; instructing Win98 clean shutdown\n"
+                        )
+                        sys.stderr.flush()
+                        self.send_deb_progress(
+                            sid, 100, TDEB_STAGE_REBOOTING,
+                            "Shutting down Windows 98 SE cleanly to restart host...",
+                            needs_reboot=True,
+                        )
+                    except OSError as e:
+                        sys.stderr.write(f"[portal-trayd] Failed to arm pending-host-reboot: {e}\n")
+                        sys.stderr.flush()
+                        self.send_deb_progress(
+                            sid, 100, TDEB_STAGE_DONE_ERR,
+                            f"Could not arm host restart: {e}",
+                        )
             elif op == TDEB_OP_CANCEL:
                 with self._deb_lock:
                     self._deb_sessions.pop(sid, None)
