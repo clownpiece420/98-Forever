@@ -86,7 +86,7 @@ Windows 98 SE Pure-VirtIO Open-Source Driver Pack
 =================================================
   VIRTIO98.EXE - Native Win98 Appliance Setup, Driver/Channel Verifier, Safe RAM Raiser & Portal Tester!
   vioscsi9\    - VirtIO-SCSI storage miniport (vioscsi9.mpd)
-  vionet9\   - VirtIO-Net NDIS 4.0 NIC driver (vionet9.sys)
+  vionet9\   - VirtIO-Net NDIS 4.0 NIC driver (vionet9.sys; if Win98 asks for the CD-ROM during install, point it back to C:\DRIVERS\ — or C:\WIN98\ for stock Win98 files)
   viogpu9\   - VirtIO-GPU 2D + Native DX1-DX9.0c, Glide 2.x/3.x & OpenGL 1.5 ICD VirGL 3D (viogpu9.vxd/.drv + viogpudd/glide2x/glide3x/viogpugl.dll)
   viosnd9\   - VirtIO-Sound + PipeWire bidirectional mixer (viosnd9.vxd/.drv)
   viofs9\    - VirtIO-9P IFSMgr network drive L:\ (viofs9.vxd)
