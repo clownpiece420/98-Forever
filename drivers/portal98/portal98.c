@@ -2190,9 +2190,10 @@ static DWORD WINAPI net_thread_proc(LPVOID param) {
                     if (buf) {
                         m_memcpy(buf, rx_ptr, n);
                         buf[n] = '\0';
-                        m_strcat(buf, n + 32,
-                                 g_stage3_active ? " [Stage-3 GPU Portal]"
-                                                 : (g_shm_active ? " [Zero-Copy Portal]" : " [Linux Portal]"));
+                        if (!g_stage3_active) {
+                            m_strcat(buf, n + 32,
+                                     g_shm_active ? " [Zero-Copy Portal]" : " [Linux Portal]");
+                        }
                         post_app_ptr(WM_APP_TITLE, (WPARAM)win_id, buf);
                     }
                 }
@@ -3854,11 +3855,8 @@ static void handle_subwin_open(const portal_subwin_open_t *sw) {
 
     if (sw->title[0]) {
         m_strcopy(pw->title, sizeof(pw->title), sw->title);
-        if (!pw->is_popup) {
-            m_strcat(pw->title, sizeof(pw->title), " [Stage-3 GPU Portal]");
-        }
     } else {
-        m_strcopy(pw->title, sizeof(pw->title), "Linux Window [Stage-3 GPU Portal]");
+        m_strcopy(pw->title, sizeof(pw->title), "Linux Window");
     }
 
     HWND hparent = NULL;
