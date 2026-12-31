@@ -42,7 +42,8 @@ typedef signed short       s16;
 #define VIRTIO_SND_D_INPUT          1u
 
 /* PCM sample formats */
-#define VIRTIO_SND_PCM_FMT_U8       3u
+#define VIRTIO_SND_PCM_FMT_S8       3u
+#define VIRTIO_SND_PCM_FMT_U8       4u
 #define VIRTIO_SND_PCM_FMT_S16      5u
 
 /* PCM sample rates */
