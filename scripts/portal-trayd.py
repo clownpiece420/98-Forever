@@ -69,6 +69,7 @@ TMSG_CLIP_IMG = 9
 TMSG_GET_FG_RECT = 10
 TMSG_DEB_INFO = 11
 TMSG_DEB_PROGRESS = 12
+TMSG_GUEST_SHUTDOWN = 13
 
 TMSG_HELLO = 100
 TMSG_ICON_CLICK = 101
@@ -4089,6 +4090,14 @@ class PortalTrayDaemon:
                         self.send_sysmon_data()
                         self.send_open_dialog(TDLG_SYSMON)
                         c.sendall(b"OK\n")
+                    elif line == "SHUTDOWN":
+                        with self.conn_lock:
+                            has_cli = bool(self.client_sock)
+                        if has_cli:
+                            self.send_msg(TMSG_GUEST_SHUTDOWN, b"")
+                            c.sendall(b"OK\n")
+                        else:
+                            c.sendall(b"ERR no_client\n")
                     elif line.startswith("SCREENSHOT "):
                         parts = line.split(None, 6)
                         if len(parts) == 7:

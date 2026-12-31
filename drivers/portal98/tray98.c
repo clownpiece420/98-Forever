@@ -2637,6 +2637,9 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
         case TMSG_DEB_PROGRESS:
             tray_handle_deb_progress(buf, len);
             break;
+        case TMSG_GUEST_SHUTDOWN:
+            ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF, 0);
+            break;
     }
 }
 

@@ -5,6 +5,112 @@ set -euo pipefail
 CONF="/etc/win98-appliance.conf"
 RUN_DIR="/run/win98-appliance"
 
+# Handle graceful Win98SE shutdown on systemd stop / physical PC power button (ExecStop=)
+if [[ "${1:-}" == "graceful-stop" ]]; then
+  TIMEOUT_SEC="${2:-20}"
+  [[ "${TIMEOUT_SEC}" =~ ^[0-9]+$ ]] || TIMEOUT_SEC=20
+  mkdir -p "${RUN_DIR}" 2>/dev/null || true
+  printf '%s\n' "$(date +%s)" > "${RUN_DIR}/service-stopping" 2>/dev/null || true
+  QMP_SOCK="${RUN_DIR}/qmp.sock"
+  TRAY_SOCK="${RUN_DIR}/portal-tray.sock"
+  # Fast-exit when no QEMU VM is running (e.g. CIRNO-9 BIOS menu on tty1)
+  if [[ ! -S "${QMP_SOCK}" ]]; then
+    exit 0
+  fi
+  python3 - "${QMP_SOCK}" "${TRAY_SOCK}" "${TIMEOUT_SEC}" "${MAINPID:-}" <<'PYSTOP' || true
+import os, socket, sys, time
+
+qmp_sock, tray_sock = sys.argv[1], sys.argv[2]
+timeout_s = max(2, min(60, int(sys.argv[3])))
+main_pid = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4].isdigit() else 0
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def qmp_alive() -> bool:
+    if not os.path.exists(qmp_sock):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect(qmp_sock)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+def send_qmp_powerdown() -> bool:
+    if not os.path.exists(qmp_sock):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect(qmp_sock)
+        s.recv(4096)
+        s.sendall(b'{"execute":"qmp_capabilities"}\n')
+        s.recv(4096)
+        s.sendall(b'{"execute":"system_powerdown"}\n')
+        s.recv(4096)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+# 1) Ask Win98SE tray98.exe for a clean Win32 ExitWindowsEx(EWX_SHUTDOWN|EWX_POWEROFF)
+tray_sent = False
+if os.path.exists(tray_sock):
+    ts = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ts.settimeout(1.5)
+    try:
+        ts.connect(tray_sock)
+        ts.sendall(b"SHUTDOWN\n")
+        resp = ts.recv(128).decode("utf-8", errors="ignore").strip()
+        tray_sent = resp.startswith("OK")
+    except OSError:
+        pass
+    finally:
+        try:
+            ts.close()
+        except OSError:
+            pass
+
+# 2) Fire QMP ACPI system_powerdown immediately if tray98 isn't connected (boot/login/Setup/Safe Mode),
+#    or after a 2s grace window as belt-and-suspenders fallback (e.g. older tray98.exe builds).
+qmp_sent = False
+if not tray_sent:
+    qmp_sent = send_qmp_powerdown()
+
+# 3) Wait cleanly for Win98SE to flush FAT32 & QEMU/win98-session to exit
+t0 = time.monotonic()
+deadline = t0 + float(timeout_s)
+while time.monotonic() < deadline:
+    if not qmp_alive():
+        if main_pid > 1:
+            c_end = min(deadline, time.monotonic() + 3.0)
+            while time.monotonic() < c_end and pid_alive(main_pid):
+                time.sleep(0.15)
+        break
+    if not qmp_sent and (time.monotonic() - t0) >= 2.0:
+        qmp_sent = send_qmp_powerdown()
+    time.sleep(0.25)
+PYSTOP
+  exit 0
+fi
+
 # Handle scoped root BIOS config apply BEFORE parsing CONF (never source CONF as root!)
 if [[ "${1:-}" == "apply-bios-conf" ]]; then
   if [[ "$(id -u)" -ne 0 ]]; then exec sudo /usr/local/bin/win98-ctl apply-bios-conf; fi
@@ -157,6 +263,7 @@ Usage: win98-ctl <command> [args]
   bugreport [--upload] [--qr] [--open]
                          Collect privacy-scrubbed crash bundle (.zip), optional upload & GitHub QR
   logs                   Tail live Ring-0 Port 0xE9 debugcon & session logs
+  graceful-stop [sec]    Gracefully shut down running Win98SE (used by systemd ExecStop / power button)
 EOF
 }
 

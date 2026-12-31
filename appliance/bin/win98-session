@@ -1048,6 +1048,7 @@ cleanup() {
         "${RUN_DIR}/monitor.sock" "${RUN_DIR}/state.env" "${RUN_DIR}/xinitrc"
 }
 if [[ "${WIN98_DRY_RUN}" != "1" ]]; then
+  rm -f "${RUN_DIR}/service-stopping" 2>/dev/null || true
   trap cleanup EXIT INT TERM
 fi
 
@@ -2392,6 +2393,16 @@ fi
 [[ -r "${RUN_DIR}/qemu-exit-reason" ]] && EXIT_REASON="$(head -n 1 "${RUN_DIR}/qemu-exit-reason" 2>/dev/null || true)"
 
 log "Windows 98 SE exited (rc=${QEMU_RC}, reason=${EXIT_REASON:-unknown})"
+
+# Host systemd stop / physical PC power button graceful shutdown: exit cleanly without
+# filing a crash report, re-entering CIRNO-9 BIOS, or calling a duplicate poweroff!
+if [[ -f "${RUN_DIR}/service-stopping" ]]; then
+  rm -f "${RUN_DIR}/service-stopping"
+  log "Host service stop / power button graceful shutdown complete -> exiting cleanly."
+  cleanup
+  trap - EXIT INT TERM
+  exit 0
+fi
 
 # Auto-package a privacy-scrubbed crash bundle if QEMU/compositor exited abnormally
 if [[ "${QEMU_RC}" -ne 0 && "${EXIT_REASON}" != "host-signal" && "${EXIT_REASON}" != "host-qmp-quit" && "${EXIT_REASON}" != "guest-shutdown" ]]; then

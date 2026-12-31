@@ -49,6 +49,7 @@
 #define TMSG_GET_FG_RECT    10u  /* Host queries active Win98 window rect + fullscreen state (#50) */
 #define TMSG_DEB_INFO       11u  /* Host opens/populates Win98 .deb Setup Wizard (#65) */
 #define TMSG_DEB_PROGRESS   12u  /* Host streams live APT install/remove progress & log (#65) */
+#define TMSG_GUEST_SHUTDOWN 13u  /* Host requests clean Win98SE shutdown (power button / service stop) */
 
 /* Message types: Win98 -> Host */
 #define TMSG_HELLO          100u
