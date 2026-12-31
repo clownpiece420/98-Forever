@@ -151,7 +151,8 @@ All three APIs run directly against our `\\.\VIOGPU9` VirGL 3D transport with ze
    - Boot the USB drive on your target machine and select **Graphical install (Win98SE)** (or Text).
    - Complete the standard Debian 13 prompts (locale, network, user account, disk partitioning — **install on a dedicated drive/system**).
    - At the end of Debian setup, the **98-Forever Appliance Wizard** launches automatically: pick your virtual disk size (default `32G`), select your Windows 98 SE ISO / CD / `.qcow2`, RAM (`512 MB` safe default for Setup; raised up to `3072 MB` after `patcher9x`), GPU option (NVIDIA is auto-detected; AMD/Intel Mesa + firmware are installed automatically), and MIT `patcher9x`.
-   - Reboot → **CIRNO-9 BIOS** runs → Windows 98 SE **Setup Mode** starts automatically with `C:\WIN98\` and `C:\DRIVERS\` pre-staged. After Setup reaches the desktop, point driver prompts to `C:\DRIVERS\` and run `C:\DRIVERS\VIRTIO98.EXE` (or `sudo win98-ctl finish-install` from `Ctrl+Alt+F2` / SSH) to seal your Golden backup and switch to Pure-VirtIO Stage-3.
+   - Reboot → **CIRNO-9 BIOS** runs → Windows 98 SE **Setup Mode** starts automatically with `C:\WIN98\` and `C:\DRIVERS\` pre-staged.
+     - *Note on Setup Mode:* Windows 98 SE Setup intentionally runs under **legacy emulation** (standard VGA, BIOS/real-mode disk I/O, PS/2 mouse, `512 MB` safe RAM) because the 1998 installer only ships with legacy drivers. Setup will look low-res and feel slower than normal — once you reach the Win98 desktop, point the hardware wizard prompts to `C:\DRIVERS\` and run `C:\DRIVERS\VIRTIO98.EXE` (or `sudo win98-ctl finish-install` from `Ctrl+Alt+F2` / SSH) to seal your Golden backup and switch to full-speed Pure-VirtIO + Stage-3 GPU acceleration.
 
 ### Installing on an Existing Debian 13 Host or Building from Source
 
