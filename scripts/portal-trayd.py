@@ -4746,9 +4746,29 @@ class PortalTrayDaemon:
                 self.send_sysmon_data()
                 self.send_open_dialog(TDLG_SYSMON)
             elif kind == "open_media":
+                with self.conn_lock:
+                    pver = self.client_proto_ver
+                if pver < 5:
+                    self.send_notify(
+                        "Drives & Media",
+                        "Restart Windows 98 SE to Activate",
+                        "Updated guest tools are staged; restart Windows 98 to enable Drives & Media.",
+                        timeout_ms=6000,
+                    )
+                    return
                 self.send_media_state()
                 self.send_open_dialog(TDLG_MEDIA)
             elif kind == "open_hostcmd":
+                if (os.path.isdir(os.path.join(self.c_mount, "TOOLS")) and
+                        not os.path.isfile(os.path.join(self.c_mount, "TOOLS", "HOSTCMD.EXE")) and
+                        not os.path.isfile(os.path.join(self.c_mount, "TOOLS", "hostcmd.exe"))):
+                    self.send_notify(
+                        "Host File Commander",
+                        "Restart Windows 98 SE to Activate",
+                        "Updated guest tools are staged; restart Windows 98 to activate Host File Commander.",
+                        timeout_ms=6000,
+                    )
+                    return
                 send_unix_cmd(BRIDGE_SOCK, "SHELL_EXEC C:\\TOOLS\\HOSTCMD.EXE\t\tC:\\TOOLS\n")
             elif kind == "eject_cd":
                 ok, msg = self.media.cd_eject()

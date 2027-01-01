@@ -1616,6 +1616,16 @@ static int __cdecl viofs_net_connect(ifs_ioreq_t *pir) {
             err = p9_walk_one(P9_ROOT_FID, ".win98-drives", 13u, &dir_fid);
             if (!err) {
                 err = p9_walk_one(dir_fid, sub, (u16)slen, &sub_fid);
+                if (err) {
+                    /* Win98 IFSMGR uppercases UNC share names (DRV_nvme0n1p1 -> DRV_NVME0N1P1);
+                     * resolve case-insensitively inside .win98-drives against Linux ext4/tmpfs. */
+                    char real_sub[64];
+                    u16  real_len = 0;
+                    if (resolve_in_dir(dir_fid, 0, pe_shr->pe_unichars + 4u, cwc_shr - 4u,
+                                       real_sub, sizeof(real_sub), &real_len) == 0 && real_len > 0) {
+                        err = p9_walk_one(dir_fid, real_sub, real_len, &sub_fid);
+                    }
+                }
                 p9_clunk(dir_fid);
             }
             if (!err) {

@@ -39,6 +39,37 @@
 #ifndef SHCNF_PATHA
 #define SHCNF_PATHA        0x0001u
 #endif
+#ifndef WM_DEVICECHANGE
+#define WM_DEVICECHANGE    0x0219u
+#endif
+#ifndef DBT_DEVNODES_CHANGED
+#define DBT_DEVNODES_CHANGED 0x0007u
+#endif
+#ifndef ERROR_ALREADY_ASSIGNED
+#define ERROR_ALREADY_ASSIGNED 85u
+#endif
+#ifndef ERROR_NOT_CONNECTED
+#define ERROR_NOT_CONNECTED 2250u
+#endif
+#ifndef ERROR_INVALID_DRIVE
+#define ERROR_INVALID_DRIVE 15u
+#endif
+
+/* IFS_IOCTL_21 structure for \\.\IFSMGR INT 21h 5F03h/5F04h (pure Ring-0 viofs9.vxd!) */
+#define IFS_IOCTL_21 100u
+typedef struct {
+    DWORD dwProvider;
+    DWORD dwEax;
+    DWORD dwEbx;
+    DWORD dwEcx;
+    DWORD dwEdx;
+    DWORD dwEsi;
+    DWORD dwEdi;
+    DWORD dwEbp;
+    WORD  wError;
+    WORD  wPad;
+} IFS_INT21_REQ;
+
 extern void WINAPI SHChangeNotify(LONG wEventId, UINT uFlags, LPCVOID dwItem1, LPCVOID dwItem2);
 
 typedef char _chk_tray_sysmon_data_sz[(sizeof(tray_sysmon_data_t) == 196) ? 1 : -1];
@@ -2701,41 +2732,93 @@ static char media_pick_free_drive_letter(void) {
     return 0;
 }
 
+static unsigned ifs_int21_call(HANDLE hIfs, IFS_INT21_REQ *req) {
+    DWORD cb = 0;
+    req->dwProvider = 0xFFFFFFFFu;
+    if (!DeviceIoControl(hIfs, IFS_IOCTL_21, req, sizeof(*req), req, sizeof(*req), &cb, NULL)) {
+        DWORD e = GetLastError();
+        return e ? (unsigned)e : ERROR_GEN_FAILURE;
+    }
+    return req->wError;
+}
+
+static unsigned ifs_connect_viofs_drive(char letter, const char *share_name) {
+    HANDLE hIfs;
+    IFS_INT21_REQ req;
+    char szLocal[4];
+    char szRemote[96];
+    unsigned err;
+    size_t rlen;
+
+    hIfs = CreateFileA("\\\\.\\IFSMGR", 0, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hIfs == INVALID_HANDLE_VALUE) return ERROR_GEN_FAILURE;
+
+    szLocal[0] = letter; szLocal[1] = ':'; szLocal[2] = '\0'; szLocal[3] = '\0';
+    m_zero(szRemote, sizeof(szRemote));
+    s_copy(szRemote, "\\\\VIOFS\\", sizeof(szRemote) - 2u);
+    s_cat(szRemote, share_name, sizeof(szRemote) - 2u);
+    rlen = s_len(szRemote);
+    /* Double-NUL terminated (empty password after UNC share name for INT 21h 5F03h) */
+    szRemote[rlen] = '\0';
+    szRemote[rlen + 1u] = '\0';
+
+    m_zero(&req, sizeof(req));
+    req.dwEax = 0x5F03u;
+    req.dwEbx = 4u; /* Disk device */
+    req.dwEsi = (DWORD)szLocal;
+    req.dwEdi = (DWORD)szRemote;
+    err = ifs_int21_call(hIfs, &req);
+    CloseHandle(hIfs);
+    return err;
+}
+
+static unsigned ifs_disconnect_viofs_drive(char letter) {
+    HANDLE hIfs;
+    IFS_INT21_REQ req;
+    char szLocal[4];
+    unsigned err;
+
+    hIfs = CreateFileA("\\\\.\\IFSMGR", 0, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hIfs == INVALID_HANDLE_VALUE) return ERROR_GEN_FAILURE;
+
+    szLocal[0] = letter; szLocal[1] = ':'; szLocal[2] = '\0'; szLocal[3] = '\0';
+    m_zero(&req, sizeof(req));
+    req.dwEax = 0x5F04u;
+    req.dwEsi = (DWORD)szLocal;
+    err = ifs_int21_call(hIfs, &req);
+    CloseHandle(hIfs);
+    return err;
+}
+
 static void media_sync_host_drive_letters(void) {
     uint8_t i;
+    DWORD drives = GetLogicalDrives();
     for (i = 0; i < g_media_hdrive_cnt; i++) {
         const tray_media_hdrive_t *d = &g_media_hdrives[i];
-        char local[4], remote[96], cur_rem[128], root_p[4];
-        DWORD cur_len = sizeof(cur_rem);
-        NETRESOURCEA nr;
-        DWORD rc;
+        char local[4], root_p[4];
+        unsigned rc;
         if (!d->mounted || d->drive_letter < 'E' || d->drive_letter > 'Z' || !d->share[0]) {
             continue;
         }
         local[0] = d->drive_letter; local[1] = ':'; local[2] = '\0';
         root_p[0] = d->drive_letter; root_p[1] = ':'; root_p[2] = '\\'; root_p[3] = '\0';
-        s_copy(remote, "\\\\VIOFS\\", sizeof(remote));
-        s_cat(remote, d->share, sizeof(remote));
 
-        if (WNetGetConnectionA(local, cur_rem, &cur_len) == NO_ERROR &&
-            s_icmp(cur_rem, remote) == 0) {
-            continue; /* Already connected to this exact 9P share */
+        if ((drives & (1u << (d->drive_letter - 'A'))) != 0u &&
+            GetFileAttributesA(root_p) != 0xFFFFFFFFu) {
+            continue; /* Already mapped & reachable */
         }
 
-        m_zero(&nr, sizeof(nr));
-        nr.dwType       = RESOURCETYPE_DISK;
-        nr.lpLocalName  = local;
-        nr.lpRemoteName = remote;
-        rc = WNetAddConnection2A(&nr, NULL, NULL, 0); /* Session-only: NO CONNECT_UPDATE_PROFILE! */
-        if (rc == NO_ERROR || rc == ERROR_ALREADY_ASSIGNED) {
+        rc = ifs_connect_viofs_drive(d->drive_letter, d->share);
+        if (rc == 0u || rc == ERROR_ALREADY_ASSIGNED) {
             SHChangeNotify(SHCNE_DRIVEADD, SHCNF_PATHA, root_p, NULL);
+            PostMessageA(HWND_BROADCAST, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0);
         } else if (g_media_hwnd && IsWindow(g_media_hwnd)) {
             char msg[128];
             s_copy(msg, "Host mounted ", sizeof(msg));
             s_cat(msg, d->label, sizeof(msg));
             s_cat(msg, ", but mapping ", sizeof(msg));
             s_cat(msg, local, sizeof(msg));
-            s_cat(msg, " failed (Win32 err ", sizeof(msg));
+            s_cat(msg, " failed (IFSMgr err ", sizeof(msg));
             s_cat_u32(msg, rc, sizeof(msg));
             s_cat(msg, ").", sizeof(msg));
             SetDlgItemTextA(g_media_hwnd, IDC_MD_STATUS, msg);
@@ -3110,11 +3193,12 @@ static LRESULT CALLBACK media_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     const tray_media_hdrive_t *d = &g_media_hdrives[sel];
                     if (d->drive_letter >= 'E' && d->drive_letter <= 'Z') {
                         char local[4], root_p[4];
-                        DWORD rc;
+                        unsigned rc;
                         local[0] = d->drive_letter; local[1] = ':'; local[2] = '\0';
                         root_p[0] = d->drive_letter; root_p[1] = ':'; root_p[2] = '\\'; root_p[3] = '\0';
-                        rc = WNetCancelConnection2A(local, 0, FALSE);
-                        if (rc != NO_ERROR && rc != ERROR_NOT_CONNECTED) {
+                        rc = ifs_disconnect_viofs_drive(d->drive_letter);
+                        if (rc != 0u && rc != ERROR_NOT_CONNECTED && rc != ERROR_INVALID_DRIVE &&
+                            rc != ERROR_FILE_NOT_FOUND) {
                             char err[160];
                             s_copy(err, "Cannot disconnect ", sizeof(err));
                             s_cat(err, local, sizeof(err));
@@ -3123,6 +3207,7 @@ static LRESULT CALLBACK media_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             return 0;
                         }
                         SHChangeNotify(SHCNE_DRIVEREMOVED, SHCNF_PATHA, root_p, NULL);
+                        PostMessageA(HWND_BROADCAST, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0);
                     }
                     SetDlgItemTextA(hwnd, IDC_MD_STATUS, "Flushing & safely ejecting host drive...");
                     media_send_req(TMEDIA_HDRV_UNMOUNT, 0, 0, d->share[0] ? d->share : d->dev, "");
