@@ -568,6 +568,7 @@ ${SVC_USER} ALL=(root) NOPASSWD: \\
   /usr/local/bin/win98-ctl install-staged-deb, \\
   /usr/local/bin/win98-ctl remove-staged-pkg, \\
   /usr/local/bin/win98-ctl mount-host-drive, \\
+  /usr/local/bin/win98-ctl mount-net-drive, \\
   /usr/local/bin/win98-ctl unmount-host-drive, \\
   /usr/local/bin/win98-ctl unmount-all-host-drives, \\
   /usr/local/bin/win98-ctl set-host-time, \\

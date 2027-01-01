@@ -38,8 +38,8 @@
 
   <h2>2. Drives &amp; Media Control Panel (<code>98MEDIA.CPL</code>)</h2>
   <p>Open <b>Start &rarr; Settings &rarr; Control Panel &rarr; Drives &amp; Media</b> (or right-click
-  the Host Tray icon &rarr; <b>Drives &amp; Media...</b>) to manage all virtual and host storage
-  from a native 4-tab Windows 98 dialog:</p>
+  the Host Tray icon &rarr; <b>Drives &amp; Media...</b>) to manage all virtual, host, and network
+  storage from a native 5-tab Windows 98 dialog:</p>
   <table class="grid">
     <tr>
       <th width="22%">Tab</th>
@@ -56,16 +56,23 @@
       floppy disk images on permanent removable drive <code>A:\</code>.</td>
     </tr>
     <tr>
+      <td><b>Host Drives</b></td>
+      <td><b>Opt-in</b> mounting of physical Linux host partitions/drives as individual Win98 drive
+      letters (<code>M:\</code> through <code>Z:\</code>) via multi-share <code>viofs9.vxd</code>.
+      Disabled by default so host partitions stay untouched unless explicitly enabled.</td>
+    </tr>
+    <tr class="alt">
+      <td><b>Network Drives</b></td>
+      <td>Connect modern <b>SMB / CIFS</b> (with optional Username, Password, and Domain auth or
+      guest access; SMB 3/2/1 automatic fallback) and <b>NFS</b> network shares mounted safely on
+      the Linux host and exposed as Windows 98 drive letters with the native Network Drive icon in
+      Explorer. Passwords are held only in memory for the mount call and never saved to disk.</td>
+    </tr>
+    <tr>
       <td><b>Virtual Disks</b></td>
       <td>Attach or detach additional virtual hard disks (<code>.qcow2</code> / <code>.raw</code> /
       <code>.img</code>) on VirtIO-SCSI targets 2&ndash;7 (configured for next boot via
       <code>extra-disks.json</code>).</td>
-    </tr>
-    <tr class="alt">
-      <td><b>Host Drives (M:&ndash;Z:)</b></td>
-      <td><b>Opt-in</b> mounting of physical Linux host partitions/drives as individual Win98 drive
-      letters (<code>M:\</code> through <code>Z:\</code>) via multi-share <code>viofs9.vxd</code>.
-      Disabled by default so host partitions stay untouched unless explicitly enabled.</td>
     </tr>
   </table>
 

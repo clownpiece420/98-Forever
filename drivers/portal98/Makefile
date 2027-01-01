@@ -30,7 +30,7 @@ portal_open.exe: portal_open.c portal_proto.h
 	$(MINGW) -Os -s -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ portal_open.c -lkernel32 -lws2_32
 
 tray98.exe: tray98.c tray_proto.h
-	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ tray98.c -lkernel32 -luser32 -lgdi32 -lshell32 -lcomctl32 -lcomdlg32 -lmpr -lws2_32
+	$(MINGW) -Os -fno-builtin -Wall -Wextra -mwindows -nostdlib -e _WinMainCRTStartup@0 -o $@ tray98.c -lkernel32 -luser32 -lgdi32 -lshell32 -ladvapi32 -lcomctl32 -lcomdlg32 -lmpr -lws2_32
 
 media_cpl.res: media_cpl.rc media_cpl.ico
 	$(WINDRES) -O coff -i media_cpl.rc -o $@

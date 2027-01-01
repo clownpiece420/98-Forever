@@ -4,6 +4,6 @@
 
 STRINGTABLE
 BEGIN
-    102 "Drives & Media"
-    103 "Mount ISO disc images, floppy disks, opt-in host drives, and virtual hard disks."
+    102 "Drives and Media"
+    103 "Mount ISO disc images, floppy disks, opt-in host drives, network shares, and virtual hard disks."
 END

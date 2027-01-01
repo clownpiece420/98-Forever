@@ -251,7 +251,8 @@ Usage: win98-ctl <command> [args]
                          Hot-insert a floppy disk image into running Win98SE (A:)
   floppy-eject           Eject the virtual floppy disk in running Win98SE
   mount-host-drive       Mount staged opt-in host partition into .win98-drives (used by Drives & Media UI)
-  unmount-host-drive     Safely sync & unmount a staged opt-in host partition
+  mount-net-drive        Mount staged SMB/CIFS or NFS share into .win98-drives (used by Drives & Media UI)
+  unmount-host-drive     Safely sync & unmount a staged opt-in host or network drive
   unmount-all-host-drives
                          Unmount all opt-in host partitions on session exit
   set-host-time          Apply staged Win98 Date/Time change to Linux clock & motherboard CMOS (#53)
@@ -781,6 +782,179 @@ print(json.dumps({
     "fstype": fstype,
 }))
 PYMNT
+    ;;
+
+  mount-net-drive)
+    if [[ "$(id -u)" -ne 0 ]]; then exec sudo /usr/local/bin/win98-ctl mount-net-drive; fi
+    STAGED="${RUN_DIR}/pending-net-mount.json"
+    [[ -f "${STAGED}" && ! -L "${STAGED}" && -s "${STAGED}" ]] || {
+      echo '{"ok":false,"error":"Missing staged network mount request"}'
+      exit 1
+    }
+    python3 - "${STAGED}" "${SVC_USER}" "${WIN98_DATA_DIR}" "${RUN_DIR}" <<'PYNETMNT'
+import json, os, pwd, re, shutil, subprocess, sys
+
+staged_path, svc_user, data_dir, run_dir = sys.argv[1:5]
+try:
+    with open(staged_path, "r", encoding="utf-8") as f:
+        req = json.load(f)
+finally:
+    try:
+        os.unlink(staged_path)
+    except OSError:
+        pass
+
+def fail(msg):
+    print(json.dumps({"ok": False, "error": msg}))
+    sys.exit(1)
+
+if not isinstance(req, dict):
+    fail("Invalid network mount request payload")
+
+proto = str(req.get("proto", "")).strip().lower()
+target = str(req.get("target", "")).strip()
+label = str(req.get("label", "")).strip()
+username = str(req.get("username", ""))
+password = str(req.get("password", ""))
+domain = str(req.get("domain", "")).strip()
+readonly = bool(req.get("readonly", False))
+
+if proto not in ("smb", "nfs"):
+    fail(f"Unsupported protocol: {proto}")
+if not re.match(r"^net_[A-Za-z0-9][A-Za-z0-9_-]{0,19}$", label):
+    fail(f"Invalid network share label: {label}")
+if not target or len(target) > 200 or target.startswith("-") or "," in target or any(ord(c) < 32 for c in target) or any(c.isspace() for c in target):
+    fail("Invalid network share path (no spaces, commas, or control characters).")
+for fld in (username, password, domain):
+    if any(c in fld for c in ("\r", "\n", "\x00")):
+        fail("Invalid control character in credentials.")
+
+try:
+    pw = pwd.getpwnam(svc_user)
+    svc_uid, svc_gid = pw.pw_uid, pw.pw_gid
+except KeyError:
+    fail(f"Unknown service user: {svc_user}")
+
+if not os.path.isdir(data_dir) or os.path.islink(data_dir):
+    fail(f"Invalid WIN98_DATA_DIR: {data_dir}")
+real_data = os.path.realpath(data_dir)
+drives_root = os.path.join(real_data, ".win98-drives")
+os.makedirs(drives_root, mode=0o755, exist_ok=True)
+try:
+    os.chown(drives_root, svc_uid, svc_gid)
+except OSError:
+    pass
+
+target_mp = os.path.join(drives_root, label)
+if os.path.dirname(target_mp) != drives_root or os.path.islink(target_mp):
+    fail("Invalid mount target path")
+
+def decode_mountinfo_path(s):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+active_mps = set()
+with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="ignore") as mf:
+    for ln in mf:
+        parts = ln.split()
+        if len(parts) >= 5:
+            active_mps.add(decode_mountinfo_path(parts[4]))
+if target_mp in active_mps:
+    fail(f"Mountpoint {label} is already active.")
+
+os.makedirs(target_mp, mode=0o755, exist_ok=True)
+cred_path = None
+try:
+    if proto == "smb":
+        if not (os.path.exists("/sbin/mount.cifs") or shutil.which("mount.cifs")):
+            fail("cifs-utils is not installed on host (run: sudo apt install cifs-utils).")
+        norm_tgt = target.replace("\\", "/")
+        if not re.match(r"^//[A-Za-z0-9._:-]+/[^/\s,]+(?:/[^\s,]+)*$", norm_tgt):
+            fail("SMB path must look like //server/share or \\\\server\\share")
+        base_opts = [
+            f"uid={svc_uid}", f"gid={svc_gid}",
+            "file_mode=0664", "dir_mode=0775",
+            "iocharset=utf8", "nosuid", "nodev", "soft",
+        ]
+        if readonly:
+            base_opts.append("ro")
+        if username:
+            cred_path = os.path.join(run_dir, f".cifs-cred-{os.getpid()}")
+            fd = os.open(cred_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as cf:
+                cf.write(f"username={username}\n")
+                cf.write(f"password={password}\n")
+                if domain:
+                    cf.write(f"domain={domain}\n")
+            base_opts.append(f"credentials={cred_path}")
+        else:
+            base_opts.append("guest")
+
+        attempts = [None, "2.0", "1.0"]
+        res = None
+        for vers in attempts:
+            opts = list(base_opts)
+            if vers:
+                opts.append(f"vers={vers}")
+            res = subprocess.run(
+                ["mount", "-t", "cifs", norm_tgt, target_mp, "-o", ",".join(opts)],
+                capture_output=True, text=True, timeout=18,
+            )
+            if res.returncode == 0:
+                break
+            err_l = ((res.stderr or "") + " " + (res.stdout or "")).lower()
+            if not any(k in err_l for k in ("host is down", "not supported", "protocol", "invalid argument")):
+                break
+        if res is None or res.returncode != 0:
+            err = ((res.stderr or res.stdout).strip() if res else "mount failed")
+            try:
+                os.rmdir(target_mp)
+            except OSError:
+                pass
+            fail(f"SMB mount failed: {err[:160]}")
+        disp_tgt = norm_tgt.replace("/", "\\")
+    else:
+        if not (os.path.exists("/sbin/mount.nfs") or shutil.which("mount.nfs")):
+            fail("nfs-common is not installed on host (run: sudo apt install nfs-common).")
+        if not re.match(r"^[A-Za-z0-9._-]+:/[^\s,]*$", target):
+            fail("NFS path must look like server:/export/path")
+        opts = ["soft", "timeo=50", "retrans=2", "nosuid", "nodev"]
+        if readonly:
+            opts.append("ro")
+        res = subprocess.run(
+            ["mount", "-t", "nfs", target, target_mp, "-o", ",".join(opts)],
+            capture_output=True, text=True, timeout=18,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()
+            try:
+                os.rmdir(target_mp)
+            except OSError:
+                pass
+            fail(f"NFS mount failed: {err[:160]}")
+        disp_tgt = target
+except subprocess.TimeoutExpired:
+    try:
+        os.rmdir(target_mp)
+    except OSError:
+        pass
+    fail("Network mount timed out — check server IP, share name, and firewall.")
+finally:
+    if cred_path:
+        try:
+            os.unlink(cred_path)
+        except OSError:
+            pass
+
+print(json.dumps({
+    "ok": True,
+    "proto": proto,
+    "label": label,
+    "share": f"DRV_{label}",
+    "mountpoint": target_mp,
+    "target": disp_tgt,
+    "readonly": readonly,
+}))
+PYNETMNT
     ;;
 
   unmount-host-drive)

@@ -64,8 +64,8 @@ LONG WINAPI CPlApplet(HWND hwndCPl, UINT uMsg, LPARAM lParam1, LPARAM lParam2) {
                 m_zero(ni, sizeof(*ni));
                 ni->dwSize = sizeof(NEWCPLINFOA);
                 ni->hIcon  = LoadIconA(g_hinst, MAKEINTRESOURCEA(IDI_MEDIA_CPL));
-                s_copy(ni->szName, "Drives & Media", sizeof(ni->szName));
-                s_copy(ni->szInfo, "Mount ISO disc images, floppy disks, opt-in host drives, and virtual hard disks.", sizeof(ni->szInfo));
+                s_copy(ni->szName, "Drives and Media", sizeof(ni->szName));
+                s_copy(ni->szInfo, "Mount ISO disc images, floppy disks, opt-in host drives, network shares, and virtual hard disks.", sizeof(ni->szInfo));
             }
             return 0;
         }

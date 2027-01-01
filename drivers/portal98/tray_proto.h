@@ -115,8 +115,10 @@
 /* Drives & Media Control Panel constants (#71) */
 #define TMEDIA_MAX_HDRIVES  12u
 #define TMEDIA_MAX_VDISKS   6u
+#define TMEDIA_MAX_NDRIVES  8u
 
 #define TMEDIA_FLAG_RO      0x01u
+#define TMEDIA_FLAG_NFS     0x02u /* On TMEDIA_NDRV_MOUNT: 0 = SMB/CIFS, 1 = NFS */
 
 #define TMEDIA_REFRESH      0u
 #define TMEDIA_CD_MOUNT     1u
@@ -129,6 +131,8 @@
 #define TMEDIA_VDISK_ATTACH 8u
 #define TMEDIA_VDISK_CREATE 9u
 #define TMEDIA_VDISK_DETACH 10u
+#define TMEDIA_NDRV_MOUNT   11u
+#define TMEDIA_NDRV_UNMOUNT 12u
 
 /* Host <-> Guest Clock Sync flags (#53) */
 #define TTIME_FLAG_NTP_SYNCED 0x01u
@@ -415,6 +419,16 @@ typedef struct tray_media_vdisk {
     uint8_t  pad;
 } tray_media_vdisk_t;
 
+typedef struct tray_media_ndrive {
+    char     proto[8];             /* "SMB" or "NFS" */
+    char     share[32];            /* 9P share name: "DRV_net_..." */
+    char     target[152];          /* Display path: "\\server\share" or "server:/export" */
+    uint8_t  mounted;              /* 1 = active network mount */
+    uint8_t  readonly;             /* 1 = mounted read-only */
+    char     drive_letter;         /* 'E'..'Z' */
+    uint8_t  pad[5];
+} tray_media_ndrive_t;
+
 typedef struct tray_media_state {
     uint8_t  cd_inserted;          /* 1 = ISO or physical CD inserted in cdrom0 */
     uint8_t  cd_is_phys;           /* 1 = physical /dev/sr* attached */
@@ -428,9 +442,14 @@ typedef struct tray_media_state {
     char     cd_phys_dev[32];      /* e.g. "/dev/sr0" or "" */
     char     flp_label[160];       /* Friendly Win98/basename of current floppy image */
     char     default_disk_dir[128];/* Hint for where created disks are saved */
+    uint8_t  ndrive_count;         /* 0..TMEDIA_MAX_NDRIVES (proto v7+) */
+    uint8_t  cifs_avail;           /* 1 = /sbin/mount.cifs installed on host */
+    uint8_t  nfs_avail;            /* 1 = /sbin/mount.nfs installed on host */
+    uint8_t  pad_net;
     /* Followed by:
      *   hdrive_count * tray_media_hdrive_t
      *   vdisk_count  * tray_media_vdisk_t
+     *   ndrive_count * tray_media_ndrive_t (proto v7+)
      */
 } tray_media_state_t;
 
@@ -438,9 +457,12 @@ typedef struct tray_media_req {
     uint8_t  op;                   /* TMEDIA_* */
     uint8_t  flags;                /* TMEDIA_FLAG_* */
     uint16_t pad;
-    uint32_t param;                /* Size in GB (CREATE), drive letter ASCII (HDRV_MOUNT), or idx (DETACH) */
-    char     arg[64];              /* dev ("sdb1") or safe label ("GamesSSD") */
-    char     path[260];            /* Win98 or Linux file path */
+    uint32_t param;                /* Size in GB (CREATE), drive letter ASCII (MOUNT), or idx (DETACH) */
+    char     arg[64];              /* dev ("sdb1") or share ("DRV_net_...") */
+    char     path[260];            /* Win98/Linux file path or SMB/NFS share target */
+    char     user[64];             /* Optional SMB username (proto v7+) */
+    char     pass[64];             /* Optional SMB password (proto v7+, never persisted) */
+    char     domain[32];           /* Optional SMB domain/workgroup (proto v7+) */
 } tray_media_req_t;
 
 /* Host <-> Guest Clock Synchronization (#53) */

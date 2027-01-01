@@ -132,7 +132,9 @@ ISO_STAGE_DIR = "/var/cache/win98-appliance/iso-stage"
 
 TMEDIA_MAX_HDRIVES = 12
 TMEDIA_MAX_VDISKS = 6
+TMEDIA_MAX_NDRIVES = 8
 TMEDIA_FLAG_RO = 0x01
+TMEDIA_FLAG_NFS = 0x02
 
 TMEDIA_REFRESH = 0
 TMEDIA_CD_MOUNT = 1
@@ -145,15 +147,23 @@ TMEDIA_HDRV_UNMOUNT = 7
 TMEDIA_VDISK_ATTACH = 8
 TMEDIA_VDISK_CREATE = 9
 TMEDIA_VDISK_DETACH = 10
+TMEDIA_NDRV_MOUNT = 11
+TMEDIA_NDRV_UNMOUNT = 12
 
 MEDIA_HDRIVE_FMT = "<24s32s16s32sIBBcB"
 MEDIA_VDISK_FMT = "<192s12sIBBBB"
-MEDIA_STATE_FMT = "<BBBBBBBB160s32s160s128s"
+MEDIA_NDRIVE_FMT = "<8s32s152sBBc5s"
+MEDIA_STATE_V5_FMT = "<BBBBBBBB160s32s160s128s"
+MEDIA_STATE_FMT = "<BBBBBBBB160s32s160s128sBBBB"
 MEDIA_REQ_FMT = "<BBHI64s260s"
+MEDIA_REQ_AUTH_FMT = "<64s64s32s"
 assert struct.calcsize(MEDIA_HDRIVE_FMT) == 112
 assert struct.calcsize(MEDIA_VDISK_FMT) == 212
-assert struct.calcsize(MEDIA_STATE_FMT) == 488
+assert struct.calcsize(MEDIA_NDRIVE_FMT) == 200
+assert struct.calcsize(MEDIA_STATE_V5_FMT) == 488
+assert struct.calcsize(MEDIA_STATE_FMT) == 492
 assert struct.calcsize(MEDIA_REQ_FMT) == 332
+assert struct.calcsize(MEDIA_REQ_AUTH_FMT) == 160
 
 # Host <-> Guest Clock Synchronization (#53 - match tray_proto.h bit-for-bit!)
 TTIME_FLAG_NTP_SYNCED = 0x01
@@ -2007,6 +2017,146 @@ class HostMediaBackend:
         ltr_s = f" ({rm_letter}:)" if rm_letter else ""
         return True, f"Safely ejected {label}{ltr_s}"
 
+    def list_net_drives(self) -> list[dict]:
+        """List actively mounted SMB/NFS network drives recorded in host-drives.json."""
+        active_mps = self._active_drive_mounts()
+        hmap = self.load_host_drives_map()
+        out: list[dict] = []
+        for ltr in sorted(hmap.keys()):
+            rec = hmap.get(ltr)
+            if not isinstance(rec, dict) or not rec.get("is_net"):
+                continue
+            lbl = str(rec.get("label") or "")
+            if not lbl or lbl not in active_mps:
+                continue
+            out.append({
+                "proto": str(rec.get("proto") or "smb").upper()[:7],
+                "share": str(rec.get("share") or f"DRV_{lbl}"),
+                "target": str(rec.get("target") or lbl),
+                "mounted": True,
+                "readonly": bool(active_mps[lbl]["readonly"]),
+                "drive_letter": ltr,
+            })
+        return out[:TMEDIA_MAX_NDRIVES]
+
+    def mount_net_drive(
+        self,
+        proto: str,
+        target: str,
+        username: str,
+        password: str,
+        domain: str,
+        readonly: bool,
+        pref_letter: int,
+    ) -> tuple[bool, str]:
+        proto = (proto or "smb").strip().lower()
+        target = (target or "").strip()
+        username = (username or "").strip()
+        domain = (domain or "").strip()
+        if proto not in ("smb", "nfs"):
+            return False, f"Unsupported network protocol: {proto}"
+        if not target:
+            return False, "Enter a network share path first."
+        if any(c in target for c in (",", "\r", "\n", "\t", " ")) or target.startswith("-"):
+            return False, "Network path cannot contain spaces, commas, or leading '-'."
+        for fld in (username, password, domain):
+            if any(c in fld for c in ("\r", "\n", "\x00")):
+                return False, "Credentials cannot contain newline or NUL characters."
+
+        if proto == "smb":
+            norm_t = target.replace("\\", "/")
+            if not re.match(r"^//[A-Za-z0-9._:-]+/[^/\s,]+(?:/[^\s,]+)*$", norm_t):
+                return False, "SMB path must look like \\\\server\\share or //server/share."
+            tail = norm_t.lstrip("/")
+        else:
+            if not re.match(r"^[A-Za-z0-9._:-]+:/[^\s,]*$", target):
+                return False, "NFS path must look like server:/export/path."
+            tail = target
+
+        active = self._active_drive_mounts()
+        hmap = self.load_host_drives_map()
+        base_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", tail).strip("_")[:16] or "share"
+        safe_label = f"net_{base_slug}"
+        if safe_label in active:
+            for idx in range(2, 99):
+                cand = f"net_{base_slug[:13]}_{idx}"
+                if cand not in active:
+                    safe_label = cand
+                    break
+
+        used_letters = set(hmap.keys()) | {"A", "B", "C", "D", "L"}
+        letter = ""
+        if 69 <= pref_letter <= 90:
+            cand = chr(pref_letter)
+            if cand not in used_letters:
+                letter = cand
+        if not letter:
+            for c in "NOPQRSTUVWXYZMEFGHIJK":
+                if c not in used_letters:
+                    letter = c
+                    break
+        if not letter:
+            return False, "No free Windows 98 drive letters available."
+
+        staged = os.path.join(RUN_DIR, "pending-net-mount.json")
+        tmp = f"{staged}.tmp.{os.getpid()}"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({
+                    "proto": proto,
+                    "target": target,
+                    "label": safe_label,
+                    "username": username,
+                    "password": password,
+                    "domain": domain,
+                    "readonly": bool(readonly),
+                }, f)
+            os.replace(tmp, staged)
+        except OSError as e:
+            return False, f"Failed to stage network mount request: {e}"
+
+        try:
+            rc, out = run_cmd(["sudo", "-n", "/usr/local/bin/win98-ctl", "mount-net-drive"], timeout=22.0)
+        finally:
+            try:
+                if os.path.exists(staged):
+                    os.unlink(staged)
+            except OSError:
+                pass
+        res = {}
+        for ln in reversed((out or "").splitlines()):
+            ln = ln.strip()
+            if ln.startswith("{") and ln.endswith("}"):
+                try:
+                    res = json.loads(ln)
+                    break
+                except Exception:
+                    pass
+        if rc != 0 or not res.get("ok"):
+            err = res.get("error") or (out or "").strip() or f"mount-net-drive failed (rc={rc})"
+            return False, str(err)[:155]
+
+        actual_lbl = str(res.get("label") or safe_label)
+        disp_tgt = str(res.get("target") or target)
+        hmap[letter] = {
+            "dev": "",
+            "is_net": True,
+            "proto": proto,
+            "target": disp_tgt,
+            "label": actual_lbl,
+            "share": str(res.get("share") or f"DRV_{actual_lbl}"),
+            "mountpoint": str(res.get("mountpoint") or os.path.join(self.data_dir, ".win98-drives", actual_lbl)),
+            "readonly": bool(readonly),
+            "fstype": proto,
+        }
+        self.save_host_drives_map(hmap)
+        mode_s = "Read-Only" if readonly else "Read-Write"
+        return True, f"Connected {proto.upper()} {disp_tgt} as {letter}:\\ [{mode_s}]"
+
+    def unmount_net_drive(self, arg: str) -> tuple[bool, str]:
+        return self.unmount_host_drive(arg)
+
     def _load_extra_disks(self) -> list[dict]:
         try:
             with open(self.extra_disks_json, "r", encoding="utf-8") as f:
@@ -2175,6 +2325,9 @@ class HostMediaBackend:
 
             phys_dev = self.detect_physical_cd()
             hdrives = self.list_host_drives()
+            ndrives = self.list_net_drives()
+            cifs_avail = os.path.exists("/sbin/mount.cifs") or bool(shutil.which("mount.cifs"))
+            nfs_avail = os.path.exists("/sbin/mount.nfs") or bool(shutil.which("mount.nfs"))
 
             cfg_disks = self._load_extra_disks()
             vdisks = []
@@ -2205,11 +2358,24 @@ class HostMediaBackend:
                 "flp_label": flp_label,
                 "hdrives": hdrives,
                 "vdisks": vdisks,
+                "ndrives": ndrives,
+                "cifs_avail": cifs_avail,
+                "nfs_avail": nfs_avail,
                 "vdisk_reboot_req": vdisk_reboot_req,
                 "default_disk_dir": self.disk_dir,
             }
 
-    def handle_req(self, op: int, flags: int, param: int, arg: str, path: str) -> tuple[bool, str]:
+    def handle_req(
+        self,
+        op: int,
+        flags: int,
+        param: int,
+        arg: str,
+        path: str,
+        user: str = "",
+        password: str = "",
+        domain: str = "",
+    ) -> tuple[bool, str]:
         ro = bool(flags & TMEDIA_FLAG_RO)
         if op == TMEDIA_REFRESH:
             return True, "Refreshed."
@@ -2233,6 +2399,11 @@ class HostMediaBackend:
             return self.create_vdisk(path, int(param))
         if op == TMEDIA_VDISK_DETACH:
             return self.detach_vdisk(int(param), arg)
+        if op == TMEDIA_NDRV_MOUNT:
+            proto = "nfs" if (flags & TMEDIA_FLAG_NFS) else "smb"
+            return self.mount_net_drive(proto, path, user, password, domain, readonly=ro, pref_letter=param)
+        if op == TMEDIA_NDRV_UNMOUNT:
+            return self.unmount_net_drive(arg)
         return False, f"Unknown media op ({op})"
 
 
@@ -3770,21 +3941,45 @@ class PortalTrayDaemon:
             st = self.media.query_state()
         hdrives = list(st.get("hdrives") or [])[:TMEDIA_MAX_HDRIVES]
         vdisks = list(st.get("vdisks") or [])[:TMEDIA_MAX_VDISKS]
-        buf = bytearray(struct.pack(
-            MEDIA_STATE_FMT,
-            1 if st.get("cd_inserted") else 0,
-            1 if st.get("cd_is_phys") else 0,
-            1 if st.get("cd_phys_avail") else 0,
-            1 if st.get("flp_inserted") else 0,
-            1 if st.get("flp_ro") else 0,
-            len(hdrives),
-            len(vdisks),
-            1 if st.get("vdisk_reboot_req") else 0,
-            cp1252_fixed(str(st.get("cd_label") or ""), 160),
-            cp1252_fixed(str(st.get("cd_phys_dev") or ""), 32),
-            cp1252_fixed(str(st.get("flp_label") or ""), 160),
-            cp1252_fixed(str(st.get("default_disk_dir") or ""), 128),
-        ))
+        ndrives = list(st.get("ndrives") or [])[:TMEDIA_MAX_NDRIVES]
+        with self.conn_lock:
+            pver = self.client_proto_ver
+        if pver >= 7:
+            buf = bytearray(struct.pack(
+                MEDIA_STATE_FMT,
+                1 if st.get("cd_inserted") else 0,
+                1 if st.get("cd_is_phys") else 0,
+                1 if st.get("cd_phys_avail") else 0,
+                1 if st.get("flp_inserted") else 0,
+                1 if st.get("flp_ro") else 0,
+                len(hdrives),
+                len(vdisks),
+                1 if st.get("vdisk_reboot_req") else 0,
+                cp1252_fixed(str(st.get("cd_label") or ""), 160),
+                cp1252_fixed(str(st.get("cd_phys_dev") or ""), 32),
+                cp1252_fixed(str(st.get("flp_label") or ""), 160),
+                cp1252_fixed(str(st.get("default_disk_dir") or ""), 128),
+                len(ndrives),
+                1 if st.get("cifs_avail") else 0,
+                1 if st.get("nfs_avail") else 0,
+                0,
+            ))
+        else:
+            buf = bytearray(struct.pack(
+                MEDIA_STATE_V5_FMT,
+                1 if st.get("cd_inserted") else 0,
+                1 if st.get("cd_is_phys") else 0,
+                1 if st.get("cd_phys_avail") else 0,
+                1 if st.get("flp_inserted") else 0,
+                1 if st.get("flp_ro") else 0,
+                len(hdrives),
+                len(vdisks),
+                1 if st.get("vdisk_reboot_req") else 0,
+                cp1252_fixed(str(st.get("cd_label") or ""), 160),
+                cp1252_fixed(str(st.get("cd_phys_dev") or ""), 32),
+                cp1252_fixed(str(st.get("flp_label") or ""), 160),
+                cp1252_fixed(str(st.get("default_disk_dir") or ""), 128),
+            ))
         for d in hdrives:
             ltr_s = str(d.get("drive_letter") or "")
             ltr_b = ltr_s[0].upper().encode("ascii", errors="ignore") if ltr_s else b"\x00"
@@ -3813,6 +4008,22 @@ class PortalTrayDaemon:
                 1 if v.get("active_in_vm") else 0,
                 0,
             )
+        if pver >= 7:
+            for nd in ndrives:
+                ltr_s = str(nd.get("drive_letter") or "")
+                ltr_b = ltr_s[0].upper().encode("ascii", errors="ignore") if ltr_s else b"\x00"
+                if len(ltr_b) != 1:
+                    ltr_b = b"\x00"
+                buf += struct.pack(
+                    MEDIA_NDRIVE_FMT,
+                    cp1252_fixed(str(nd.get("proto") or "SMB"), 8),
+                    cp1252_fixed(str(nd.get("share") or ""), 32),
+                    cp1252_fixed(str(nd.get("target") or ""), 152),
+                    1 if nd.get("mounted") else 0,
+                    1 if nd.get("readonly") else 0,
+                    ltr_b,
+                    b"\x00" * 5,
+                )
         self.send_msg(TMSG_MEDIA_STATE, bytes(buf))
 
     def _mount_iso_explorer_worker(self, iso_path: str) -> None:
@@ -5577,11 +5788,17 @@ class PortalTrayDaemon:
             op, flags, _, param, arg_b, path_b = struct.unpack(MEDIA_REQ_FMT, payload[:332])
             arg_s = arg_b.split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
             path_s = path_b.split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
+            user_s = pass_s = dom_s = ""
+            if len(payload) >= 492:
+                ub, pb, db = struct.unpack(MEDIA_REQ_AUTH_FMT, payload[332:492])
+                user_s = ub.split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
+                pass_s = pb.split(b"\x00", 1)[0].decode("cp1252", errors="replace")
+                dom_s = db.split(b"\x00", 1)[0].decode("cp1252", errors="replace").strip()
             def _do_media():
                 if op == TMEDIA_REFRESH:
                     self.send_media_state()
                     return
-                ok, msg = self.media.handle_req(op, flags, param, arg_s, path_s)
+                ok, msg = self.media.handle_req(op, flags, param, arg_s, path_s, user_s, pass_s, dom_s)
                 self.send_action_result(ok, TRES_MEDIA, msg)
                 self.send_media_state()
             threading.Thread(target=_do_media, daemon=True).start()
