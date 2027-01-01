@@ -1321,8 +1321,9 @@ KREOF
       log "Started org.freedesktop.secrets keyring daemon on ${PORTAL_DBUS_SOCK} (pid=${KEYRING_PID})"
     fi
 
-    # Start System Tray, Wi-Fi Picker, Notifications & Host SysMon daemon (#27, #29, #32)
+    # Start System Tray, Wi-Fi Picker, Notifications, Host SysMon & DPMS/Inhibit Sync (#27, #29, #30, #32)
     if [[ -x /usr/local/bin/portal-trayd ]]; then
+      DISPLAY="${DISPLAY:-:0}" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=${PORTAL_DBUS_SOCK}" WIN98_TRAY_PORT="${WIN98_TRAY_PORT}" \
       WIN98_ICON_PRIORITY="${WIN98_ICON_PRIORITY}" WIN98_LOG_DIR="${WIN98_LOG_DIR}" \
       WIN98_DATA_DIR="${WIN98_DATA_DIR}" WIN98_C_MOUNT="${WIN98_C_MOUNT}" \
@@ -1331,6 +1332,8 @@ KREOF
       WIN98_AUTO_UPDATE_CHECK="${WIN98_AUTO_UPDATE_CHECK}" \
       WIN98_UPDATE_CHANNEL="${WIN98_UPDATE_CHANNEL}" \
       WIN98_UPDATE_REPO="${WIN98_UPDATE_REPO}" \
+      WIN98_DPMS_SYNC="${WIN98_DPMS_SYNC:-auto}" \
+      WIN98_DPMS_TIMEOUT="${WIN98_DPMS_TIMEOUT:-}" \
         /usr/local/bin/portal-trayd >"${WIN98_LOG_DIR}/portal-trayd.log" 2>&1 &
       TRAYD_PID=$!
       log "Started portal-trayd on 127.0.0.1:${WIN98_TRAY_PORT} (pid=${TRAYD_PID})"

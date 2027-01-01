@@ -83,16 +83,21 @@
     Audio/PipeWire, USB Passthrough, System Monitor &amp; Appliance Menu); IDs <code>100+</code>
     dynamically mirror Linux apps via D-Bus <code>StatusNotifierItem</code> (SNI) and legacy X11
     <code>XEmbed</code>.</li>
-    <li><b>Messages:</b> Host&rarr;Guest <code>TMSG_ICON_SET..TMSG_TIME_SYNC (1..15)</code>
+    <li><b>Messages:</b> Host&rarr;Guest <code>TMSG_ICON_SET..TMSG_POWER_STATE (1..16)</code>
     (icons, Win32 popup menus, corner toasts, native SysMon/Wi-Fi/Media/Update/Deb-Installer
-    dialogs, clipboard screenshot, clock push); Guest&rarr;Host
-    <code>TMSG_HELLO..TMSG_TIME_SET (100..109)</code> (menu selections, Wi-Fi connect, CPU pinning
-    <code>TSCHED_*</code>, drive attach/eject, <code>.deb</code> install, guest clock writeback).</li>
-    <li><b>Notifications &amp; Media Keys:</b> Owns <code>org.freedesktop.Notifications</code> on the
-    host session bus (supports <code>nid</code> in-place toast replacement). Local control socket
-    <code>/run/win98-appliance/portal-tray.sock</code> verifies caller UID via
+    dialogs, clipboard screenshot, clock push, screensaver/DPMS inhibit); Guest&rarr;Host
+    <code>TMSG_HELLO..TMSG_POWER_SYNC (100..110)</code> (menu selections, Wi-Fi connect, CPU pinning
+    <code>TSCHED_*</code>, drive attach/eject, <code>.deb</code> install, guest clock writeback,
+    Win98 monitor-off timeout &amp; joystick activity).</li>
+    <li><b>Notifications, ScreenSaver &amp; Media Keys:</b> Owns
+    <code>org.freedesktop.Notifications</code> (with <code>nid</code> replacement),
+    <code>org.freedesktop.ScreenSaver</code>, and
+    <code>org.freedesktop.PowerManagement.Inhibit</code> (auto-releasing vanished clients via
+    <code>NameOwnerChanged</code> and coordinating host Xorg DPMS + Win98
+    <code>SetThreadExecutionState</code> / <code>SPI_SETSCREENSAVETIMEOUT</code>). Local control
+    socket <code>/run/win98-appliance/portal-tray.sock</code> verifies caller UID via
     <code>SO_PEERCRED</code> (service user or root only) for compositor triggers (screenshots,
-    <code>XF86Audio*</code> volume/MPRIS OSD, ACPI power button).</li>
+    <code>XF86Audio*</code> volume/MPRIS OSD, ACPI power button, display power controls).</li>
   </ul>
 
   <h2>4. Host File Commander: <code>portal-filecmd</code> + <code>hostcmd.exe</code> (<code>:9901</code>, <code>FCMD</code>)</h2>

@@ -74,6 +74,7 @@ TMSG_DEB_PROGRESS = 12
 TMSG_GUEST_SHUTDOWN = 13
 TMSG_MEDIA_STATE = 14
 TMSG_TIME_SYNC = 15
+TMSG_POWER_STATE = 16
 
 TMSG_HELLO = 100
 TMSG_ICON_CLICK = 101
@@ -85,6 +86,7 @@ TMSG_FG_RECT = 106
 TMSG_DEB_REQ = 107
 TMSG_MEDIA_REQ = 108
 TMSG_TIME_SET = 109
+TMSG_POWER_SYNC = 110
 
 TCLICK_LEFT = 0
 TCLICK_RIGHT = 1
@@ -157,6 +159,16 @@ assert struct.calcsize(MEDIA_REQ_FMT) == 332
 TTIME_FLAG_NTP_SYNCED = 0x01
 TIME_MSG_FMT = "<HBBBBBB"
 assert struct.calcsize(TIME_MSG_FMT) == 8
+
+# Host <-> Guest Monitor Sleep / DPMS & Screensaver Inhibit Sync (#30)
+TPWR_FLAG_SS_RUNNING = 0x01
+TPWR_FLAG_FORCE_OFF = 0x02
+TPWR_FLAG_FORCE_ON = 0x04
+TPWR_FLAG_GAMEPAD_ACT = 0x08
+POWER_STATE_FMT = "<BBH"
+POWER_SYNC_FMT = "<IIBBH"
+assert struct.calcsize(POWER_STATE_FMT) == 4
+assert struct.calcsize(POWER_SYNC_FMT) == 12
 
 # Seamless .deb Setup Wizard wire constants (#65 - match tray_proto.h bit-for-bit!)
 TDEB_MAX_SM_FOLDERS = 24
@@ -3052,6 +3064,425 @@ NOTIF_XML = b"""
 </node>
 """
 
+SCREENSAVER_XML = b"""
+<node>
+  <interface name='org.freedesktop.ScreenSaver'>
+    <method name='Inhibit'>
+      <arg type='s' name='application_name' direction='in'/>
+      <arg type='s' name='reason_for_inhibit' direction='in'/>
+      <arg type='u' name='cookie' direction='out'/>
+    </method>
+    <method name='UnInhibit'>
+      <arg type='u' name='cookie' direction='in'/>
+    </method>
+    <method name='Throttle'>
+      <arg type='s' name='application_name' direction='in'/>
+      <arg type='s' name='reason_for_inhibit' direction='in'/>
+      <arg type='u' name='cookie' direction='out'/>
+    </method>
+    <method name='UnThrottle'>
+      <arg type='u' name='cookie' direction='in'/>
+    </method>
+    <method name='SimulateUserActivity'/>
+    <method name='GetActive'>
+      <arg type='b' name='active' direction='out'/>
+    </method>
+    <method name='GetActiveTime'>
+      <arg type='u' name='seconds' direction='out'/>
+    </method>
+    <method name='GetSessionIdleTime'>
+      <arg type='u' name='seconds' direction='out'/>
+    </method>
+    <method name='SetActive'>
+      <arg type='b' name='e' direction='in'/>
+      <arg type='b' name='active' direction='out'/>
+    </method>
+    <method name='Lock'/>
+    <signal name='ActiveChanged'>
+      <arg type='b' name='new_value'/>
+    </signal>
+  </interface>
+</node>
+"""
+
+POWERMGMT_INHIBIT_XML = b"""
+<node>
+  <interface name='org.freedesktop.PowerManagement.Inhibit'>
+    <method name='Inhibit'>
+      <arg type='s' name='application' direction='in'/>
+      <arg type='s' name='reason' direction='in'/>
+      <arg type='u' name='cookie' direction='out'/>
+    </method>
+    <method name='UnInhibit'>
+      <arg type='u' name='cookie' direction='in'/>
+    </method>
+    <method name='HasInhibit'>
+      <arg type='b' name='has_inhibit' direction='out'/>
+    </method>
+    <signal name='HasInhibitChanged'>
+      <arg type='b' name='has_inhibit'/>
+    </signal>
+  </interface>
+</node>
+"""
+
+
+# =============================================================================
+# Monitor Sleep / DPMS & Screensaver Inhibit Coordinator (#30)
+# =============================================================================
+class HostPowerManager:
+    """Coordinates org.freedesktop.ScreenSaver / PowerManagement.Inhibit,
+    gamepad activity detection, Win98 monitor sleep settings, and host Xorg DPMS."""
+
+    JS_EVENT_FMT = "<IhBB"
+    JS_EVENT_SIZE = 8
+    JS_EVENT_BUTTON = 0x01
+    JS_EVENT_AXIS = 0x02
+    JS_EVENT_INIT = 0x80
+    AXIS_DEADZONE = 6000
+    GAMEPAD_HOLD_SEC = 60.0
+    MAX_COOKIES = 256
+
+    def __init__(
+        self,
+        display: str | None = None,
+        dpms_sync_enabled: bool | None = None,
+        dpms_override_sec: int | None = None,
+        xset_runner=None,
+        clock=None,
+    ):
+        self.lock = threading.Lock()
+        self.display = display if display is not None else (os.environ.get("DISPLAY") or ":0")
+        if dpms_sync_enabled is None:
+            raw_sync = (os.environ.get("WIN98_DPMS_SYNC") or "auto").strip().lower()
+            self.dpms_sync_enabled = raw_sync not in ("0", "off", "false", "no", "disable", "disabled")
+        else:
+            self.dpms_sync_enabled = bool(dpms_sync_enabled)
+
+        if dpms_override_sec is None:
+            raw_ovr = (os.environ.get("WIN98_DPMS_TIMEOUT") or "").strip()
+            if raw_ovr.isdigit():
+                self.dpms_override_sec: int | None = int(raw_ovr)
+            else:
+                self.dpms_override_sec = None
+        else:
+            self.dpms_override_sec = int(dpms_override_sec)
+
+        self._clock = clock or time.monotonic
+        self._xset_runner = xset_runner or self._default_xset_runner
+
+        self._next_cookie = 1
+        self._inhibits: dict[int, dict] = {}
+        self._manual_inhibit = False
+        self._gamepad_active_until = 0.0
+
+        self._guest_monitor_off_sec = 0
+        self._guest_ss_sec = 0
+        self._guest_ss_running = False
+        self._guest_ss_started_at = 0.0
+
+        self._last_applied_xset: tuple[str, int] | None = None
+        self._dpms_forced_off = False
+        self._last_has_inhibit = False
+
+        # Host /dev/input/js* non-blocking watchers
+        self._js_fds: dict[str, int] = {}
+        self._js_axes: dict[str, dict[int, int]] = {}
+        self._last_js_scan = 0.0
+
+    def _default_xset_runner(self, args: list[str]) -> bool:
+        env = dict(os.environ)
+        env["DISPLAY"] = self.display
+        try:
+            r = subprocess.run(
+                ["xset"] + args,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+            return r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def add_inhibit(self, sender: str, app: str, reason: str, iface: str = "ScreenSaver") -> int:
+        app_s = (app or "Linux App").strip()[:48] or "Linux App"
+        reason_s = (reason or "Active media").strip()[:96]
+        with self.lock:
+            if len(self._inhibits) >= self.MAX_COOKIES:
+                oldest = next(iter(self._inhibits))
+                self._inhibits.pop(oldest, None)
+            cookie = self._next_cookie
+            self._next_cookie = (self._next_cookie + 1) & 0xFFFFFFFF
+            if self._next_cookie == 0:
+                self._next_cookie = 1
+            while cookie in self._inhibits:
+                cookie = (cookie + 1) & 0xFFFFFFFF or 1
+            self._inhibits[cookie] = {
+                "sender": sender or "",
+                "app": app_s,
+                "reason": reason_s,
+                "iface": iface,
+                "created_at": self._clock(),
+            }
+            return cookie
+
+    def remove_inhibit(self, cookie: int, sender: str = "") -> bool:
+        with self.lock:
+            entry = self._inhibits.get(cookie)
+            if not entry:
+                return False
+            if sender and entry["sender"] and entry["sender"] != sender:
+                return False
+            del self._inhibits[cookie]
+            return True
+
+    def release_sender(self, sender: str) -> int:
+        if not sender:
+            return 0
+        with self.lock:
+            dead = [c for c, v in self._inhibits.items() if v["sender"] == sender]
+            for c in dead:
+                del self._inhibits[c]
+            return len(dead)
+
+    def toggle_manual_inhibit(self) -> bool:
+        with self.lock:
+            self._manual_inhibit = not self._manual_inhibit
+            return self._manual_inhibit
+
+    def set_manual_inhibit(self, enabled: bool) -> bool:
+        with self.lock:
+            self._manual_inhibit = bool(enabled)
+            return self._manual_inhibit
+
+    def record_gamepad_activity(self, source: str = "host") -> None:
+        _ = source
+        now = self._clock()
+        with self.lock:
+            self._gamepad_active_until = max(self._gamepad_active_until, now + self.GAMEPAD_HOLD_SEC)
+
+    def poll_host_gamepads(self, js_glob: str = "/dev/input/js*") -> bool:
+        now = self._clock()
+        if now - self._last_js_scan >= 5.0:
+            self._last_js_scan = now
+            found = set(glob.glob(js_glob))
+            for stale in list(self._js_fds.keys()):
+                if stale not in found:
+                    try:
+                        os.close(self._js_fds.pop(stale))
+                    except OSError:
+                        pass
+                    self._js_axes.pop(stale, None)
+            for path in sorted(found):
+                if path not in self._js_fds and len(self._js_fds) < 8:
+                    try:
+                        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                        self._js_fds[path] = fd
+                        self._js_axes[path] = {}
+                    except OSError:
+                        pass
+
+        active = False
+        for path, fd in list(self._js_fds.items()):
+            axes = self._js_axes.setdefault(path, {})
+            for _ in range(64):
+                try:
+                    raw = os.read(fd, self.JS_EVENT_SIZE)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    try:
+                        os.close(self._js_fds.pop(path, fd))
+                    except OSError:
+                        pass
+                    self._js_axes.pop(path, None)
+                    break
+                if len(raw) < self.JS_EVENT_SIZE:
+                    break
+                _ts, val, etype, num = struct.unpack(self.JS_EVENT_FMT, raw)
+                if etype & self.JS_EVENT_INIT:
+                    if (etype & ~self.JS_EVENT_INIT) == self.JS_EVENT_AXIS:
+                        axes[num] = val
+                    continue
+                if etype == self.JS_EVENT_BUTTON:
+                    active = True
+                elif etype == self.JS_EVENT_AXIS:
+                    prev = axes.get(num)
+                    if prev is None:
+                        axes[num] = val
+                    elif abs(val - prev) > self.AXIS_DEADZONE:
+                        axes[num] = val
+                        active = True
+        if active:
+            self.record_gamepad_activity("host")
+        return active
+
+    def update_guest_sync(self, monitor_off_sec: int, screensave_sec: int, flags: int) -> dict:
+        now = self._clock()
+        ss_run = bool(flags & TPWR_FLAG_SS_RUNNING)
+        gp_act = bool(flags & TPWR_FLAG_GAMEPAD_ACT)
+        force_off = bool(flags & TPWR_FLAG_FORCE_OFF)
+        force_on = bool(flags & TPWR_FLAG_FORCE_ON)
+        mon_sec = max(0, min(86400, int(monitor_off_sec)))
+        ss_sec = max(0, min(86400, int(screensave_sec)))
+
+        with self.lock:
+            ss_changed = (ss_run != self._guest_ss_running)
+            self._guest_monitor_off_sec = mon_sec
+            self._guest_ss_sec = ss_sec
+            self._guest_ss_running = ss_run
+            if ss_changed:
+                self._guest_ss_started_at = now if ss_run else 0.0
+            if gp_act:
+                self._gamepad_active_until = max(self._gamepad_active_until, now + self.GAMEPAD_HOLD_SEC)
+
+        return {
+            "ss_changed": ss_changed,
+            "ss_running": ss_run,
+            "force_off": force_off,
+            "force_on": force_on,
+            "gamepad_active": gp_act,
+        }
+
+    def is_inhibited(self) -> bool:
+        now = self._clock()
+        with self.lock:
+            return bool(self._inhibits) or self._manual_inhibit or (now < self._gamepad_active_until)
+
+    def inhibit_summary(self) -> str:
+        now = self._clock()
+        with self.lock:
+            names: list[str] = []
+            seen: set[str] = set()
+            if self._manual_inhibit:
+                names.append("Manual")
+                seen.add("Manual")
+            for v in self._inhibits.values():
+                a = v["app"]
+                if a not in seen:
+                    seen.add(a)
+                    names.append(a)
+            if now < self._gamepad_active_until and "Gamepad" not in seen:
+                names.append("Gamepad")
+            if not names:
+                return ""
+            if len(names) == 1:
+                return names[0]
+            return f"{names[0]} +{len(names) - 1}"
+
+    def effective_dpms_sec(self) -> int:
+        with self.lock:
+            if not self.dpms_sync_enabled:
+                return 0
+            raw = self.dpms_override_sec if self.dpms_override_sec is not None else self._guest_monitor_off_sec
+            if raw <= 0:
+                return 0
+            return max(60, min(86400, raw))
+
+    def get_active(self) -> bool:
+        with self.lock:
+            return self._guest_ss_running
+
+    def get_active_time(self) -> int:
+        now = self._clock()
+        with self.lock:
+            if not self._guest_ss_running or self._guest_ss_started_at <= 0.0:
+                return 0
+            return max(0, int(now - self._guest_ss_started_at))
+
+    def get_status(self) -> dict:
+        now = self._clock()
+        with self.lock:
+            inhibited = bool(self._inhibits) or self._manual_inhibit or (now < self._gamepad_active_until)
+            eff = 0
+            if self.dpms_sync_enabled:
+                raw = self.dpms_override_sec if self.dpms_override_sec is not None else self._guest_monitor_off_sec
+                if raw > 0:
+                    eff = max(60, min(86400, raw))
+            return {
+                "inhibited": inhibited,
+                "manual_inhibit": self._manual_inhibit,
+                "dbus_inhibit_count": len(self._inhibits),
+                "dbus_apps": sorted({v["app"] for v in self._inhibits.values()}),
+                "gamepad_active": now < self._gamepad_active_until,
+                "dpms_sync_enabled": self.dpms_sync_enabled,
+                "guest_monitor_off_sec": self._guest_monitor_off_sec,
+                "guest_screensave_sec": self._guest_ss_sec,
+                "guest_screensave_running": self._guest_ss_running,
+                "effective_dpms_sec": eff,
+                "xorg_dpms_active": (eff > 0 and not inhibited),
+                "dpms_forced_off": self._dpms_forced_off,
+            }
+
+    def pop_inhibit_changed(self) -> tuple[bool, bool]:
+        cur = self.is_inhibited()
+        with self.lock:
+            changed = (cur != self._last_has_inhibit)
+            self._last_has_inhibit = cur
+            return changed, cur
+
+    def reconcile_xorg(self, force: bool = False) -> tuple[bool, tuple[str, int]]:
+        inhibited = self.is_inhibited()
+        eff_sec = self.effective_dpms_sec()
+        target: tuple[str, int] = ("off", 0) if (inhibited or eff_sec <= 0) else ("on", eff_sec)
+
+        with self.lock:
+            was_forced_off = self._dpms_forced_off
+            if was_forced_off and not inhibited and not force:
+                # Keep monitor asleep without poking Xorg DPMS timers until wake or inhibit
+                return False, target
+            if not force and not was_forced_off and self._last_applied_xset == target:
+                return False, target
+
+        if was_forced_off and inhibited:
+            self._xset_runner(["dpms", "force", "on"])
+
+        if target[0] == "off":
+            ok = self._xset_runner(["s", "off", "-dpms", "s", "noblank"])
+        else:
+            t_str = str(target[1])
+            ok = self._xset_runner(["s", "off", "s", "noblank", "+dpms", "dpms", t_str, t_str, t_str])
+
+        if ok:
+            with self.lock:
+                self._last_applied_xset = target
+                if inhibited or force:
+                    self._dpms_forced_off = False
+        return ok, target
+
+    def simulate_activity(self) -> bool:
+        ok1 = self._xset_runner(["s", "reset"])
+        with self.lock:
+            was_off = self._dpms_forced_off
+            self._dpms_forced_off = False
+            self._last_applied_xset = None
+        if was_off or self.effective_dpms_sec() > 0:
+            self._xset_runner(["dpms", "force", "on"])
+        ok2, _ = self.reconcile_xorg(force=True)
+        return ok1 or ok2
+
+    def force_monitor_off(self, respect_inhibit: bool = True) -> bool:
+        if respect_inhibit and self.is_inhibited():
+            return False
+        eff_sec = self.effective_dpms_sec()
+        t_str = str(eff_sec) if eff_sec > 0 else "0"
+        # Program desired post-wake DPMS timeout before forcing off so mouse wake never inherits stale defaults
+        self._xset_runner(["s", "off", "s", "noblank", "+dpms", "dpms", t_str, t_str, t_str])
+        ok = self._xset_runner(["dpms", "force", "off"])
+        if ok:
+            with self.lock:
+                self._dpms_forced_off = True
+        return ok
+
+    def force_monitor_on(self) -> bool:
+        ok = self._xset_runner(["dpms", "force", "on"])
+        with self.lock:
+            self._dpms_forced_off = False
+            self._last_applied_xset = None
+        self.reconcile_xorg(force=True)
+        return ok
+
 
 # =============================================================================
 # Main Tray Daemon Orchestrator
@@ -3128,6 +3559,10 @@ class PortalTrayDaemon:
         # Global Media Key OSD toast state (#52)
         self._media_key_lock = threading.Lock()
         self._media_toast_nid = 900001
+
+        # Monitor Sleep / DPMS & Screensaver Inhibit Sync (#30)
+        self.power = HostPowerManager()
+        self._last_guest_power_inhibit: bool | None = None
 
     # -------------------------------------------------------------------------
     # Wire TX Helpers
@@ -3421,6 +3856,32 @@ class PortalTrayDaemon:
             fl,
         )
         self.send_msg(TMSG_TIME_SYNC, payload)
+
+    def send_power_state(self, inhibit: bool, force_wake: bool = False, force_send: bool = False) -> None:
+        with self.conn_lock:
+            pver = self.client_proto_ver
+            has_cli = bool(self.client_sock)
+        if not has_cli or pver < 6:
+            return
+        if not force_send and not force_wake and self._last_guest_power_inhibit == bool(inhibit):
+            return
+        payload = struct.pack(POWER_STATE_FMT, 1 if inhibit else 0, 1 if force_wake else 0, 0)
+        if self.send_msg(TMSG_POWER_STATE, payload):
+            self._last_guest_power_inhibit = bool(inhibit)
+
+    def sync_power_all(self, force_guest: bool = False, force_wake: bool = False) -> None:
+        changed, cur_inh = self.power.pop_inhibit_changed()
+        self.power.reconcile_xorg()
+        self.send_power_state(cur_inh, force_wake=force_wake, force_send=(force_guest or changed))
+        if changed and self.dbus_conn:
+            try:
+                args = gv_tuple([GLIB.g_variant_new_boolean(1 if cur_inh else 0)])
+                GIO.g_dbus_connection_emit_signal(
+                    self.dbus_conn, None, b"/org/freedesktop/PowerManagement/Inhibit",
+                    b"org.freedesktop.PowerManagement.Inhibit", b"HasInhibitChanged", args, None
+                )
+            except Exception:
+                pass
 
     def _handle_guest_time_set(self, year: int, month: int, day: int, hour: int, minute: int, second: int) -> None:
         if year < 1998 or year > 2099:
@@ -3780,6 +4241,10 @@ class PortalTrayDaemon:
                 elif tick > 0 and tick % 200 == 0 and since_guest > 30.0:
                     if self._host_ntp_synced():
                         self.send_time_sync(ntp_synced=True)
+
+                # 7) Poll host gamepads (/dev/input/js*) and reconcile DPMS / screensaver inhibit (#30)
+                self.power.poll_host_gamepads()
+                self.sync_power_all()
 
                 tick += 1
             except Exception as e:
@@ -4180,6 +4645,25 @@ class PortalTrayDaemon:
                 acts[mid] = ("open_term", None)
                 mid += 1
                 items.append({"id": mid, "flags": TMENU_SEP, "label": ""}); mid += 1
+                pwr_st = self.power.get_status()
+                pwr_sum = self.power.inhibit_summary()
+                if pwr_st["manual_inhibit"]:
+                    awake_lbl = "Keep Screen Awake"
+                elif pwr_sum:
+                    awake_lbl = f"Keep Screen Awake ({pwr_sum[:24]})"
+                else:
+                    awake_lbl = "Keep Screen Awake"
+                items.append({
+                    "id": mid,
+                    "flags": TMENU_CHECKED if pwr_st["manual_inhibit"] else 0,
+                    "label": awake_lbl,
+                })
+                acts[mid] = ("toggle_keep_awake", None)
+                mid += 1
+                items.append({"id": mid, "flags": 0, "label": "Turn Off Monitor Now"})
+                acts[mid] = ("monitor_off_now", None)
+                mid += 1
+                items.append({"id": mid, "flags": TMENU_SEP, "label": ""}); mid += 1
                 items.append({"id": mid, "flags": 0, "label": "Sync Linux Apps & Icons"})
                 acts[mid] = ("sync_apps", None)
                 mid += 1
@@ -4273,6 +4757,20 @@ class PortalTrayDaemon:
                                  msg, bgra32=self.renderer.render_svg(SVG_DISC_ICON, 32), timeout_ms=4000)
             elif kind == "open_term":
                 send_unix_cmd(BRIDGE_SOCK, "LAUNCH_PORTAL term\t\n")
+            elif kind == "toggle_keep_awake":
+                now_on = self.power.toggle_manual_inhibit()
+                self.sync_power_all(force_guest=True)
+                self.send_notify(
+                    "Display Power",
+                    "Keep Screen Awake: ON" if now_on else "Keep Screen Awake: OFF",
+                    "Monitor sleep and screensaver inhibited." if now_on else "Restored normal display sleep policy.",
+                    timeout_ms=3000,
+                )
+            elif kind == "monitor_off_now":
+                def _sleep_now():
+                    time.sleep(0.6)
+                    self.power.force_monitor_off(respect_inhibit=False)
+                threading.Thread(target=_sleep_now, daemon=True).start()
             elif kind == "sync_apps":
                 subprocess.Popen(["/usr/local/bin/portal-appsync"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             elif kind == "check_update":
@@ -4926,6 +5424,9 @@ class PortalTrayDaemon:
                     if self._host_ntp_synced():
                         self.send_time_sync(ntp_synced=True)
                 threading.Thread(target=_sync_if_ntp, daemon=True).start()
+            if ver >= 6:
+                self._last_guest_power_inhibit = None
+                threading.Thread(target=self.sync_power_all, args=(True, False), daemon=True).start()
             if not self._post_connect_started:
                 self._post_connect_started = True
                 threading.Thread(target=self._post_connect_housekeeping, daemon=True).start()
@@ -5071,6 +5572,26 @@ class PortalTrayDaemon:
                 args=(yr, mo, dy, hr, mn, sc),
                 daemon=True,
             ).start()
+        elif mtype == TMSG_POWER_SYNC and len(payload) >= 12:
+            mon_sec, ss_sec, flags, _p0, _p1 = struct.unpack(POWER_SYNC_FMT, payload[:12])
+            def _do_pwr_sync():
+                info = self.power.update_guest_sync(mon_sec, ss_sec, flags)
+                if info["ss_changed"] and self.dbus_conn:
+                    try:
+                        args = gv_tuple([GLIB.g_variant_new_boolean(1 if info["ss_running"] else 0)])
+                        for p in (b"/org/freedesktop/ScreenSaver", b"/ScreenSaver"):
+                            GIO.g_dbus_connection_emit_signal(
+                                self.dbus_conn, None, p,
+                                b"org.freedesktop.ScreenSaver", b"ActiveChanged", args, None
+                            )
+                    except Exception:
+                        pass
+                if info["force_off"]:
+                    self.power.force_monitor_off(respect_inhibit=True)
+                elif info["force_on"]:
+                    self.power.force_monitor_on()
+                self.sync_power_all()
+            threading.Thread(target=_do_pwr_sync, daemon=True).start()
 
     # -------------------------------------------------------------------------
     # TCP Server Thread (127.0.0.1:9900) & Unix Control Socket Thread
@@ -5377,6 +5898,18 @@ class PortalTrayDaemon:
                                 c.sendall(b"ERR invalid_args\n")
                         else:
                             c.sendall(b"ERR usage\n")
+                    elif line == "POWER_STATUS":
+                        c.sendall((json.dumps(self.power.get_status()) + "\n").encode("utf-8"))
+                    elif line == "POWER_INHIBIT_TOGGLE":
+                        now_on = self.power.toggle_manual_inhibit()
+                        self.sync_power_all(force_guest=True)
+                        c.sendall((f"OK manual_inhibit={int(now_on)}\n").encode("utf-8"))
+                    elif line == "POWER_MONITOR_OFF":
+                        ok = self.power.force_monitor_off(respect_inhibit=False)
+                        c.sendall(b"OK\n" if ok else b"ERR xset_failed\n")
+                    elif line == "POWER_MONITOR_ON":
+                        ok = self.power.force_monitor_on()
+                        c.sendall(b"OK\n" if ok else b"ERR xset_failed\n")
                     elif line.startswith("DEB_OPEN "):
                         parts = line[9:].split("\t", 1)
                         raw_p = parts[0].strip()
@@ -5425,6 +5958,10 @@ class PortalTrayDaemon:
         sni_iface = GIO.g_dbus_node_info_lookup_interface(sni_node, b"org.kde.StatusNotifierWatcher")
         notif_node = GIO.g_dbus_node_info_new_for_xml(NOTIF_XML, None)
         notif_iface = GIO.g_dbus_node_info_lookup_interface(notif_node, b"org.freedesktop.Notifications")
+        ss_node = GIO.g_dbus_node_info_new_for_xml(SCREENSAVER_XML, None)
+        ss_iface = GIO.g_dbus_node_info_lookup_interface(ss_node, b"org.freedesktop.ScreenSaver")
+        pm_node = GIO.g_dbus_node_info_new_for_xml(POWERMGMT_INHIBIT_XML, None)
+        pm_iface = GIO.g_dbus_node_info_lookup_interface(pm_node, b"org.freedesktop.PowerManagement.Inhibit")
 
         @METHOD_CB
         def on_sni_method(conn, sender, obj_path, iface_name, method_name, params, invocation, ud):
@@ -5556,6 +6093,98 @@ class PortalTrayDaemon:
                 return
             GIO.g_dbus_method_invocation_return_value(invocation, None)
 
+        @METHOD_CB
+        def on_screensaver_method(conn, sender, obj_path, iface_name, method_name, params, invocation, ud):
+            m = method_name.decode("utf-8", errors="ignore") if method_name else ""
+            snd = sender.decode("utf-8", errors="ignore") if sender else ""
+            if m in ("Inhibit", "Throttle"):
+                v0 = GLIB.g_variant_get_child_value(params, 0)
+                v1 = GLIB.g_variant_get_child_value(params, 1)
+                app = gv_str(v0)
+                reason = gv_str(v1)
+                GLIB.g_variant_unref(v0); GLIB.g_variant_unref(v1)
+                cookie = self.power.add_inhibit(snd, app, reason, iface=m)
+                sys.stderr.write(f"[portal-trayd] ScreenSaver.{m} #{cookie} ({app}: {reason})\n")
+                sys.stderr.flush()
+                threading.Thread(target=self.sync_power_all, daemon=True).start()
+                GIO.g_dbus_method_invocation_return_value(
+                    invocation, gv_tuple([GLIB.g_variant_new_uint32(cookie)])
+                )
+                return
+            if m in ("UnInhibit", "UnThrottle"):
+                v0 = GLIB.g_variant_get_child_value(params, 0)
+                cookie = GLIB.g_variant_get_uint32(v0)
+                GLIB.g_variant_unref(v0)
+                if self.power.remove_inhibit(cookie, sender=snd):
+                    sys.stderr.write(f"[portal-trayd] ScreenSaver.{m} #{cookie}\n")
+                    sys.stderr.flush()
+                    threading.Thread(target=self.sync_power_all, daemon=True).start()
+                GIO.g_dbus_method_invocation_return_value(invocation, None)
+                return
+            if m == "SimulateUserActivity":
+                def _do_sim():
+                    self.power.simulate_activity()
+                    self.sync_power_all(force_wake=True)
+                threading.Thread(target=_do_sim, daemon=True).start()
+                GIO.g_dbus_method_invocation_return_value(invocation, None)
+                return
+            if m == "GetActive":
+                GIO.g_dbus_method_invocation_return_value(
+                    invocation, gv_tuple([GLIB.g_variant_new_boolean(1 if self.power.get_active() else 0)])
+                )
+                return
+            if m == "GetActiveTime":
+                GIO.g_dbus_method_invocation_return_value(
+                    invocation, gv_tuple([GLIB.g_variant_new_uint32(self.power.get_active_time())])
+                )
+                return
+            if m == "GetSessionIdleTime":
+                GIO.g_dbus_method_invocation_return_value(
+                    invocation, gv_tuple([GLIB.g_variant_new_uint32(0)])
+                )
+                return
+            if m == "SetActive":
+                GIO.g_dbus_method_invocation_return_value(
+                    invocation, gv_tuple([GLIB.g_variant_new_boolean(0)])
+                )
+                return
+            GIO.g_dbus_method_invocation_return_value(invocation, None)
+
+        @METHOD_CB
+        def on_powermgmt_method(conn, sender, obj_path, iface_name, method_name, params, invocation, ud):
+            m = method_name.decode("utf-8", errors="ignore") if method_name else ""
+            snd = sender.decode("utf-8", errors="ignore") if sender else ""
+            if m == "Inhibit":
+                v0 = GLIB.g_variant_get_child_value(params, 0)
+                v1 = GLIB.g_variant_get_child_value(params, 1)
+                app = gv_str(v0)
+                reason = gv_str(v1)
+                GLIB.g_variant_unref(v0); GLIB.g_variant_unref(v1)
+                cookie = self.power.add_inhibit(snd, app, reason, iface="PowerManagement")
+                sys.stderr.write(f"[portal-trayd] PowerManagement.Inhibit #{cookie} ({app}: {reason})\n")
+                sys.stderr.flush()
+                threading.Thread(target=self.sync_power_all, daemon=True).start()
+                GIO.g_dbus_method_invocation_return_value(
+                    invocation, gv_tuple([GLIB.g_variant_new_uint32(cookie)])
+                )
+                return
+            if m == "UnInhibit":
+                v0 = GLIB.g_variant_get_child_value(params, 0)
+                cookie = GLIB.g_variant_get_uint32(v0)
+                GLIB.g_variant_unref(v0)
+                if self.power.remove_inhibit(cookie, sender=snd):
+                    sys.stderr.write(f"[portal-trayd] PowerManagement.UnInhibit #{cookie}\n")
+                    sys.stderr.flush()
+                    threading.Thread(target=self.sync_power_all, daemon=True).start()
+                GIO.g_dbus_method_invocation_return_value(invocation, None)
+                return
+            if m == "HasInhibit":
+                GIO.g_dbus_method_invocation_return_value(
+                    invocation, gv_tuple([GLIB.g_variant_new_boolean(1 if self.power.is_inhibited() else 0)])
+                )
+                return
+            GIO.g_dbus_method_invocation_return_value(invocation, None)
+
         @SIG_CB
         def on_name_owner_changed(conn, sender, obj_path, iface_name, sig_name, params, ud):
             v0 = GLIB.g_variant_get_child_value(params, 0)
@@ -5565,6 +6194,10 @@ class PortalTrayDaemon:
             GLIB.g_variant_unref(v0); GLIB.g_variant_unref(v2)
             if not new_owner and name:
                 self.unregister_sni_by_owner(name)
+                if self.power.release_sender(name) > 0:
+                    sys.stderr.write(f"[portal-trayd] Released screen inhibit(s) for vanished client {name}\n")
+                    sys.stderr.flush()
+                    threading.Thread(target=self.sync_power_all, daemon=True).start()
 
         @SIG_CB
         def on_sni_item_changed(conn, sender, obj_path, iface_name, sig_name, params, ud):
@@ -5578,6 +6211,8 @@ class PortalTrayDaemon:
 
         self._sni_vt = GDBusInterfaceVTable(on_sni_method, on_sni_prop, on_set_prop_noop)
         self._notif_vt = GDBusInterfaceVTable(on_notif_method, GET_PROP_CB(0), SET_PROP_CB(0))
+        self._ss_vt = GDBusInterfaceVTable(on_screensaver_method, GET_PROP_CB(0), SET_PROP_CB(0))
+        self._pm_vt = GDBusInterfaceVTable(on_powermgmt_method, GET_PROP_CB(0), SET_PROP_CB(0))
         self._sig_noc = on_name_owner_changed
         self._sig_sni = on_sni_item_changed
 
@@ -5589,6 +6224,15 @@ class PortalTrayDaemon:
             )
             GIO.g_dbus_connection_register_object(
                 conn, b"/org/freedesktop/Notifications", notif_iface, ctypes.byref(self._notif_vt), None, None, None
+            )
+            GIO.g_dbus_connection_register_object(
+                conn, b"/org/freedesktop/ScreenSaver", ss_iface, ctypes.byref(self._ss_vt), None, None, None
+            )
+            GIO.g_dbus_connection_register_object(
+                conn, b"/ScreenSaver", ss_iface, ctypes.byref(self._ss_vt), None, None, None
+            )
+            GIO.g_dbus_connection_register_object(
+                conn, b"/org/freedesktop/PowerManagement/Inhibit", pm_iface, ctypes.byref(self._pm_vt), None, None, None
             )
             GIO.g_dbus_connection_signal_subscribe(
                 conn, b"org.freedesktop.DBus", b"org.freedesktop.DBus", b"NameOwnerChanged",
@@ -5614,10 +6258,13 @@ class PortalTrayDaemon:
         self._cb_lost = on_name_lost
         self._cb_noop = BUS_ACQ_CB(lambda c, n, u: None)
 
-        # Own StatusNotifierWatcher, StatusNotifierHost, and Notifications on portal D-Bus!
+        # Own StatusNotifierWatcher, StatusNotifierHost, Notifications, ScreenSaver & PowerManagement!
         GIO.g_bus_own_name(2, b"org.kde.StatusNotifierWatcher", 0, self._cb_bus, self._cb_acq, self._cb_lost, None, None)
         GIO.g_bus_own_name(2, b"org.kde.StatusNotifierHost-1", 0, self._cb_noop, self._cb_acq, self._cb_lost, None, None)
         GIO.g_bus_own_name(2, b"org.freedesktop.Notifications", 0, self._cb_noop, self._cb_acq, self._cb_lost, None, None)
+        GIO.g_bus_own_name(2, b"org.freedesktop.ScreenSaver", 0, self._cb_noop, self._cb_acq, self._cb_lost, None, None)
+        GIO.g_bus_own_name(2, b"org.freedesktop.PowerManagement", 0, self._cb_noop, self._cb_acq, self._cb_lost, None, None)
+        GIO.g_bus_own_name(2, b"org.freedesktop.PowerManagement.Inhibit", 0, self._cb_noop, self._cb_acq, self._cb_lost, None, None)
 
         threading.Thread(target=self.tcp_server_loop, daemon=True).start()
         threading.Thread(target=self.ctrl_sock_loop, daemon=True).start()

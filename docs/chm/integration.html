@@ -111,6 +111,11 @@
     <b>Date/Time Properties</b> writes back to the Linux host clock and hardware RTC
     (<code>hwclock --systohc</code>), while NTP corrections or host clock jumps sync back into
     Windows 98 automatically (so even a dead CMOS battery stays accurate).</li>
+    <li><b>Monitor Sleep / DPMS &amp; Screensaver Inhibit Sync:</b> Windows 98's
+    <b>Power Management</b> "Turn off monitor" timer automatically drives host Xorg DPMS so the
+    physical monitor sleeps when idle while letting Win98 screensavers display beforehand. Active
+    Linux media playback / games (<code>org.freedesktop.ScreenSaver</code>), gamepad input, or the
+    tray menu's <b>Keep Screen Awake</b> toggle suppress both Xorg DPMS and Win98 screensaver/sleep.</li>
   </ul>
 
   <div class="footer">

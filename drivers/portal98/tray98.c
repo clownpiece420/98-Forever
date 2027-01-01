@@ -51,6 +51,39 @@ typedef char _chk_tray_media_vd_sz[(sizeof(tray_media_vdisk_t) == 212) ? 1 : -1]
 typedef char _chk_tray_media_st_sz[(sizeof(tray_media_state_t) == 488) ? 1 : -1];
 typedef char _chk_tray_media_req_sz[(sizeof(tray_media_req_t) == 332) ? 1 : -1];
 typedef char _chk_tray_time_msg_sz[(sizeof(tray_time_msg_t) == 8) ? 1 : -1];
+typedef char _chk_tray_power_state_sz[(sizeof(tray_power_state_t) == 4) ? 1 : -1];
+typedef char _chk_tray_power_sync_sz[(sizeof(tray_power_sync_t) == 12) ? 1 : -1];
+
+#ifndef SPI_GETSCREENSAVETIMEOUT
+#define SPI_GETSCREENSAVETIMEOUT   0x000E
+#endif
+#ifndef SPI_SETSCREENSAVETIMEOUT
+#define SPI_SETSCREENSAVETIMEOUT   0x000F
+#endif
+#ifndef SPI_GETSCREENSAVEACTIVE
+#define SPI_GETSCREENSAVEACTIVE    0x0010
+#endif
+#ifndef SPI_GETPOWEROFFTIMEOUT
+#define SPI_GETPOWEROFFTIMEOUT     0x0050
+#endif
+#ifndef SPI_GETPOWEROFFACTIVE
+#define SPI_GETPOWEROFFACTIVE      0x0054
+#endif
+#ifndef SPI_GETSCREENSAVERRUNNING
+#define SPI_GETSCREENSAVERRUNNING  0x0072
+#endif
+#ifndef ES_SYSTEM_REQUIRED
+#define ES_SYSTEM_REQUIRED         0x00000001u
+#endif
+#ifndef ES_DISPLAY_REQUIRED
+#define ES_DISPLAY_REQUIRED        0x00000002u
+#endif
+#ifndef ES_CONTINUOUS
+#define ES_CONTINUOUS              0x80000000u
+#endif
+#ifndef SC_MONITORPOWER
+#define SC_MONITORPOWER            0xF170u
+#endif
 
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
@@ -67,8 +100,9 @@ typedef char _chk_tray_time_msg_sz[(sizeof(tray_time_msg_t) == 8) ? 1 : -1];
 
 #define WM_TRAY_CB      (WM_APP + 1)
 #define WM_APP_NETMSG   (WM_APP + 2)
-#define WM_APP_NETDISC  (WM_APP + 3)
+#define WM_APP_NETDISC    (WM_APP + 3)
 #define WM_APP_OPEN_MEDIA (WM_APP + 4)
+#define WM_APP_NETCONN    (WM_APP + 5)
 
 #define MAX_TRAY_ICONS  32
 #define MAX_TOASTS      4
@@ -103,9 +137,12 @@ typedef char _chk_tray_time_msg_sz[(sizeof(tray_time_msg_t) == 8) ? 1 : -1];
 #define IDC_SM_NICE0_OFF    212
 #define IDC_SM_GRP_PIN      213
 #define IDC_SM_GRP_NICE     214
-#define TIMER_SYSMON_POLL   10
-#define TIMER_TOAST_EXPIRE  20
-#define TIMER_TIME_DEBOUNCE 30
+#define TIMER_SYSMON_POLL     10
+#define TIMER_TOAST_EXPIRE    20
+#define TIMER_TIME_DEBOUNCE   30
+#define TIMER_POWER_KEEPALIVE 31
+#define TIMER_POWER_POLL      32
+#define TIMER_POWER_DEBOUNCE  33
 
 #define SM_NUM_COLS         8
 #define SM_COL_PID          0
@@ -3381,6 +3418,236 @@ static void tray_handle_time_sync(const uint8_t *buf, uint32_t len) {
     SetLocalTime(&want);
 }
 
+/* ==========================================================================
+ * Monitor Sleep / DPMS & Screensaver Inhibit Sync (#30)
+ * ========================================================================== */
+typedef DWORD (WINAPI *pfn_stes_t)(DWORD);
+typedef BOOLEAN (WINAPI *pfn_get_active_pwr_t)(UINT *);
+typedef BOOLEAN (WINAPI *pfn_read_pwr_scheme_t)(UINT, void *);
+typedef UINT (WINAPI *pfn_joy_num_devs_t)(void);
+typedef UINT (WINAPI *pfn_joy_get_pos_ex_t)(UINT, void *);
+
+typedef struct {
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwXpos;
+    DWORD dwYpos;
+    DWORD dwZpos;
+    DWORD dwRpos;
+    DWORD dwUpos;
+    DWORD dwVpos;
+    DWORD dwButtons;
+    DWORD dwButtonNumber;
+    DWORD dwPOV;
+    DWORD dwReserved1;
+    DWORD dwReserved2;
+} win98_joyinfoex_t;
+
+static int      g_power_inhibit = 0;
+static int      g_power_sync_valid = 0;
+static uint32_t g_last_mon_off_sec = 0u;
+static uint32_t g_last_ss_sec = 0u;
+static uint8_t  g_last_ss_run = 0u;
+
+static int      g_pwr_api_init = 0;
+static pfn_stes_t            g_pfn_stes = NULL;
+static pfn_get_active_pwr_t  g_pfn_get_pwr_scheme = NULL;
+static pfn_read_pwr_scheme_t g_pfn_read_pwr_scheme = NULL;
+static pfn_joy_num_devs_t    g_pfn_joy_num = NULL;
+static pfn_joy_get_pos_ex_t  g_pfn_joy_pos = NULL;
+
+static int      g_joy_prev_valid[2] = {0, 0};
+static DWORD    g_joy_prev_btn[2]   = {0u, 0u};
+static DWORD    g_joy_prev_axes[2][4];
+
+static void power_init_apis(void) {
+    HMODULE hm;
+    if (g_pwr_api_init) return;
+    g_pwr_api_init = 1;
+
+    hm = GetModuleHandleA("KERNEL32.DLL");
+    if (hm) {
+        g_pfn_stes = (pfn_stes_t)GetProcAddress(hm, "SetThreadExecutionState");
+    }
+    hm = LoadLibraryA("POWRPROF.DLL");
+    if (hm) {
+        g_pfn_get_pwr_scheme  = (pfn_get_active_pwr_t)(void *)GetProcAddress(hm, "GetActivePwrScheme");
+        g_pfn_read_pwr_scheme = (pfn_read_pwr_scheme_t)(void *)GetProcAddress(hm, "ReadPwrScheme");
+    }
+    hm = LoadLibraryA("WINMM.DLL");
+    if (hm) {
+        g_pfn_joy_num = (pfn_joy_num_devs_t)(void *)GetProcAddress(hm, "joyGetNumDevs");
+        g_pfn_joy_pos = (pfn_joy_get_pos_ex_t)(void *)GetProcAddress(hm, "joyGetPosEx");
+    }
+}
+
+static void power_pulse_screensave_reset(void) {
+    BOOL ss_act = FALSE;
+    UINT ss_sec = 0u;
+    if (g_pfn_stes) {
+        g_pfn_stes(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    }
+    /* Reloading the current timeout with fWinIni=0 resets Win98's screensaver
+     * idle timer without moving the cursor or mutating registry/WIN.INI. */
+    if (SystemParametersInfoA(SPI_GETSCREENSAVEACTIVE, 0, &ss_act, 0) && ss_act) {
+        if (SystemParametersInfoA(SPI_GETSCREENSAVETIMEOUT, 0, &ss_sec, 0) && ss_sec > 0u) {
+            SystemParametersInfoA(SPI_SETSCREENSAVETIMEOUT, ss_sec, NULL, 0);
+        }
+    }
+}
+
+static void tray_set_power_inhibit(int inhibit, int force_wake) {
+    power_init_apis();
+    if (inhibit) {
+        g_power_inhibit = 1;
+        power_pulse_screensave_reset();
+        if (g_hwnd) {
+            SetTimer(g_hwnd, TIMER_POWER_KEEPALIVE, 25000u, NULL);
+        }
+    } else {
+        if (g_hwnd) {
+            KillTimer(g_hwnd, TIMER_POWER_KEEPALIVE);
+        }
+        if (g_power_inhibit && g_pfn_stes) {
+            g_pfn_stes(ES_CONTINUOUS);
+        }
+        g_power_inhibit = 0;
+    }
+
+    if (force_wake) {
+        BOOL ss_run = FALSE;
+        power_pulse_screensave_reset();
+        if (!inhibit && g_pfn_stes) {
+            g_pfn_stes(ES_CONTINUOUS);
+        }
+        if (SystemParametersInfoA(SPI_GETSCREENSAVERRUNNING, 0, &ss_run, 0) && ss_run) {
+            HWND fg = GetForegroundWindow();
+            if (fg && fg != g_hwnd) {
+                PostMessageA(fg, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+static void tray_handle_power_state(const uint8_t *buf, uint32_t len) {
+    const tray_power_state_t *ps;
+    if (len < sizeof(tray_power_state_t)) return;
+    ps = (const tray_power_state_t *)buf;
+    tray_set_power_inhibit(ps->inhibit ? 1 : 0, ps->force_wake ? 1 : 0);
+}
+
+static uint32_t power_read_monitor_off_sec(void) {
+    BOOL po_act = FALSE;
+    UINT po_sec = 0u;
+    power_init_apis();
+
+    if (g_pfn_get_pwr_scheme && g_pfn_read_pwr_scheme) {
+        UINT idx = 0u;
+        uint32_t pp_buf[128]; /* 512 bytes: plenty of headroom for Win98 POWER_POLICY */
+        m_zero(pp_buf, sizeof(pp_buf));
+        if (g_pfn_get_pwr_scheme(&idx) && g_pfn_read_pwr_scheme(idx, pp_buf)) {
+            /* USER_POWER_POLICY: Revision at +0 (==1), VideoTimeoutAc at +56 (u32[14]) */
+            if (pp_buf[0] == 1u) {
+                uint32_t v = pp_buf[14];
+                if (v > 86400u) v = 86400u;
+                return v;
+            }
+        }
+    }
+
+    if (SystemParametersInfoA(SPI_GETPOWEROFFACTIVE, 0, &po_act, 0) && po_act) {
+        if (SystemParametersInfoA(SPI_GETPOWEROFFTIMEOUT, 0, &po_sec, 0)) {
+            if (po_sec > 86400u) po_sec = 86400u;
+            return (uint32_t)po_sec;
+        }
+    }
+    return 0u;
+}
+
+static uint8_t power_poll_guest_gamepad(void) {
+    UINT n, i;
+    uint8_t active = 0u;
+    power_init_apis();
+    if (!g_pfn_joy_num || !g_pfn_joy_pos) return 0u;
+    n = g_pfn_joy_num();
+    if (n == 0u) return 0u;
+    if (n > 2u) n = 2u;
+
+    for (i = 0u; i < n; i++) {
+        win98_joyinfoex_t ji;
+        m_zero(&ji, sizeof(ji));
+        ji.dwSize  = sizeof(ji);
+        ji.dwFlags = 0x000000FFu; /* JOY_RETURNALL */
+        if (g_pfn_joy_pos(i, &ji) == 0u) {
+            DWORD ax[4];
+            ax[0] = ji.dwXpos;
+            ax[1] = ji.dwYpos;
+            ax[2] = ji.dwZpos;
+            ax[3] = ji.dwRpos;
+            if (g_joy_prev_valid[i]) {
+                int k;
+                if (ji.dwButtons != g_joy_prev_btn[i] || ji.dwButtons != 0u) {
+                    active = 1u;
+                }
+                for (k = 0; k < 4; k++) {
+                    DWORD diff = (ax[k] >= g_joy_prev_axes[i][k])
+                        ? (ax[k] - g_joy_prev_axes[i][k])
+                        : (g_joy_prev_axes[i][k] - ax[k]);
+                    if (diff > 6000u) active = 1u;
+                }
+            }
+            g_joy_prev_valid[i] = 1;
+            g_joy_prev_btn[i]   = ji.dwButtons;
+            g_joy_prev_axes[i][0] = ax[0];
+            g_joy_prev_axes[i][1] = ax[1];
+            g_joy_prev_axes[i][2] = ax[2];
+            g_joy_prev_axes[i][3] = ax[3];
+        } else {
+            g_joy_prev_valid[i] = 0;
+        }
+    }
+    return active;
+}
+
+static void tray_sync_power_state(uint8_t extra_flags, int force_send) {
+    BOOL ss_act = FALSE, ss_run = FALSE;
+    UINT ss_sec_u = 0u;
+    uint32_t mon_sec = power_read_monitor_off_sec();
+    uint32_t ss_sec = 0u;
+    uint8_t ss_running = 0u;
+    uint8_t gp_act = 0u;
+    uint8_t flags = extra_flags;
+
+    if (SystemParametersInfoA(SPI_GETSCREENSAVEACTIVE, 0, &ss_act, 0) && ss_act) {
+        if (SystemParametersInfoA(SPI_GETSCREENSAVETIMEOUT, 0, &ss_sec_u, 0)) {
+            ss_sec = (uint32_t)ss_sec_u;
+        }
+    }
+    if (SystemParametersInfoA(SPI_GETSCREENSAVERRUNNING, 0, &ss_run, 0) && ss_run) {
+        ss_running = 1u;
+        flags |= TPWR_FLAG_SS_RUNNING;
+    }
+    if (extra_flags == 0u) {
+        gp_act = power_poll_guest_gamepad();
+        if (gp_act) flags |= TPWR_FLAG_GAMEPAD_ACT;
+    }
+
+    if (force_send || !g_power_sync_valid || extra_flags != 0u || gp_act != 0u ||
+        mon_sec != g_last_mon_off_sec || ss_sec != g_last_ss_sec || ss_running != g_last_ss_run) {
+        tray_power_sync_t ps;
+        m_zero(&ps, sizeof(ps));
+        ps.monitor_off_sec = mon_sec;
+        ps.screensave_sec  = ss_sec;
+        ps.flags           = flags;
+        if (send_host_msg(TMSG_POWER_SYNC, &ps, sizeof(ps))) {
+            g_power_sync_valid = 1;
+            g_last_mon_off_sec = mon_sec;
+            g_last_ss_sec      = ss_sec;
+            g_last_ss_run      = ss_running;
+        }
+    }
+}
+
 static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
     switch (type) {
         case TMSG_ICON_SET:
@@ -3473,6 +3740,9 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
         case TMSG_TIME_SYNC:
             tray_handle_time_sync(buf, len);
             break;
+        case TMSG_POWER_STATE:
+            tray_handle_power_state(buf, len);
+            break;
         case TMSG_CLIP_IMG:
             tray_handle_clip_img(buf, len);
             break;
@@ -3526,11 +3796,32 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
         case WM_APP_NETDISC:
             deb_handle_net_disconnect();
+            tray_set_power_inhibit(0, 0);
+            g_power_sync_valid = 0;
+            return 0;
+
+        case WM_APP_NETCONN:
+            g_power_sync_valid = 0;
+            tray_sync_power_state(0u, 1);
             return 0;
 
         case WM_APP_OPEN_MEDIA:
             show_media_dialog();
             return 0;
+
+        case WM_SETTINGCHANGE:
+            SetTimer(hwnd, TIMER_POWER_DEBOUNCE, 400u, NULL);
+            return 0;
+
+        case WM_SYSCOMMAND:
+            if (((UINT)wp & 0xFFF0u) == SC_MONITORPOWER) {
+                if (lp == 2 || lp == 1) {
+                    tray_sync_power_state(TPWR_FLAG_FORCE_OFF, 1);
+                } else if (lp == -1) {
+                    tray_sync_power_state(TPWR_FLAG_FORCE_ON, 1);
+                }
+            }
+            break;
 
         case WM_TIMECHANGE:
             if (g_ignore_timechange_until == 0u ||
@@ -3558,10 +3849,24 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         send_host_msg(TMSG_TIME_SET, &tm, sizeof(tm));
                     }
                 }
+            } else if (wp == TIMER_POWER_KEEPALIVE) {
+                if (g_power_inhibit) {
+                    power_pulse_screensave_reset();
+                } else {
+                    KillTimer(hwnd, TIMER_POWER_KEEPALIVE);
+                }
+            } else if (wp == TIMER_POWER_DEBOUNCE) {
+                KillTimer(hwnd, TIMER_POWER_DEBOUNCE);
+                tray_sync_power_state(0u, 0);
+            } else if (wp == TIMER_POWER_POLL) {
+                tray_sync_power_state(0u, 0);
             }
             return 0;
 
         case WM_DESTROY:
+            tray_set_power_inhibit(0, 0);
+            KillTimer(hwnd, TIMER_POWER_POLL);
+            KillTimer(hwnd, TIMER_POWER_DEBOUNCE);
             g_quit = 1;
             EnterCriticalSection(&g_tx_cs);
             if (g_sock != INVALID_SOCKET) {
@@ -3604,9 +3909,12 @@ static DWORD WINAPI net_thread_proc(LPVOID unused) {
         g_sock = s;
         LeaveCriticalSection(&g_tx_cs);
 
-        hel.version = 5;
+        hel.version = 6;
         hel.flags   = 0;
         send_host_msg(TMSG_HELLO, &hel, sizeof(hel));
+        if (g_hwnd) {
+            PostMessageA(g_hwnd, WM_APP_NETCONN, 0, 0);
+        }
         if (g_media_open_on_hello && g_hwnd) {
             g_media_open_on_hello = 0;
             PostMessageA(g_hwnd, WM_APP_OPEN_MEDIA, 0, 0);
@@ -3771,6 +4079,7 @@ void __stdcall WinMainCRTStartup(void) {
                              0, 0, 0, 0, NULL, NULL, g_hinst, NULL);
     if (!g_hwnd) ExitProcess(1);
 
+    SetTimer(g_hwnd, TIMER_POWER_POLL, 10000u, NULL);
     hThread = CreateThread(NULL, 0, net_thread_proc, NULL, 0, &tid);
 
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {

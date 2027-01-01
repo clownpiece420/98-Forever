@@ -52,6 +52,7 @@
 #define TMSG_GUEST_SHUTDOWN 13u  /* Host requests clean Win98SE shutdown (power button / service stop) */
 #define TMSG_MEDIA_STATE    14u  /* Host pushes live CD/Floppy/Host Drives/Virtual Disks state (#71) */
 #define TMSG_TIME_SYNC      15u  /* Host pushes NTP/wall-clock local time -> Win98 SetLocalTime (#53) */
+#define TMSG_POWER_STATE    16u  /* Host pushes screensaver/DPMS inhibit & wake state -> Win98 (#30) */
 
 /* Message types: Win98 -> Host */
 #define TMSG_HELLO          100u
@@ -64,6 +65,7 @@
 #define TMSG_DEB_REQ        107u /* Win98 user confirms Install / Remove / Launch / Cancel (#65) */
 #define TMSG_MEDIA_REQ      108u /* Win98 Drives & Media Control Panel action request (#71) */
 #define TMSG_TIME_SET       109u /* Win98 user changed clock (WM_TIMECHANGE) -> sync host & CMOS (#53) */
+#define TMSG_POWER_SYNC     110u /* Win98 reports monitor-off timeout, screensaver state & gamepad activity (#30) */
 
 /* Click button codes */
 #define TCLICK_LEFT         0u
@@ -130,6 +132,12 @@
 
 /* Host <-> Guest Clock Sync flags (#53) */
 #define TTIME_FLAG_NTP_SYNCED 0x01u
+
+/* Host <-> Guest Monitor Sleep / DPMS & Screensaver Inhibit flags (#30) */
+#define TPWR_FLAG_SS_RUNNING  0x01u /* Win98 screensaver is currently running */
+#define TPWR_FLAG_FORCE_OFF   0x02u /* Explicit Win98 monitor power-off request */
+#define TPWR_FLAG_FORCE_ON    0x04u /* Explicit Win98 monitor wake request */
+#define TPWR_FLAG_GAMEPAD_ACT 0x08u /* Active Win98 joystick/gamepad movement detected */
 
 /* Seamless .deb Package Setup Wizard constants (#65) */
 #define TDEB_MAX_SM_FOLDERS 24u
@@ -445,6 +453,22 @@ typedef struct tray_time_msg {
     uint8_t  second;               /* 0..59 */
     uint8_t  flags;                /* TTIME_FLAG_* */
 } tray_time_msg_t;
+
+/* Host -> Guest Screensaver & Display Power Inhibit (#30) */
+typedef struct tray_power_state {
+    uint8_t  inhibit;              /* 1 = inhibit Win98 screensaver & monitor off, 0 = allow idle */
+    uint8_t  force_wake;           /* 1 = dismiss active screensaver / simulate activity */
+    uint16_t pad;
+} tray_power_state_t;
+
+/* Guest -> Host Monitor Sleep / DPMS & Idle Sync (#30) */
+typedef struct tray_power_sync {
+    uint32_t monitor_off_sec;      /* Win98 "Turn off monitor" timeout in seconds (0 = Never) */
+    uint32_t screensave_sec;       /* Win98 screensaver timeout in seconds (0 = disabled) */
+    uint8_t  flags;                /* TPWR_FLAG_* */
+    uint8_t  pad0;
+    uint16_t pad1;
+} tray_power_sync_t;
 
 #pragma pack(pop)
 
