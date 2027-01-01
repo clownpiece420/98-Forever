@@ -120,6 +120,13 @@ BUILTIN_SVGS = {
       <rect x="36" y="37" width="13" height="3" fill="#64748b"/>
       <polygon points="24,42 35,42 35,36 45,45 35,54 35,48 24,48" fill="#16a34a" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>
     </svg>""",
+    "manual": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+      <rect x="11" y="7" width="42" height="50" rx="3" fill="#eab308" stroke="#422006" stroke-width="2.6"/>
+      <rect x="11" y="7" width="9" height="50" rx="2" fill="#000080" stroke="#422006" stroke-width="2.4"/>
+      <rect x="24" y="13" width="24" height="36" fill="#fef9c3" stroke="#854d0e" stroke-width="1.6"/>
+      <path d="M31 24 C31 19 41 19 41 24 C41 28 36 28 36 33" fill="none" stroke="#000080" stroke-width="3.6" stroke-linecap="round"/>
+      <circle cx="36" cy="40" r="2.4" fill="#000080"/>
+    </svg>""",
 }
 
 
@@ -1351,6 +1358,23 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
                     changed = True
                 except OSError:
                     pass
+
+    # Native 98-Forever HTML Help User Manual shortcut in Start Menu\Programs\
+    if os.path.isfile(os.path.join(WIN98_C, "TOOLS", "98HELP.CHM")):
+        man_ico_bytes = build_win98_ico(renderer, "builtin:manual", fallback_svg_key="manual")
+        if write_if_changed(os.path.join(icons_dir, "manual.ico"), man_ico_bytes):
+            changed = True
+        managed_icos.add("manual.ico")
+        man_lnk_bytes = build_win98_lnk(
+            target="C:\\WINDOWS\\HH.EXE",
+            args="C:\\TOOLS\\98HELP.CHM",
+            workdir="C:\\TOOLS",
+            icon_path="C:\\TOOLS\\ICONS\\manual.ico",
+            desc="98-Forever User Manual (Host Integration & Hotkeys)",
+        )
+        if write_if_changed(os.path.join(programs_dir, "98-Forever User Manual.lnk"), man_lnk_bytes):
+            changed = True
+        managed_sm_lnks.add("98-Forever User Manual.lnk")
 
     # Clean old top-level Start Menu\Programs\Discord.exe stub if present
     old_sm_discord = os.path.join(WIN98_C, "WINDOWS", "Start Menu", "Programs", "Discord.exe")

@@ -1,0 +1,168 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Global Hotkeys &amp; Shortcuts</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Global Hotkeys &amp; Shortcuts</h1>
+  <div class="sub">System-wide keyboard controls intercepted by the Stage-3 compositor &amp; BIOS</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Home</a> |
+  <b>Global Hotkeys</b> |
+  <a href="integration.html">Host Integration</a> |
+  <a href="portal.html">Portal Apps</a> |
+  <a href="media.html">Drives &amp; Media</a> |
+  <a href="audio.html">Audio</a> |
+  <a href="graphics.html">Graphics &amp; 3D</a> |
+  <a href="bios.html">BIOS &amp; Backups</a>
+</div>
+
+<div class="content">
+  <p>These hotkeys are handled globally by <code>win98-compositor</code> and the appliance host
+  whether focus is inside Windows 98 SE, a Stage-3 Linux Portal application, or a fullscreen 3D game.</p>
+
+  <h2>Compositor &amp; Gaming Hotkeys</h2>
+  <table class="grid">
+    <tr>
+      <th width="28%">Hotkey</th>
+      <th width="22%">Scope</th>
+      <th>Action</th>
+    </tr>
+    <tr>
+      <td><nobr><span class="key">Ctrl</span>+<span class="key">Alt</span>+<span class="key">G</span></nobr></td>
+      <td>Global</td>
+      <td><b>Toggle / Escape FPS Relative Mouse Lock.</b> Immediately unlocks a captured pointer from
+      a 3D game (native Win98 DirectInput/Glide or Linux Stage-3 game) or manually locks the pointer
+      into the currently focused game window.</td>
+    </tr>
+    <tr class="alt">
+      <td><span class="key">PrintScreen</span></td>
+      <td>Global</td>
+      <td><b>Capture Full Composited Screen.</b> Captures Windows 98 SE <i>plus</i> all visible Stage-3
+      Linux Portal windows as one seamless image. Copies the PNG/DIB to the shared clipboard, saves a
+      timestamped PNG to <code>L:\Pictures\Screenshots\</code>, and pops a clickable notification toast
+      (toast is suppressed during exclusive fullscreen 3D games).</td>
+    </tr>
+    <tr>
+      <td><nobr><span class="key">Alt</span>+<span class="key">PrintScreen</span></nobr></td>
+      <td>Global</td>
+      <td><b>Capture Active Window.</b> Crops the screenshot to the active Win98 or Stage-3 Linux
+      Portal window and saves it to both the shared clipboard and <code>L:\Pictures\Screenshots\</code>.</td>
+    </tr>
+  </table>
+
+  <h2>Media &amp; Audio Keyboard Keys</h2>
+  <table class="grid">
+    <tr>
+      <th width="28%">Key</th>
+      <th width="22%">Target</th>
+      <th>Action</th>
+    </tr>
+    <tr>
+      <td><nobr><span class="key">Vol +</span> / <span class="key">Vol &minus;</span></nobr></td>
+      <td>Host PipeWire</td>
+      <td>Adjusts default host output volume in 5% steps (unmutes automatically on Volume Up) with
+      a single-slot OSD toast. Syncs live to Windows 98's taskbar speaker and <code>SNDVOL32.EXE</code>.</td>
+    </tr>
+    <tr class="alt">
+      <td><span class="key">Mute</span></td>
+      <td>Host PipeWire</td>
+      <td>Toggles host audio output mute with OSD toast and live Win98 taskbar speaker sync.</td>
+    </tr>
+    <tr>
+      <td><span class="key">Mic Mute</span></td>
+      <td>Host PipeWire</td>
+      <td>Toggles host default microphone input mute (affects both Linux apps and Win98 <code>WaveIn</code>).</td>
+    </tr>
+    <tr class="alt">
+      <td><span class="key">Play/Pause</span> <span class="key">Stop</span><br>
+          <span class="key">Next</span> / <span class="key">Prev</span></td>
+      <td>Linux MPRIS Players</td>
+      <td>Controls the active MPRIS-capable Linux media player (Chromium, Firefox, Spotify, VLC, etc.,
+      automatically preferring a currently playing instance) with a compact OSD toast.</td>
+    </tr>
+  </table>
+
+  <div class="tip">
+    <b>Game-Safe OSD Toasts:</b> Volume, mute, media playback, and screenshot popup toasts are
+    automatically suppressed whenever an exclusive fullscreen 3D game is active so nothing breaks
+    immersion or steals focus.
+  </div>
+
+  <h2>Windows 98 Shell Chords &amp; Hardware Controls</h2>
+  <table class="grid">
+    <tr>
+      <th width="28%">Key / Control</th>
+      <th width="22%">When Active</th>
+      <th>Behavior</th>
+    </tr>
+    <tr>
+      <td><span class="key">Alt</span>+<span class="key">Tab</span>,
+          <span class="key">Alt</span>+<span class="key">Esc</span>,<br>
+          <span class="key">Alt</span>+<span class="key">F4</span>,
+          <span class="key">Win</span> Key,<br>
+          <span class="key">Ctrl</span>+<span class="key">Alt</span>+<span class="key">Del</span></td>
+      <td>Global (even inside Linux Portal apps)</td>
+      <td>Always routed cleanly to the Windows 98 SE shell so window switching, Start Menu,
+      closing Portal windows, and the Win98 Close Program dialog work naturally everywhere.
+      (In non-locked windows, <span class="key">Alt</span>+<span class="key">Space</span> also
+      opens the Win98 system menu.)</td>
+    </tr>
+    <tr class="alt">
+      <td><span class="key">Delete</span> or <span class="key">F2</span></td>
+      <td>Boot Splash (5 sec)</td>
+      <td>Enters the <b>CIRNO-9 BIOS Setup</b> utility before Windows 98 SE boots.
+      (See <a href="bios.html">CIRNO-9 BIOS &amp; Backups</a>.)</td>
+    </tr>
+    <tr>
+      <td><span class="key">F9</span> / <span class="key">F10</span></td>
+      <td>Inside CIRNO-9 BIOS</td>
+      <td><span class="key">F9</span> takes an instant QCOW2 Quick Snapshot;
+      <span class="key">F10</span> saves CMOS settings and continues booting Windows 98 SE.</td>
+    </tr>
+    <tr class="alt">
+      <td><b>Physical PC Power Button</b></td>
+      <td>Running Desktop</td>
+      <td>Intercepted by host <code>systemd-logind</code> / <code>win98-powerbtn</code> and forwarded
+      to Windows 98 SE as a <b>graceful OS shutdown</b> followed by clean host poweroff &mdash; never
+      an abrupt power cut.</td>
+    </tr>
+  </table>
+
+  <h2>Productivity &amp; App Shortcuts</h2>
+  <table class="grid">
+    <tr>
+      <th width="28%">Shortcut</th>
+      <th>Where &amp; What It Does</th>
+    </tr>
+    <tr>
+      <td><span class="key">Ctrl</span>+<span class="key">C</span> / <span class="key">Ctrl</span>+<span class="key">V</span></td>
+      <td>Seamless bidirectional clipboard between Windows 98 SE and Linux Stage-3 apps for plain
+      text, Unicode (CP1252-mapped), and bitmap/PNG images up to 8 MB.</td>
+    </tr>
+    <tr class="alt">
+      <td><b>Right-Click</b> inside Linux Terminal</td>
+      <td>Opens the native Win98 context menu in <code>PORTTERM.EXE</code> (Copy, Paste, Select All,
+      Clear Screen, Settings) aligned to the exact pointer position.</td>
+    </tr>
+    <tr>
+      <td><span class="key">F5</span> / <span class="key">F6</span> / <span class="key">F7</span> / <span class="key">F8</span> / <span class="key">Tab</span></td>
+      <td>Standard dual-pane commander keys inside <b>Host File Commander</b> (<code>HOSTCMD.EXE</code>):
+      Copy, Move/Rename, New Folder, Delete, and Switch Pane.</td>
+    </tr>
+  </table>
+
+  <div class="footer">
+    <a href="index.html">&larr; Welcome</a> |
+    Next: <a href="integration.html">Host Desktop &amp; Shell Integration &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

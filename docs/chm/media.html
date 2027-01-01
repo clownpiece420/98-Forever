@@ -1,0 +1,91 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Drives, ISOs &amp; Removable Media</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Drives, ISOs &amp; Removable Media (98MEDIA.CPL)</h1>
+  <div class="sub">One-click .iso mounting, floppy images, virtual hard disks, opt-in host drives &amp; USB</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Home</a> |
+  <a href="hotkeys.html">Global Hotkeys</a> |
+  <a href="integration.html">Host Integration</a> |
+  <a href="portal.html">Portal Apps</a> |
+  <b>Drives &amp; Media</b> |
+  <a href="audio.html">Audio</a> |
+  <a href="graphics.html">Graphics &amp; 3D</a> |
+  <a href="bios.html">BIOS &amp; Backups</a>
+</div>
+
+<div class="content">
+  <h2>1. One-Click Explorer <code>.iso</code> Mounting</h2>
+  <p>Double-click any <code>.iso</code> disc image in Windows 98 Explorer (from <code>L:\</code>
+  or <code>C:\</code>) to mount it immediately into the virtual VirtIO-SCSI CD/DVD drive
+  (<code>D:\</code>) and open <code>D:\</code> automatically:</p>
+  <ul>
+    <li>ISOs stored on <code>L:\</code> mount directly in place with zero copying.</li>
+    <li>ISOs stored on <code>C:\</code> are automatically staged to a safe host cache before mounting
+    to prevent FUSE/QEMU loopback deadlocks.</li>
+    <li>To eject, right-click the Host Tray icon and select <b>Eject Virtual CD (D:)</b>, or use the
+    <b>Drives &amp; Media</b> Control Panel.</li>
+  </ul>
+
+  <h2>2. Drives &amp; Media Control Panel (<code>98MEDIA.CPL</code>)</h2>
+  <p>Open <b>Start &rarr; Settings &rarr; Control Panel &rarr; Drives &amp; Media</b> (or right-click
+  the Host Tray icon &rarr; <b>Drives &amp; Media...</b>) to manage all virtual and host storage
+  from a native 4-tab Windows 98 dialog:</p>
+  <table class="grid">
+    <tr>
+      <th width="22%">Tab</th>
+      <th>Capabilities</th>
+    </tr>
+    <tr>
+      <td><b>CD / DVD (D:)</b></td>
+      <td>Browse and insert any <code>.iso</code> image into VirtIO-SCSI CD-ROM <code>D:\</code>,
+      view currently mounted image, or eject cleanly.</td>
+    </tr>
+    <tr class="alt">
+      <td><b>Floppy (A:)</b></td>
+      <td>Insert or eject 1.44 MB / 720 KB <code>.img</code> / <code>.flp</code> / <code>.ima</code>
+      floppy disk images on permanent removable drive <code>A:\</code>.</td>
+    </tr>
+    <tr>
+      <td><b>Virtual Disks</b></td>
+      <td>Attach or detach additional virtual hard disks (<code>.qcow2</code> / <code>.raw</code> /
+      <code>.img</code>) on VirtIO-SCSI targets 2&ndash;7 (configured for next boot via
+      <code>extra-disks.json</code>).</td>
+    </tr>
+    <tr class="alt">
+      <td><b>Host Drives (M:&ndash;Z:)</b></td>
+      <td><b>Opt-in</b> mounting of physical Linux host partitions/drives as individual Win98 drive
+      letters (<code>M:\</code> through <code>Z:\</code>) via multi-share <code>viofs9.vxd</code>.
+      Disabled by default so host partitions stay untouched unless explicitly enabled.</td>
+    </tr>
+  </table>
+
+  <div class="warn">
+    <b>Performance Tip for Cross-Drive Transfers:</b> Dragging large files in Windows 98 Explorer
+    between two different host-backed letters (e.g., <code>L:\</code> to <code>M:\</code>) pumps
+    every byte through Windows 98's 32-bit file copy stack. For big host-to-host copies or moves,
+    use <b>Host File Commander</b> (<code>HOSTCMD.EXE</code>) for instant native host speed.
+  </div>
+
+  <h2>3. Live USB Device Passthrough</h2>
+  <p>Click the <b>USB</b> icon in the Windows 98 system tray to list connected host USB devices
+  (flash drives, gamepads, audio interfaces, etc.) and hot-plug them directly into Windows 98 SE
+  over virtual EHCI/UHCI controllers, or safely eject them back to the host.</p>
+
+  <div class="footer">
+    <a href="portal.html">&larr; Portal Apps</a> |
+    Next: <a href="audio.html">Audio, Mixer &amp; Microphone &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

@@ -1,0 +1,123 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Host Desktop &amp; Shell Integration</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Host Desktop &amp; Shell Integration</h1>
+  <div class="sub">Shared filesystems, Host File Commander, clipboard, drag-and-drop, tray &amp; clock sync</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Home</a> |
+  <a href="hotkeys.html">Global Hotkeys</a> |
+  <b>Host Integration</b> |
+  <a href="portal.html">Portal Apps</a> |
+  <a href="media.html">Drives &amp; Media</a> |
+  <a href="audio.html">Audio</a> |
+  <a href="graphics.html">Graphics &amp; 3D</a> |
+  <a href="bios.html">BIOS &amp; Backups</a>
+</div>
+
+<div class="content">
+  <p>Windows 98 SE acts as the primary desktop shell for the entire machine. All core host services
+  integrate natively into Win98 Explorer, Control Panel, and the Taskbar Notification Area without
+  leaving the 1998 interface.</p>
+
+  <h2>1. Shared Drives &amp; Filesystems</h2>
+  <table class="grid">
+    <tr>
+      <th width="22%">Drive / Path</th>
+      <th width="24%">Host Counterpart</th>
+      <th>How It Works</th>
+    </tr>
+    <tr>
+      <td><code>C:\</code></td>
+      <td><code>/mnt/win98/C</code></td>
+      <td>Your live Windows 98 SE FAT32 disk is exposed to Linux via <code>win98-fuse</code>
+      (automatically pinned in Linux GTK/Qt file dialogs as <b>Windows 98 (C:)</b>).</td>
+    </tr>
+    <tr class="alt">
+      <td><code>L:\</code><br>(<code>\\VIOFS\LINUX</code>)</td>
+      <td><code>/var/lib/win98</code><br>(Linux Home)</td>
+      <td>Native Ring-0 VirtIO-9P filesystem (<code>viofs9.vxd</code>). Supports full long filenames,
+      instant access, and lossless Unicode aliasing (<code>~uXXXXXXXX_...</code>) for non-CP1252
+      filenames (Japanese, emoji, etc.) with zero data loss.</td>
+    </tr>
+    <tr>
+      <td><code>\\LINUXHOST\SHARED</code></td>
+      <td><code>~/shared</code></td>
+      <td>Localhost-only SMB1 share fallback for older DOS/Win98 apps expecting UNC shares.</td>
+    </tr>
+  </table>
+
+  <h2>2. Host File Commander (<code>HOSTCMD.EXE</code>)</h2>
+  <p>When moving large files (ISOs, videos, game backups, &gt;4 GB archives, or folders with modern
+  Unicode filenames) between host folders and drives, dragging across drive letters in Win98
+  Explorer forces every byte through Windows 98's 32-bit VFAT stack.</p>
+  <p>Use <b>Host File Commander</b> (Desktop shortcut or Host Tray menu &rarr; <i>Host File Commander</i>)
+  instead:</p>
+  <ul>
+    <li>Classic native Win98 dual-pane commander (44 KB zero-CRT executable) commanding the Linux host
+    directly over localhost TCP.</li>
+    <li>Performs <b>O(1) instant moves</b> on the same filesystem, <b>Copy-on-Write reflinks</b>
+    (<code>FICLONE</code>) when supported, and <b>zero-copy kernel transfers</b>
+    (<code>copy_file_range</code>) at full NVMe/SSD speed.</li>
+    <li>Supports <b>64-bit file sizes (&gt;4 GB)</b>, lossless UTF-8 names, conflict prompts, and
+    atomic replacements while guarding protected system roots.</li>
+  </ul>
+
+  <h2>3. Bidirectional Clipboard &amp; Drag-and-Drop</h2>
+  <ul>
+    <li><b>Text &amp; Images:</b> Copy text or screenshots in Windows 98 SE and paste into Linux apps
+    (Firefox, Discord, GIMP, Terminal), or vice versa. Images convert transparently between Win98
+    <code>CF_DIB</code> and Linux <code>image/png</code> (up to 8 MB).</li>
+    <li><b>Drag-and-Drop Both Ways:</b> Drag files from Windows 98 Explorer directly onto Linux Portal
+    windows (e.g., uploading attachments in Discord or Chromium), or drag files from Linux apps onto
+    Windows 98 windows and desktop.</li>
+  </ul>
+
+  <h2>4. Cross-OS Link &amp; File Associations</h2>
+  <p>Windows 98's live registry (<code>HKCR</code>, editable via <b>View &rarr; Folder Options &rarr; File Types</b>)
+  is the single source of truth for both OSes:</p>
+  <ul>
+    <li>Clicking web links (<code>http://</code>, <code>https://</code>, <code>steam://</code>,
+    <code>discord://</code>) inside Windows 98 opens or reuses a running Stage-3 Linux browser tab
+    via <code>C:\TOOLS\PORTALOP.EXE</code>.</li>
+    <li>Opening <code>.exe</code>, <code>.bat</code>, <code>.chm</code>, or Win98-associated files
+    from a Linux browser or file dialog routes cleanly back into Windows 98 SE via <code>portal-open</code>.</li>
+    <li>Installed Linux apps automatically appear in Windows 98's native <b>Open With</b> dialog with
+    their real icons via stamped shims in <code>C:\TOOLS\APPS\</code>.</li>
+  </ul>
+
+  <h2>5. Native System Tray, Notifications, Network &amp; Clock Sync</h2>
+  <p><code>C:\TOOLS\TRAY98.EXE</code> (paired with host <code>portal-trayd</code>) brings Linux
+  system services straight into the Windows 98 taskbar:</p>
+  <ul>
+    <li><b>Linux App Tray Icons (SNI):</b> Running Linux apps like Discord, Steam, or media players
+    appear as crisp 16&times;16 Win98 taskbar icons with left-click activate and native Win98 right-click menus.</li>
+    <li><b>Desktop Notifications:</b> Linux <code>org.freedesktop.Notifications</code> alerts appear
+    as classic Windows 98 corner toasts (clickable to focus the app or open saved screenshots).</li>
+    <li><b>Network / Wi-Fi Manager:</b> Click the network tray icon to view link status, scan Wi-Fi
+    networks, connect with passphrase, or toggle Ethernet/Wi-Fi.</li>
+    <li><b>Host System Monitor:</b> Left-click the Host Monitor icon for live host CPU, RAM, GPU,
+    and per-process stats; right-click for quick access to <b>Drives &amp; Media</b>,
+    <b>Host File Commander</b>, <b>Linux Terminal</b>, <b>Updates</b>, <b>Bug Reporter</b>, and this manual.</li>
+    <li><b>Bidirectional Clock Sync &amp; CMOS Writeback:</b> Changing date/time in Windows 98's
+    <b>Date/Time Properties</b> writes back to the Linux host clock and hardware RTC
+    (<code>hwclock --systohc</code>), while NTP corrections or host clock jumps sync back into
+    Windows 98 automatically (so even a dead CMOS battery stays accurate).</li>
+  </ul>
+
+  <div class="footer">
+    <a href="hotkeys.html">&larr; Global Hotkeys</a> |
+    Next: <a href="portal.html">Linux Portal Apps &amp; .deb Installer &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

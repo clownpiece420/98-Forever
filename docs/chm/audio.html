@@ -1,0 +1,75 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Audio, Mixer &amp; Microphone</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Audio, Mixer &amp; Microphone (viosnd9)</h1>
+  <div class="sub">Pure VirtIO-Sound 1.2 playback, Ring-0 DirectSound HAL, PipeWire sync &amp; WaveIn mic</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Home</a> |
+  <a href="hotkeys.html">Global Hotkeys</a> |
+  <a href="integration.html">Host Integration</a> |
+  <a href="portal.html">Portal Apps</a> |
+  <a href="media.html">Drives &amp; Media</a> |
+  <b>Audio</b> |
+  <a href="graphics.html">Graphics &amp; 3D</a> |
+  <a href="bios.html">BIOS &amp; Backups</a>
+</div>
+
+<div class="content">
+  <h2>1. Pure VirtIO-Sound 1.2 &amp; Native DirectSound HAL</h2>
+  <p>98-Forever uses native Ring-0 <code>VIOSND9.VXD</code> paired with 16-bit <code>VIOSND9.DRV</code>
+  talking directly to QEMU's <code>virtio-sound-pci</code> (PipeWire backend) with zero legacy
+  SB16/AC97 emulation:</p>
+  <ul>
+    <li><b>Native Ring-0 DirectSound VxD HAL (<code>DSOUND.VXD</code>):</b> Registers directly with
+    Windows 98's DirectSound mixer using a 32 KB shared locked primary ring buffer for crisp
+    ~25&ndash;40 ms gaming latency instead of 200+ ms WaveOut emulation lag.</li>
+    <li><b>Multi-Client WaveOut:</b> Up to 4 simultaneous Win98 WaveOut streams mixed and resampled
+    in Ring 0 (4,000&ndash;48,000 Hz, 8/16-bit, Mono/Stereo).</li>
+  </ul>
+
+  <h2>2. Bidirectional PipeWire &harr; Windows 98 Mixer Sync</h2>
+  <p>Windows 98's built-in taskbar speaker icon and <b>Volume Control</b> (<code>SNDVOL32.EXE</code>)
+  stay synchronized live with the host PipeWire audio graph via IVSHMEM:</p>
+  <ul>
+    <li><b>Real Host Output Devices:</b> Opening <b>Multimedia Properties</b> or right-clicking the
+    audio tray icon shows your real PipeWire outputs (HDMI, DisplayPort, USB DAC, Analog Speakers)
+    and lets you switch the default host output sink on the fly.</li>
+    <li><b>Unified Master Volume &amp; Mute:</b> Dragging Windows 98's Volume slider, pressing
+    keyboard <span class="key">Vol +</span> / <span class="key">Vol &minus;</span> /
+    <span class="key">Mute</span> keys, or adjusting PipeWire on the host all stay in lockstep.</li>
+    <li><b>Linux Portal Apps Fader:</b> <code>SNDVOL32.EXE</code> includes a dedicated
+    <b>Linux Portal Apps</b> slider alongside <b>Master</b> and <b>Wave</b> so you can balance
+    modern Linux browser/Discord volume right next to Windows 98 games.</li>
+  </ul>
+
+  <h2>3. Microphone Capture (<code>WaveIn</code> / <code>SNDREC32.EXE</code>)</h2>
+  <p><code>VIOSND9.VXD</code> and <code>VIOSND9.DRV</code> implement VirtIO-Sound 1.2 RX PCM
+  capture (<code>widMessage</code>), exposing <b>VirtIO-Sound 1.0 Microphone</b> to Windows 98
+  recording applications (Sound Recorder <code>SNDREC32.EXE</code>, GoldWave, voice chat, etc.):</p>
+  <ul>
+    <li><b>On-Demand Capture:</b> The host PipeWire microphone stream is opened and started only
+    when a Windows 98 app begins recording, and released immediately on <code>waveInClose</code>
+    so your microphone stays idle otherwise.</li>
+    <li><b>Automatic Resampling:</b> Supports any standard Win98 PCM format from 4,000 Hz to
+    48,000 Hz (8-bit or 16-bit, Mono or Stereo).</li>
+    <li>Press <span class="key">Mic Mute</span> on your keyboard anytime to toggle host microphone
+    mute globally across both Windows 98 and Linux apps.</li>
+  </ul>
+
+  <div class="footer">
+    <a href="media.html">&larr; Drives &amp; Media</a> |
+    Next: <a href="graphics.html">Graphics, 3D Acceleration &amp; Gaming &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

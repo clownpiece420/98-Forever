@@ -1,0 +1,95 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Host CLI &amp; Troubleshooting</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Host CLI &amp; Troubleshooting</h1>
+  <div class="sub">Terminal / SSH commands (win98-ctl, portal-open), logs &amp; crash report bundles</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Home</a> |
+  <a href="hotkeys.html">Global Hotkeys</a> |
+  <a href="integration.html">Host Integration</a> |
+  <a href="portal.html">Portal Apps</a> |
+  <a href="media.html">Drives &amp; Media</a> |
+  <a href="audio.html">Audio</a> |
+  <a href="graphics.html">Graphics &amp; 3D</a> |
+  <a href="bios.html">BIOS &amp; Backups</a>
+</div>
+
+<div class="content">
+  <h2>1. <code>win98-ctl</code> Command Reference</h2>
+  <p>Open <b>Linux Terminal</b> inside Windows 98 SE or connect over SSH to
+  <code>win98host.local</code> to manage the appliance from the command line:</p>
+  <pre>win98-ctl status                  # Live VM, GPU, audio, Portal, FUSE &amp; LAN summary
+win98-ctl cd-insert &lt;file.iso&gt;    # Insert a CD/DVD image into virtual D:\
+win98-ctl cd-eject                # Eject virtual CD/DVD D:\
+win98-ctl floppy-insert &lt;f.img&gt;   # Insert a floppy disk image into virtual A:\
+win98-ctl floppy-eject            # Eject virtual floppy A:\
+win98-ctl logs                    # View recent session, QEMU &amp; compositor logs
+win98-ctl restart                 # Restart the 98-Forever session cleanly
+win98-ctl --help                  # Show full list of supported subcommands</pre>
+
+  <h2>2. <code>portal-open</code> Cross-OS Opener</h2>
+  <p>From the Linux Terminal, open any URL, Linux file, or Windows 98 file using the exact same
+  cross-OS router used by browsers and desktop portals:</p>
+  <pre>portal-open https://example.com
+portal-open ~/Downloads/game.iso
+portal-open --reveal /mnt/win98/C/WINDOWS/WIN.INI
+portal-open --win98 ~/Documents/readme.txt
+portal-open --app firefox https://example.com
+portal-open --help</pre>
+
+  <h2>3. Collecting Logs &amp; Reporting Bugs</h2>
+  <p>If something misbehaves or crashes:</p>
+  <ul>
+    <li>Right-click the Host System Monitor tray icon and select <b>Report a Bug / Collect Logs...</b></li>
+    <li>A sanitized diagnostic bundle (<code>.zip</code>) containing QEMU, compositor, portal,
+    audio, and guest debug logs is saved to <code>L:\CrashReports\</code> (accessible in both
+    Windows 98 Explorer and Linux).</li>
+    <li>If the VM crashes unexpectedly during boot, CIRNO-9 BIOS automatically surfaces the crash
+    report summary and log viewer.</li>
+  </ul>
+
+  <h2>4. Quick Diagnostic Checklist</h2>
+  <table class="grid">
+    <tr>
+      <th width="30%">Symptom</th>
+      <th>Quick Check / Fix</th>
+    </tr>
+    <tr>
+      <td>Mouse stuck inside a 3D game</td>
+      <td>Press <span class="key">Ctrl</span>+<span class="key">Alt</span>+<span class="key">G</span>
+      to release FPS relative pointer lock immediately.</td>
+    </tr>
+    <tr class="alt">
+      <td>Linux app missing from Start Menu</td>
+      <td>Right-click Host Tray icon &rarr; <b>Sync Linux Apps &amp; Icons</b> (or run
+      <code>portal-appsync</code> in Linux Terminal).</td>
+    </tr>
+    <tr>
+      <td>Sound playing on wrong output</td>
+      <td>Right-click the audio tray icon (or open Multimedia Properties) and pick your desired
+      PipeWire sink; it switches live without restarting apps.</td>
+    </tr>
+    <tr class="alt">
+      <td>Need to recover after bad Win98 tweak</td>
+      <td>Restart Windows 98, press <span class="key">Delete</span> at the BIOS splash, and roll
+      back to your last <span class="key">F9</span> snapshot in Backup Manager.</td>
+    </tr>
+  </table>
+
+  <div class="footer">
+    <a href="bios.html">&larr; CIRNO-9 BIOS &amp; Backups</a> |
+    <a href="index.html">Back to Home</a>
+  </div>
+</div>
+
+</body>
+</html>

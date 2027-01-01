@@ -1,0 +1,112 @@
+{
+  "title": "98-Forever User Manual",
+  "default_topic": "index.html",
+  "toc": [
+    {
+      "name": "Welcome to 98-Forever",
+      "local": "index.html"
+    },
+    {
+      "name": "Global Hotkeys & Shortcuts",
+      "local": "hotkeys.html"
+    },
+    {
+      "name": "Host Integration",
+      "local": "integration.html",
+      "children": [
+        {
+          "name": "Desktop, Drives, Clipboard & Tray",
+          "local": "integration.html"
+        },
+        {
+          "name": "Linux Portal Apps, .deb Installer & Terminal",
+          "local": "portal.html"
+        },
+        {
+          "name": "Drives, ISOs & Removable Media (98MEDIA.CPL)",
+          "local": "media.html"
+        },
+        {
+          "name": "Audio, Mixer & Microphone (viosnd9)",
+          "local": "audio.html"
+        }
+      ]
+    },
+    {
+      "name": "Graphics, 3D Acceleration & Gaming",
+      "local": "graphics.html"
+    },
+    {
+      "name": "CIRNO-9 BIOS, Backups & Recovery",
+      "local": "bios.html"
+    },
+    {
+      "name": "Host CLI & Troubleshooting",
+      "local": "cli.html"
+    }
+  ],
+  "index": [
+    { "name": "3dfx Glide (GLIDE2X / GLIDE3X)", "local": "graphics.html" },
+    { "name": "98MEDIA.CPL (Drives & Media Control Panel)", "local": "media.html" },
+    { "name": "Alt+PrintScreen (Active Window Screenshot)", "local": "hotkeys.html" },
+    { "name": "Alt+Tab / Alt+F4 / Win Key Routing", "local": "hotkeys.html" },
+    { "name": "Audio Output & PipeWire Sync", "local": "audio.html" },
+    { "name": "Backups & Snapshots (F9 Quick Snapshot)", "local": "bios.html" },
+    { "name": "BIOS Setup (CIRNO-9 / Delete / F2)", "local": "bios.html" },
+    { "name": "C: Drive on Linux (/mnt/win98/C)", "local": "integration.html" },
+    { "name": "CD-ROM / ISO Mounting (D:)", "local": "media.html" },
+    { "name": "CIRNO-9 BIOS Setup", "local": "bios.html" },
+    { "name": "Client-Side Decorations (CSD)", "local": "portal.html" },
+    { "name": "Clipboard (Bidirectional Text & Images)", "local": "integration.html" },
+    { "name": "Clock Sync & CMOS Writeback", "local": "integration.html" },
+    { "name": "Crash Reports & Log Collection", "local": "cli.html" },
+    { "name": "Ctrl+Alt+G (FPS Mouse Lock Toggle)", "local": "hotkeys.html" },
+    { "name": ".deb Package Installer", "local": "portal.html" },
+    { "name": "Direct3D 5/6/7/8/9 (VirGL)", "local": "graphics.html" },
+    { "name": "DirectSound Ring-0 HAL", "local": "audio.html" },
+    { "name": "Drag and Drop (Win98 <-> Linux)", "local": "integration.html" },
+    { "name": "Drives & Media Control Panel", "local": "media.html" },
+    { "name": "File Associations (HKCR / PORTALOP.EXE)", "local": "integration.html" },
+    { "name": "Floppy Disk Images (A:)", "local": "media.html" },
+    { "name": "FPS Mouse Lock (Ctrl+Alt+G)", "local": "hotkeys.html" },
+    { "name": "Fullscreen Games & Toast Suppression", "local": "graphics.html" },
+    { "name": "Glide 2.x / 3.x Hardware Acceleration", "local": "graphics.html" },
+    { "name": "Global Hotkeys Reference", "local": "hotkeys.html" },
+    { "name": "Golden Master Restore", "local": "bios.html" },
+    { "name": "GPU Auto-Detection (HOSTGPU.EXE)", "local": "graphics.html" },
+    { "name": "Hardware Cursor (vmmous9)", "local": "graphics.html" },
+    { "name": "Host Drives (M:-Z: Opt-In Mounting)", "local": "media.html" },
+    { "name": "Host File Commander (HOSTCMD.EXE)", "local": "integration.html" },
+    { "name": "Host System Monitor", "local": "integration.html" },
+    { "name": "Hotkeys & Keyboard Shortcuts", "local": "hotkeys.html" },
+    { "name": "ISO Mounting (Double-Click .iso)", "local": "media.html" },
+    { "name": "L: Drive (VirtIO-9P Linux Home)", "local": "integration.html" },
+    { "name": "Linux Apps Start Menu Sync", "local": "portal.html" },
+    { "name": "Linux Terminal (PORTTERM.EXE)", "local": "portal.html" },
+    { "name": "Media Keys (Volume, Mute, Play/Pause, Next/Prev)", "local": "hotkeys.html" },
+    { "name": "Microphone Input (WaveIn / SNDREC32)", "local": "audio.html" },
+    { "name": "MPRIS Media Player Control", "local": "hotkeys.html" },
+    { "name": "Network & Wi-Fi Tray Manager", "local": "integration.html" },
+    { "name": "Notifications (Linux Toasts in Win98)", "local": "integration.html" },
+    { "name": "OpenGL ICD (VirGL)", "local": "graphics.html" },
+    { "name": "PipeWire Audio & Volume Control", "local": "audio.html" },
+    { "name": "portal-open CLI Usage", "local": "cli.html" },
+    { "name": "Power Button (Graceful Shutdown)", "local": "hotkeys.html" },
+    { "name": "PrintScreen (Composited Screenshots)", "local": "hotkeys.html" },
+    { "name": "Screenshots (L:\\Pictures\\Screenshots)", "local": "hotkeys.html" },
+    { "name": "Shutdown & Restart Host", "local": "bios.html" },
+    { "name": "SNDREC32 (Sound Recorder / Mic)", "local": "audio.html" },
+    { "name": "SNDVOL32 (Volume Control / Mixer)", "local": "audio.html" },
+    { "name": "Stage-3 GPU DMA-BUF Compositor", "local": "portal.html" },
+    { "name": "System Tray Mirroring (SNI / TRAY98.EXE)", "local": "integration.html" },
+    { "name": "Terminal (Native Win98 Chrome)", "local": "portal.html" },
+    { "name": "Troubleshooting & Logs", "local": "cli.html" },
+    { "name": "Unicode Filename Aliasing (L:)", "local": "integration.html" },
+    { "name": "Updates & Rollback (win98-updater)", "local": "bios.html" },
+    { "name": "USB Device Passthrough", "local": "media.html" },
+    { "name": "Virtual Hard Disks (vioscsi9)", "local": "media.html" },
+    { "name": "WaveIn Microphone Recording", "local": "audio.html" },
+    { "name": "Wi-Fi & Ethernet Configuration", "local": "integration.html" },
+    { "name": "win98-ctl Command Reference", "local": "cli.html" }
+  ]
+}

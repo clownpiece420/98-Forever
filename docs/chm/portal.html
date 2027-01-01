@@ -1,0 +1,81 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Linux Portal Apps, .deb Installer &amp; Terminal</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Linux Portal Apps, .deb Installer &amp; Terminal</h1>
+  <div class="sub">Zero-copy Stage-3 GPU compositing, Start Menu sync, .deb setup wizard &amp; retro terminal</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Home</a> |
+  <a href="hotkeys.html">Global Hotkeys</a> |
+  <a href="integration.html">Host Integration</a> |
+  <b>Portal Apps</b> |
+  <a href="media.html">Drives &amp; Media</a> |
+  <a href="audio.html">Audio</a> |
+  <a href="graphics.html">Graphics &amp; 3D</a> |
+  <a href="bios.html">BIOS &amp; Backups</a>
+</div>
+
+<div class="content">
+  <h2>1. Stage-3 Zero-Copy GPU Compositing</h2>
+  <p>Modern Linux applications (Chromium, Firefox, Discord, Steam, VS Code, VLC, etc.) run on the
+  Debian 13 host under an embedded headless Wayland/Xwayland server and are composited directly on
+  your GPU into native Windows 98 SE windows (<code>C:\TOOLS\PORTAL98.EXE</code>):</p>
+  <ul>
+    <li><b>Zero Guest Pixel Copies:</b> Linux app frames stay in GPU VRAM via DMA-BUF and are
+    chroma-key masked against Windows 98's exact Z-order clip regions at full monitor refresh rate.</li>
+    <li><b>Automatic Stage-2 Fallback:</b> If GPU DMA-BUF compositing is unavailable, Portal windows
+    fall back transparently to shared-memory IVSHMEM blitting.</li>
+    <li><b>Up to 12 Simultaneous Windows:</b> Move, resize, minimize, maximize, overlap, and stack
+    Linux Portal windows freely alongside classic Win98 windows.</li>
+    <li><b>Native Chrome vs. CSD:</b> Apps can use classic Windows 98 titlebars and borders or
+    Client-Side Decorations (configurable in <a href="bios.html">CIRNO-9 BIOS</a>). Dropdown menus,
+    tooltips, and right-click popups render unclipped over the Win98 desktop.</li>
+  </ul>
+
+  <h2>2. Automatic Start Menu &amp; Desktop Sync</h2>
+  <p><code>portal-appsync</code> monitors installed Linux <code>.desktop</code> applications and
+  automatically creates crisp Windows 98 <code>.lnk</code> shortcuts and multi-size <code>.ico</code>
+  icons under <b>Start &rarr; Programs &rarr; Linux Apps</b>. You can trigger a manual refresh
+  anytime from the Host Tray menu (<b>Sync Linux Apps &amp; Icons</b>).</p>
+
+  <h2>3. Native Win98 <code>.deb</code> Package Installer</h2>
+  <p>Installing Linux software or upgrading 98-Forever itself works just like a classic Windows setup wizard:</p>
+  <ol>
+    <li>Download or copy any Debian <code>.deb</code> package onto <code>L:\</code> or <code>C:\</code>.</li>
+    <li>Double-click the <code>.deb</code> file in Windows 98 Explorer (or open it directly from your browser downloads).</li>
+    <li>A native Windows 98 Setup Wizard opens showing the package name, version, installed size,
+    description, Start Menu folder selector, and a <b>Create Desktop Shortcut</b> checkbox.</li>
+    <li>Click <b>Install</b> (or <b>Upgrade</b> / <b>Reinstall</b>) to run <code>apt-get</code> with live progress output.</li>
+  </ol>
+
+  <div class="tip">
+    <b>Appliance Upgrades:</b> When installing an updated <code>win98-virtio-appliance_*.deb</code>
+    release package, the wizard automatically presents a <b>Restart Host Now</b> button upon
+    completion to perform a clean Windows 98 shutdown + host reboot into the new build.
+  </div>
+
+  <h2>4. Native Win98-Chrome Linux Terminal</h2>
+  <p>Opening <b>Linux Terminal</b> launches a real Debian 13 bash shell wrapped inside authentic
+  Windows 98 SE window chrome with:</p>
+  <ul>
+    <li>Classic Win98 menu bar (Edit, View, Presets, Settings) with instant retro color schemes and font sizing.</li>
+    <li>Native Win98 vertical scrollbar and full terminal mouse support (clicking, scrolling, selection, TUI apps).</li>
+    <li>Pointer-accurate right-click context menu (Copy, Paste, Select All, Clear).</li>
+  </ul>
+
+  <div class="footer">
+    <a href="integration.html">&larr; Host Integration</a> |
+    Next: <a href="media.html">Drives, ISOs &amp; Removable Media &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

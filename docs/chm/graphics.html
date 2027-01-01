@@ -1,0 +1,83 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Graphics, 3D Acceleration &amp; Gaming</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Graphics, 3D Acceleration &amp; Gaming</h1>
+  <div class="sub">VirtIO-GPU 1.0, VirGL Direct3D 5&ndash;9, OpenGL ICD, 3dfx Glide &amp; hardware cursor</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Home</a> |
+  <a href="hotkeys.html">Global Hotkeys</a> |
+  <a href="integration.html">Host Integration</a> |
+  <a href="portal.html">Portal Apps</a> |
+  <a href="media.html">Drives &amp; Media</a> |
+  <a href="audio.html">Audio</a> |
+  <b>Graphics &amp; 3D</b> |
+  <a href="bios.html">BIOS &amp; Backups</a>
+</div>
+
+<div class="content">
+  <h2>1. VirtIO-GPU 1.0 &amp; Automatic Monitor Sync</h2>
+  <ul>
+    <li><b>Native 2D + VirGL 3D Display Driver:</b> <code>VIOGPU9.VXD</code>, <code>VIOGPU9.DRV</code>,
+    and <code>VIOGPUDD.DLL</code> deliver an async shared-IRQ 2D pipeline and full 32-bit desktop
+    modes up to 3840&times;2160 (4K) with live resolution switching without rebooting.</li>
+    <li><b>Host GPU &amp; Mode Sync (<code>HOSTGPU.EXE</code>):</b> Automatically detects your
+    physical GPU (NVIDIA, AMD, or Intel) and native monitor resolution/refresh rate, updating
+    Windows 98 Display Properties automatically even if you swap graphics cards.</li>
+    <li><b>Zero-Lag Hardware Cursor (<code>VMMOUS9.VXD</code>):</b> Eliminates software cursor
+    trails and keeps mouse movement locked to physical monitor refresh rate.</li>
+  </ul>
+
+  <h2>2. Hardware 3D APIs Accelerated Over VirGL</h2>
+  <table class="grid">
+    <tr>
+      <th width="26%">3D API</th>
+      <th>Driver &amp; Coverage</th>
+    </tr>
+    <tr>
+      <td><b>Direct3D 5 / 6 / 7 / 8 / 9</b></td>
+      <td><code>VIOGPUDD.DLL</code> native DirectDraw/Direct3D HAL with hardware T&amp;L,
+      multitexturing, fog, stencil, Vertex/Pixel Shader 1.x&ndash;3.0 TGSI compilation, and
+      render-to-texture.</td>
+    </tr>
+    <tr class="alt">
+      <td><b>OpenGL ICD</b></td>
+      <td>Native Win98 OpenGL Installable Client Driver routed through VirGL for classic GL titles
+      (Quake III Arena, Half-Life, Unreal, etc.).</td>
+    </tr>
+    <tr>
+      <td><b>3dfx Glide 2.x &amp; 3.x</b></td>
+      <td>Native <code>GLIDE2X.DLL</code> and <code>GLIDE3X.DLL</code> translating Glide directly
+      to VirGL hardware calls with zero software emulation overhead.</td>
+    </tr>
+  </table>
+
+  <h2>3. Gaming Tips</h2>
+  <ul>
+    <li><b>Locked Pointer Escape:</b> If a 3D game captures the mouse (or fails to release it when
+    switching away), press <span class="key">Ctrl</span>+<span class="key">Alt</span>+<span class="key">G</span>
+    at any time to toggle pointer lock.</li>
+    <li><b>Fullscreen Mode &amp; Toasts:</b> Exclusive fullscreen 3D games automatically suppress
+    media/screenshot popup toasts so nothing flickers or interrupts gameplay.</li>
+    <li><b>Fresh Driver Install Order:</b> When performing a fresh Windows 98 SE setup, install the
+    <b>VirtIO-GPU video driver first</b> for an immediate clarity and responsiveness boost while
+    installing the remaining drivers (if Network setup asks for the Windows 98 CD, point it back
+    to <code>C:\DRIVERS</code>).</li>
+  </ul>
+
+  <div class="footer">
+    <a href="audio.html">&larr; Audio &amp; Mic</a> |
+    Next: <a href="bios.html">CIRNO-9 BIOS, Backups &amp; Recovery &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

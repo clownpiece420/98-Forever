@@ -1,0 +1,79 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>CIRNO-9 BIOS, Backups &amp; Recovery</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>CIRNO-9 BIOS, Backups &amp; System Recovery</h1>
+  <div class="sub">Hardware setup utility, F9 QCOW2 snapshots, Golden Master restore &amp; host updates</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Home</a> |
+  <a href="hotkeys.html">Global Hotkeys</a> |
+  <a href="integration.html">Host Integration</a> |
+  <a href="portal.html">Portal Apps</a> |
+  <a href="media.html">Drives &amp; Media</a> |
+  <a href="audio.html">Audio</a> |
+  <a href="graphics.html">Graphics &amp; 3D</a> |
+  <b>BIOS &amp; Backups</b>
+</div>
+
+<div class="content">
+  <h2>1. Entering CIRNO-9 BIOS Setup</h2>
+  <p>During boot, 98-Forever displays a classic BIOS POST screen with a <b>5-second</b> window
+  (configurable). Press <span class="key">Delete</span> or <span class="key">F2</span> to enter
+  <b>CIRNO-9 BIOS Setup</b>:</p>
+  <ul>
+    <li><b>Standard &amp; Advanced Hardware:</b> Adjust guest RAM (up to 3,072 MB with
+    <code>patcher9x</code>), CPU topology, VirGL / GPU toggles, Stage-3 Client-Side Decorations
+    mode (<i>Auto</i>, <i>Force Win98 Frame</i>, or <i>Force CSD</i>), and boot order / ISO picker.</li>
+    <li><b>Save &amp; Boot:</b> Press <span class="key">F10</span> to write settings to CMOS config
+    and boot straight into Windows 98 SE.</li>
+    <li><b>Log Viewer &amp; Network Screen:</b> Inspect live host IP / SSH address and QEMU/compositor
+    boot logs directly inside BIOS before Win98 starts.</li>
+  </ul>
+
+  <h2>2. Baka-Proof Backup Manager (<span class="key">F9</span> Quick Snapshot)</h2>
+  <p>Windows 98 SE can be fragile when experimenting with vintage drivers or registry tweaks.
+  CIRNO-9 BIOS includes an instant QCOW2 snapshot manager:</p>
+  <ul>
+    <li>Press <span class="key">F9</span> from the BIOS Main Menu for a <b>1-second Quick Snapshot</b>
+    of your entire <code>C:\</code> disk.</li>
+    <li>Open <b>Backup &amp; Restore</b> in BIOS to list snapshots, roll back to any saved state
+    instantly, delete old snapshots, or restore your clean <b>Golden Master</b> image.</li>
+  </ul>
+
+  <h2>3. Host Appliance Updates &amp; Automatic Rollback</h2>
+  <p>Right-click the Host System Monitor tray icon and choose <b>Check for 98-Forever Updates...</b>
+  (or install a downloaded <code>.deb</code> directly inside Windows 98 SE):</p>
+  <ul>
+    <li>Checks GitHub Releases for new builds, downloads &amp; verifies SHA-256 checksums, creates a
+    pre-update snapshot automatically, installs the host package, and syncs updated Windows 98
+    VirtIO drivers &amp; tools into <code>C:\</code> automatically.</li>
+    <li>If an update ever causes trouble, you can roll back cleanly via CIRNO-9 BIOS or
+    <code>win98-ctl</code> over SSH.</li>
+  </ul>
+
+  <h2>4. Clean Shutdown &amp; Restart</h2>
+  <ul>
+    <li><b>Start &rarr; Shut Down &rarr; Shut down</b> cleanly powers off Windows 98 SE and then
+    powers off the physical PC.</li>
+    <li><b>Start &rarr; Shut Down &rarr; Restart</b> reboots Windows 98 SE (returning through the
+    CIRNO-9 BIOS POST splash so you can press <span class="key">Delete</span> anytime).</li>
+    <li>Pressing the <b>physical PC power button</b> also sends a graceful shutdown to Windows 98 SE
+    rather than cutting power.</li>
+  </ul>
+
+  <div class="footer">
+    <a href="graphics.html">&larr; Graphics &amp; 3D</a> |
+    Next: <a href="cli.html">Host CLI &amp; Troubleshooting &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

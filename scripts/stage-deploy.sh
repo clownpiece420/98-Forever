@@ -57,6 +57,11 @@ cp "${LAB_ROOT}/drivers/portal98/portal98.exe" \
    "${DEPLOY}/portal98/"
 cp "${LAB_ROOT}/drivers/portal98/virtio98.exe" "${DEPLOY}/VIRTIO98.EXE"
 
+if [[ -f "${LAB_ROOT}/scripts/build-chm.py" && -f "${LAB_ROOT}/docs/chm/manifest.json" ]]; then
+  python3 "${LAB_ROOT}/scripts/build-chm.py" "${LAB_ROOT}/docs/chm" "${DEPLOY}/portal98/98help.chm"
+  cp "${DEPLOY}/portal98/98help.chm" "${DEPLOY}/98HELP.CHM"
+fi
+
 # Also place a flat copy of all 6 INF driver sets directly at deploy/ root (C:\DRIVERS\)
 # so Windows 98 SE Device Manager ("Specify a location" does not recurse subdirectories!)
 # can install every single Pure-VirtIO driver from C:\DRIVERS without hunting subfolders!
@@ -87,6 +92,7 @@ cat > "${DEPLOY}/README.TXT" <<'EOF'
 Windows 98 SE Pure-VirtIO Open-Source Driver Pack
 =================================================
   VIRTIO98.EXE - Native Win98 Appliance Setup, Driver/Channel Verifier, Safe RAM Raiser & Portal Tester!
+  98HELP.CHM   - Native Windows 98 SE HTML Help User Manual (host integration & global hotkeys)
   vioscsi9\    - VirtIO-SCSI storage miniport (vioscsi9.mpd)
   vionet9\   - VirtIO-Net NDIS 4.0 NIC driver (vionet9.sys; if Win98 asks for the CD-ROM during install, point it back to C:\DRIVERS\ — or C:\WIN98\ for stock Win98 files)
   viogpu9\   - VirtIO-GPU 2D + Native DX1-DX9.0c, Glide 2.x/3.x & OpenGL 1.5 ICD VirGL 3D (viogpu9.vxd/.drv + viogpudd/glide2x/glide3x/viogpugl.dll) — TIP: install/update the video driver FIRST to greatly improve responsiveness during the remaining driver installs!
