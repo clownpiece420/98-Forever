@@ -1,18 +1,23 @@
 # 98-Forever
 
-Bare-metal Debian 13 appliance that boots directly into Windows 98 SE (`4.10.2222A`) under KVM/QEMU using custom VirtIO 1.0 guest drivers, VirGL hardware 3D (DirectX 1–9.0c, 3dfx Glide 2.x/3.x, OpenGL 1.5), and a DMA-BUF compositor (`win98-compositor`) that runs Linux applications inside Win98 windows without a Linux desktop environment.
+98-Forever is a bare-metal Linux appliance that boots straight into Windows 98 SE on modern PC hardware.
 
-| 3DMark2001 SE Nature (83,789 / 1,351 FPS, VirGL HAL) | Stage-3 Linux Portal inside Windows 98 SE |
+The project focuses on two goals:
+
+1. **Bring Windows 98 into modern virtualization.** Pre-NT Windows has long been stuck on slow legacy emulation (IDE, NE2000, Sound Blaster 16, basic VGA). 98-Forever aims to deliver the best possible pre-NT virtualization experience by replacing that stack with native VirtIO drivers, VirGL hardware 3D (DirectX 1–9.0c, 3dfx Glide 2.x/3.x, OpenGL 1.5), and modern KVM timing so Windows 98 runs fast and reliably on current hardware.
+2. **Unprecedented host integration.** Rather than trapping Windows 98 in an isolated VM window, Win98 serves as the desktop for the entire machine. Modern Linux applications (browsers, Steam/Proton, Discord, terminal) composite directly into Windows 98 windows without a Linux desktop environment, while files, clipboard, drag-and-drop, Start Menu apps, tray icons, audio, Wi-Fi, drives, and `.deb` packages are managed from inside Windows 98.
+
+| 3DMark2001 SE Nature (83,789 / 1,351 FPS) | Linux apps running inside Windows 98 SE |
 |---|---|
 | ![3DMark2001 SE Nature](docs/images/3dmark2001-nature-562fps.png) | ![Stage-3 GPU Portal](docs/images/win98-stage3-minecraft-gensokyo.png) |
 
-## Overview
+## What It Includes
 
-- **Guest drivers:** Open-source Ring-0 VirtIO 1.0 drivers for storage, networking, 2D/3D graphics, audio (playback, capture, DirectSound HAL), 9P host filesystem, and mouse. Compiled without a C runtime (Open Watcom 2.0 for VxD/Win16, MinGW `-nostdlib` for Win32). No IDE, NE2000, SB16, or VBE emulation is used after initial setup.
-- **Compositor (`win98-compositor`):** Single-client EGL/GLES3 X11 compositor hosting an embedded headless Wayland server (`zwp_linux_dmabuf_v1 v4`, `xwayland_shell_v1`, `wp_linux_drm_syncobj_v1`). Merges the Win98 scanout and up to 12 Linux surfaces on the GPU with two threads so monitor VSync never stalls QEMU. Uses a 1-fetch bypass for fullscreen Linux games, a dark phase-key mask for windowed apps, and `SYSRGN` clip-rects with premultiplied alpha for popups/toasts. Falls back to IVSHMEM (Stage-2) or TCP (Stage-1) on 2D-only GPUs.
-- **Host integration:** A 16 MB IVSHMEM region (`1AF4:1110`) and local control daemons handle live `C:\` FUSE mounting (`/mnt/win98/C`), `L:\` Linux home mounting, bidirectional text/image clipboard and drag-and-drop, Start Menu app sync, cross-OS `HKCR` file/URI routing, system tray mirroring (SNI/XEmbed + notifications), host-side file transfers (`HOSTCMD.EXE`), ISO/disk management (`98MEDIA.CPL`), native Win32 terminal chrome wrapping `libvte`, `.deb` package installation from Win98, and composited `PrintScreen` capture.
-- **VM & timing:** Replaces Win98's 8254 PIT `VTD`/`QueryPerformanceCounter` path with Ring-0 `RDTSC` calibrated against host Invariant TSC, exposes a live compositor VBlank counter (`VBL9`) for VSync pacing, uses MIT `patcher9x` for up to 3 GB guest RAM, enables 2 MB hugepages when available, and boots through `CIRNO-9` (early-boot TUI BIOS and QCOW2 snapshot manager).
-- **Documentation:** Ships two native Win98 HTML Help manuals in `C:\TOOLS\`: `98HELP.CHM` (user manual and hotkeys) and `98TECH.CHM` (architecture, driver, IVSHMEM, protocol, and compositor reference).
+- **Pure VirtIO guest drivers:** Custom open-source drivers for storage, networking, 2D/3D graphics, audio (playback, microphone capture, DirectSound HAL), shared folders, and mouse, with no legacy emulated devices after initial setup.
+- **GPU-composited Linux apps:** A dedicated host compositor merges the Windows 98 display with Linux Wayland/Xwayland surfaces directly on the GPU, with automatic fallback for 2D-only GPUs.
+- **Host desktop integration:** Live `C:\` and `L:\` shared filesystems, clipboard and drag-and-drop, Start Menu app sync, cross-OS file and URL routing, system tray mirroring, host-side file transfers (`HOSTCMD.EXE`), virtual drive and ISO management (`98MEDIA.CPL`), a native Win98-chrome terminal, and built-in `.deb` installation.
+- **VM tuning and recovery:** Invariant-TSC timer replacement, monitor-locked VSync, up to 3 GB RAM (`patcher9x`), 2 MB hugepages, and `CIRNO-9` early-boot setup with QCOW2 snapshots.
+- **Built-in Help manuals:** Ships two native Windows 98 HTML Help files (`C:\TOOLS\98HELP.CHM` user manual and `C:\TOOLS\98TECH.CHM` technical reference).
 
 ## Guest Drivers
 
