@@ -1,0 +1,163 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>16 MB IVSHMEM Layout (BAR2)</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>16 MB IVSHMEM Layout (BAR2)</h1>
+  <div class="sub">Zero-VMEXIT shared memory bus at PCI 00:09.0 (1AF4:1110)</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Overview</a> |
+  <a href="drivers_core.html">Core Drivers</a> |
+  <a href="drivers_gpu.html">GPU/3D</a> |
+  <a href="drivers_audio.html">Audio</a> |
+  <b>IVSHMEM</b> |
+  <a href="ipc_daemons.html">IPC/Daemons</a> |
+  <a href="vm_enhancements.html">VM/Timers</a> |
+  <a href="compositor.html">Compositor</a> |
+  <a href="terminal_chrome.html">Terminal</a>
+</div>
+
+<div class="content">
+  <h2>1. Mapping &amp; Ownership</h2>
+  <p>QEMU exposes a 16 MB <code>ivshmem-plain</code> device at PCI <code>00:09.0</code>
+  (<code>1AF4:1110</code>) backed on the host by <code>/dev/shm/win98-portal-shm</code>. On the
+  guest side, <code>viogpu9.vxd</code> discovers BAR2 at boot and maps its physical pages once into
+  global Ring-0 / <code>PR_SHARED</code> linear space. Ring-3 daemons (<code>portal98.exe</code>,
+  <code>vmmous9d.exe</code>, <code>virtio98.exe</code>) request the shared base address via
+  <code>DeviceIoControl(\\.\VIOGPU9, IOCTL_VIOGPU_MAP_PORTAL_SHM [0x30])</code>.
+  <code>viosnd9.vxd</code> maps the same BAR2 directly at Ring-0.</p>
+  <p>Because IVSHMEM maps directly to host RAM through EPT/NPT, reads and writes cross the guest/host
+  boundary in &lt;1 &micro;s with zero VMEXITs and zero TCP framing overhead.</p>
+
+  <h2>2. 16 MB Memory Map</h2>
+<pre>0x00000000 +--------------------------------------------------------------+
+           | Stage-2 Portal Root Header  (4 KB, magic 'P98S', v2)         |
+0x00001000 +--------------------------------------------------------------+
+           | Stage-2 Portal Video Slots  (15 MB = 3 slots x 5 MB stride)  |
+           |   Slot n = 0x00001000 + n * 0x00500000                       |
+           |     +0x0000: portal_shm_slot_t (4 KB header)                 |
+           |     +0x1000: BGRX8888 pixels   (max 5,238,784 B)             |
+0x00F01000 +--------------------------------------------------------------+
+           | Audio Mixer Sync            (4 KB, magic 'SND9', v1, 1060 B) |
+0x00F02000 +--------------------------------------------------------------+
+           | Stage-3 Live Rects &amp; Clips  (4 KB, magic 'S3RT', v2, 3136 B) |
+0x00F03000 +--------------------------------------------------------------+
+           | Raw Relative FPS Mouse      (4 KB, magic 'VMRM', v1, 32 B)   |
+0x00F04000 +--------------------------------------------------------------+
+           | Invariant-TSC Calibration   (+0x00, magic 'TSC9', v1, 32 B)  |
+           | Monitor VBlank Counter      (+0x20, magic 'VBL9', 16 B)      |
+0x00F05000 +--------------------------------------------------------------+
+           | Reserved / Zero-Filled      (1,004 KB)                       |
+0x01000000 +--------------------------------------------------------------+</pre>
+
+  <table class="grid">
+    <tr>
+      <th>Offset</th>
+      <th>Size</th>
+      <th>Magic / Ver</th>
+      <th>Writer &rarr; Reader</th>
+      <th>Purpose</th>
+    </tr>
+    <tr>
+      <td><code>0x00000000</code></td>
+      <td>4 KB</td>
+      <td><code>P98S</code> (v2)</td>
+      <td><code>portal-hostd</code> &rarr; <code>portal98.exe</code></td>
+      <td><code>portal_shm_root_t</code>: slot count (3), stride (<code>0x500000</code>), pixel offset (<code>0x1000</code>), host PID.</td>
+    </tr>
+    <tr class="alt">
+      <td><code>0x00001000</code></td>
+      <td>15 MB</td>
+      <td>&mdash;</td>
+      <td><code>portal-hostd</code> &rarr; <code>portal98.exe</code></td>
+      <td>Stage-2 zero-copy fallback video (3 &times; 5 MB). Holds up to ~1280&times;1020&times;32bpp BGRX; larger windows fall back to Stage-1 TCP RLE32.</td>
+    </tr>
+    <tr>
+      <td><code>0x00F01000</code></td>
+      <td>4 KB</td>
+      <td><code>SND9</code> (v1)</td>
+      <td>Bidirectional (split fields)</td>
+      <td><code>viosnd_shm_page_t</code> (1,060 B): host writes <code>host_seq</code>, up to 8 PipeWire sinks (108 B each), and <code>apps_vol_l/r/mute</code>; guest writes lock-free 8-slot SPSC <code>cmds[]</code> ring (<code>SET_MASTER=1</code>, <code>SET_DEFAULT=2</code>, <code>SET_APPS=3</code>).</td>
+    </tr>
+    <tr class="alt">
+      <td><code>0x00F02000</code></td>
+      <td>4 KB</td>
+      <td><code>S3RT</code> (v2)</td>
+      <td><code>portal98.exe</code> &rarr; <code>win98-compositor</code></td>
+      <td><code>stage3_shm_page_t</code> (3,136 B): 64 B header (<code>wa_seq</code> + <code>SPI_GETWORKAREA</code>) + 12 &times; 256 B cache-line-aligned slots for 0-frame drag lag and exact Win98 clip-rects.</td>
+    </tr>
+    <tr>
+      <td><code>0x00F03000</code></td>
+      <td>4 KB</td>
+      <td><code>VMRM</code> (v1)</td>
+      <td><code>win98-compositor</code> &rarr; <code>vmmous9d.exe</code></td>
+      <td><code>vmmous_rel_shm_t</code>: <code>rel_active</code>, <code>seq</code>, wrapping cumulative 32-bit <code>accum_dx</code> / <code>accum_dy</code> from XInput2 <code>XI_RawMotion</code>.</td>
+    </tr>
+    <tr class="alt">
+      <td><code>0x00F04000</code></td>
+      <td>4 KB</td>
+      <td><code>TSC9</code> / <code>VBL9</code></td>
+      <td>Host / Compositor &rarr; <code>viogpu9.vxd</code> &amp; 3D DLLs</td>
+      <td><code>viotime_shm_t</code>: Invariant-TSC fixed-point <code>(mult, shift)</code> for 1,193,180 Hz QPC at <code>+0x00</code>; live physical monitor VBlank counter (<code>vblank_seq</code>, <code>vblank_period_us</code>) at <code>+0x20</code>.</td>
+    </tr>
+  </table>
+
+  <h2>3. S3RT v2 Concurrency &amp; Slot Protocol</h2>
+  <p>The Stage-3 live rect page (<code>stage3_shm_page_t</code>) enforces strict single-writer
+  ownership: only Win98 <code>portal98.exe</code> writes slots, and <code>win98-compositor</code>
+  reads them lock-free on every present pass.</p>
+  <ul>
+    <li><b>Cache-Line Alignment:</b> Header is 64 B; each of the 12 <code>stage3_shm_slot_t</code>
+    records is 256 B (4 cache lines: 64 B metadata + 192 B for 24 &times; 8 B
+    <code>stage3_clip_rect_t</code> entries). Slots never share a cache line.</li>
+    <li><b>Seqlock (<code>seq</code>):</b> Before mutating a slot, <code>portal98.exe</code>
+    increments <code>seq</code> to odd with a release barrier, writes geometry/flags/clips, and
+    increments <code>seq</code> to even. The compositor reads <code>seq</code>, copies the record,
+    and re-reads <code>seq</code>; an odd or mismatched value retries (bounded) or falls back to
+    the last consistent snapshot. Workarea updates use an independent <code>wa_seq</code> seqlock.</li>
+    <li><b>Monotonic <code>epoch</code>:</b> Assigned by the compositor in <code>S3CMD_BIND_SURFACE</code>
+    and echoed into the slot by <code>portal98.exe</code>. If a slot index is recycled after a fast
+    window close/reopen, stale guest writes carrying an old <code>epoch</code> are ignored.</li>
+    <li><b>Slot Flags (<code>flags</code>):</b>
+      <code>S3SHM_DIRECT_INPUT_OK</code> (<code>0x01</code>),
+      <code>S3SHM_CSD_MODE</code> (<code>0x02</code>),
+      <code>S3SHM_FULLSCREEN</code> (<code>0x04</code>),
+      <code>S3SHM_MAXIMIZED</code> (<code>0x08</code>),
+      <code>S3SHM_CLIP_VALID</code> (<code>0x10</code>),
+      <code>S3SHM_FULLY_OCCLUDED</code> (<code>0x20</code>),
+      <code>S3SHM_DRAGGING</code> (<code>0x40</code>),
+      <code>S3SHM_TOPMOST</code> (<code>0x80</code>).
+    </li>
+    <li><b>Clip Overflow:</b> When a portal window's visible GDI <code>SYSRGN</code> decomposes into
+    more than 24 rectangles, <code>clip_overflow=1</code> and <code>S3SHM_CLIP_VALID</code> is left
+    unset, instructing the compositor to switch that slot cleanly to Mode 0 phase-key masking.</li>
+  </ul>
+
+  <h2>4. Relative Mouse (<code>VMRM</code>) &amp; Audio (<code>SND9</code>) Sync</h2>
+  <ul>
+    <li><b><code>VMRM</code>:</b> When FPS mouse lock is engaged (<code>Ctrl+Alt+G</code> or
+    <code>S3CMD_MOUSE_LOCK</code>), the compositor adds unclamped <code>XI_RawMotion</code> deltas
+    into wrapping <code>int32_t accum_dx/accum_dy</code> and bumps <code>seq</code>.
+    <code>vmmous9d.exe</code> polls <code>accum_* - last_*</code> and injects relative movement
+    directly into <code>vmmous9.vxd</code>, bypassing Win98 screen-edge clamping.</li>
+    <li><b><code>SND9</code>:</b> Pre-initialized by <code>win98-audio-sync</code> before QEMU
+    starts. Host updates sink tables and increments <code>host_seq</code>; guest writes commands to
+    an 8-slot SPSC ring indexed by <code>cmd_prod</code> (guest-only) and <code>cmd_cons</code>
+    (host-only) so neither side ever requires an atomic RMW across EPT.</li>
+  </ul>
+
+  <div class="footer">
+    <a href="drivers_audio.html">&larr; Audio Stack</a> |
+    Next: <a href="ipc_daemons.html">TCP Daemons, FUSE, Tray &amp; Routing &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

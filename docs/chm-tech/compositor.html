@@ -1,0 +1,137 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Stage-3 Zero-Copy Compositor</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Stage-3 Zero-Copy Compositor</h1>
+  <div class="sub">win98-compositor: 2-thread EGL/GLES3 DMA-BUF architecture, Wayland server, syncobj &amp; dual-mode occlusion</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Overview</a> |
+  <a href="drivers_core.html">Core Drivers</a> |
+  <a href="drivers_gpu.html">GPU/3D</a> |
+  <a href="drivers_audio.html">Audio</a> |
+  <a href="ivshmem.html">IVSHMEM</a> |
+  <a href="ipc_daemons.html">IPC/Daemons</a> |
+  <a href="vm_enhancements.html">VM/Timers</a> |
+  <b>Compositor</b> |
+  <a href="terminal_chrome.html">Terminal</a>
+</div>
+
+<div class="content">
+  <h2>1. Two-Thread Zero-Stall Architecture</h2>
+  <p><code>win98-compositor</code> replaces QEMU's default GTK/SDL window with a custom C
+  EGL/GLES3 compositor that merges the Windows 98 VirtIO-GPU scanout and up to 12 native Linux
+  Wayland/Xwayland DMA-BUF surfaces in a single GPU pass with zero CPU pixel copies. To prevent
+  monitor VSync waits from blocking QEMU or input delivery, work is split strictly across two
+  threads:</p>
+<pre>+-------------------------------------------------------------------------+
+| MAIN THREAD (GLib MainLoop - NEVER blocks on VSync)                     |
+|  - QEMU D-Bus display client (-display dbus,gl=on): replies &lt;50 us      |
+|  - Embedded Wayland server (12 slots, zwp_linux_dmabuf_v1 v4, syncobj)  |
+|  - X11/XI2 keyboard, pointer, XI_RawMotion -&gt; VMRM, global hotkeys      |
+|  - SOCK_SEQPACKET control server (/run/win98-appliance/compositor-ctrl) |
++-----------------------------------+-------------------------------------+
+           | latest DMA-BUF fds +   |   ^ eventfd post-swap wake:
+           | syncobj + dirty flag   v   |   wl_buffer.release + frame cb
++-------------------------------------------------------------------------+
+| RENDER THREAD (Exclusive EGL/GLES3 context, eglSwapInterval(1))         |
+|  - Imports Win98 + Stage-3 DMA-BUFs -&gt; EGLImage -&gt; GL_TEXTURE_2D        |
+|  - Waits on explicit syncobj acquire fences (wl_syncobj_merger)         |
+|  - Reads S3RT IVSHMEM seqlocks -&gt; selects Mode 0 / Mode 1 / FS bypass   |
+|  - Composites at monitor VSync; skips idle swaps; increments VBL9       |
++-------------------------------------------------------------------------+</pre>
+  <ul>
+    <li><b>QEMU Non-Blocking Handshake:</b> QEMU's <code>dbus</code> display calls
+    <code>graphic_hw_gl_block()</code> while waiting for <code>ScanoutDMABUF</code> /
+    <code>ScanoutDMABUF2</code> / <code>UpdateDMABUF</code> replies. The Main Thread hands the
+    DMA-BUF fd to the Render Thread and replies in &lt;50 &micro;s, so Win98 2D/3D never stalls on
+    display swap latency.</li>
+    <li><b>Explicit Sync &amp; Buffer Lifecycle (<code>wl_syncobj_merger.c</code>):</b> Supports
+    <code>wp_linux_drm_syncobj_manager_v1</code> so Vulkan/GLX/Mesa/NVIDIA Wayland clients pass
+    DRM syncobj acquire/release timelines. After <code>eglSwapBuffers()</code>, the Render Thread
+    signals an <code>eventfd</code>; the Main Thread then fires <code>wl_buffer.release</code>,
+    signals the release fence, and dispatches VSync-locked <code>wl_surface.frame</code> callbacks.
+    Clients cannot overwrite a buffer still being scanned out, eliminating partial-frame flicker.</li>
+    <li><b>Embedded Wayland Globals:</b> <code>wl_compositor</code>, <code>wl_shm</code>,
+    <code>wl_output</code>, <code>wl_seat</code>, <code>xdg_wm_base</code>,
+    <code>zwp_linux_dmabuf_v1</code> (v4 with format/modifier tranches),
+    <code>xwayland_shell_v1</code>, <code>wp_linux_drm_syncobj_manager_v1</code>,
+    <code>wp_viewporter</code>, <code>wp_tearing_control_v1</code>,
+    <code>zwp_relative_pointer_v1</code>, and <code>zwp_pointer_constraints_v1</code>.</li>
+  </ul>
+
+  <h2>2. Dual-Mode Win98 Occlusion &amp; Blending</h2>
+  <p>Win98 owns window management, taskbar layering, and menus; Linux owns pixel rendering inside
+  each Portal window's client rect. The compositor picks the optimal shader path per slot on every
+  frame using the live <code>S3RT</code> IVSHMEM snapshot:</p>
+  <table class="grid">
+    <tr>
+      <th>Mode</th>
+      <th>When Selected</th>
+      <th>Mechanism</th>
+    </tr>
+    <tr>
+      <td><b>Mode 0</b><br>(Phase-Key Chroma)</td>
+      <td>Standard windowed portals, active drags (<code>S3SHM_DRAGGING</code>), tombstones, or <code>clip_overflow</code> (&gt;24 rects)</td>
+      <td><code>portal98.exe</code> paints its client area with a unique low-luminance 128&times;128 dark phase-key pattern encoding slot identity (<code>RGB(1, 2, 3+slot)</code>). Fragment shader uses exact <code>texelFetch()</code> against the Win98 scanout to reveal Linux pixels only where unoccluded by Win98 windows, with key-excluded edge bilinear filtering. Dragging/resizing pads the clip bounds (+64 px) so fast drags never clip.</td>
+    </tr>
+    <tr class="alt">
+      <td><b>Mode 1</b><br>(<code>SYSRGN</code> Clip-Rects)</td>
+      <td>Popups, dropdowns, floating toolbars, or translucent surfaces with <code>S3SHM_CLIP_VALID</code> &amp; <code>clip_overflow == 0</code></td>
+      <td>Renders premultiplied <code>ARGB8888</code> Wayland buffers directly over Win98 using up to 24 exact screen-space visible rectangles exported by Win98 GDI into <code>S3RT</code>. Supports true per-pixel alpha shadows and rounded menus without chroma fringe.</td>
+    </tr>
+    <tr>
+      <td><b>1-Fetch FS Bypass</b><br>(<code>prog_fs</code>)</td>
+      <td><code>S3SHM_FULLSCREEN | S3SHM_DIRECT_INPUT_OK</code>, unoccluded, not dragging</td>
+      <td>Skips sampling the Win98 scanout completely and presents the fullscreen Linux game surface in a single texture fetch. Instantly drops back to Mode 0 if a Win98 dialog, taskbar, or toast appears on top.</td>
+    </tr>
+  </table>
+  <p>Slots marked <code>S3SHM_FULLY_OCCLUDED</code> throttle Wayland frame callbacks to 1 Hz so
+  minimized or buried Linux browsers stop burning GPU cycles.</p>
+
+  <h2>3. Transport Fallback Hierarchy</h2>
+  <ol>
+    <li><b>Stage 3 (Default):</b> GPU DMA-BUF zero-copy direct from Xwayland/Wayland into
+    <code>win98-compositor</code>.</li>
+    <li><b>Stage 2 (Automatic Fallback):</b> When Stage-3 is disabled or unavailable,
+    <code>portal-hostd</code> writes BGRX8888 pixels into the 3 &times; 5 MB IVSHMEM slots
+    (<code>+0x00001000</code>) and <code>portal98.exe</code> blits via <code>StretchDIBits</code>.</li>
+    <li><b>Stage 1 (Legacy Fallback):</b> If a Stage-2 window exceeds 5 MB or IVSHMEM is unmapped,
+    dirty rects stream over TCP <code>:9898</code> using RLE32 compression.</li>
+  </ol>
+
+  <h2>4. Direct Input Routing, Hotkeys &amp; Cursors</h2>
+  <ul>
+    <li><b>Zero-Hop Direct Input:</b> When the active foreground Portal slot publishes
+    <code>S3SHM_DIRECT_INPUT_OK</code> (not dragging, no Win98 modal/menu open, pointer inside
+    client area excluding 5 px CSD resize border), <code>win98-compositor</code> routes keyboard
+    and mouse events straight to the Wayland/Xwayland client over <code>S3EVT_KEY</code> /
+    <code>S3EVT_ABS_MOUSE</code> / <code>S3EVT_EXT_MOUSE</code> / <code>S3EVT_REL_MOUSE</code>,
+    eliminating the round-trip through QEMU and Win98's message queue.</li>
+    <li><b>Reserved Win98 Chords:</b> <code>Ctrl+Alt+Del</code>, <code>Alt+Tab</code>,
+    <code>Alt+Esc</code>, <code>Alt+F4</code>, <code>Alt+Space</code>, and <code>Super/Win</code>
+    always route to QEMU so Win98 window switching and task management never get trapped by a Linux
+    app. Global compositor keys (<code>Ctrl+Alt+G</code> FPS mouse lock, <code>PrintScreen</code>,
+    <code>XF86Audio*</code>) are intercepted and tracked in <code>suppressed_rel_keys[256]</code>
+    so key-up events never leak into the guest.</li>
+    <li><b>Cursor Cache (<code>wl_seat_cursor_cache.c</code>):</b> Caches both Wayland client
+    cursor surfaces and 12 native Win98 standard cursor bitmaps uploaded at startup via
+    <code>S3CMD_SET_WIN98_CURSOR</code> (<code>SCM_RIGHTS</code> memfd), rendering a single
+    tear-free hardware cursor across both OSes.</li>
+  </ul>
+
+  <div class="footer">
+    <a href="vm_enhancements.html">&larr; VM &amp; Kernel Enhancements</a> |
+    Next: <a href="terminal_chrome.html">Native Win32 Terminal Chrome &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

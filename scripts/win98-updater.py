@@ -66,6 +66,7 @@ GUEST_BINARY_MAP: List[Tuple[Tuple[str, ...], str, str, str]] = [
     (("portal98/98media.cpl", "98media.cpl"),          "WINDOWS/SYSTEM/98MEDIA.CPL",           r"C:\WINDOWS\SYSTEM\98MEDIA.CPL",           "98MEDIA.CPL"),
     (("portal98/hostcmd.exe", "hostcmd.exe"),          "TOOLS/HOSTCMD.EXE",                    r"C:\TOOLS\HOSTCMD.EXE",                    "HOSTCMD.EXE"),
     (("portal98/98help.chm", "98HELP.CHM"),            "TOOLS/98HELP.CHM",                     r"C:\TOOLS\98HELP.CHM",                     "98HELP.CHM"),
+    (("portal98/98tech.chm", "98TECH.CHM"),            "TOOLS/98TECH.CHM",                     r"C:\TOOLS\98TECH.CHM",                     "98TECH.CHM"),
     (("portal98/portal98.exe", "portal98.exe"),        "TOOLS/PORTAL98.EXE",                   r"C:\TOOLS\PORTAL98.EXE",                   "PORTAL98.EXE"),
     (("portal98/portal_open.exe", "portal_open.exe"),  "TOOLS/PORTALOP.EXE",                   r"C:\TOOLS\PORTALOP.EXE",                   "PORTALOP.EXE"),
     (("portal98/win98bridge.exe", "win98bridge.exe"),  "TOOLS/WIN98BRG.EXE",                   r"C:\TOOLS\WIN98BRG.EXE",                   "WIN98BRG.EXE"),

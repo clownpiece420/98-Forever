@@ -1,0 +1,240 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Architecture Overview &amp; Bus/IPC Map</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>98-Forever Technical Reference</h1>
+  <div class="sub">System Architecture, PCI Bus 0 Layout, VxD Registry &amp; Host/Guest IPC Map</div>
+</div>
+
+<div class="navbar">
+  <b>Overview</b> |
+  <a href="drivers_core.html">Core Drivers</a> |
+  <a href="drivers_gpu.html">GPU/3D</a> |
+  <a href="drivers_audio.html">Audio</a> |
+  <a href="ivshmem.html">IVSHMEM</a> |
+  <a href="ipc_daemons.html">IPC/Daemons</a> |
+  <a href="vm_enhancements.html">VM/Timers</a> |
+  <a href="compositor.html">Compositor</a> |
+  <a href="terminal_chrome.html">Terminal</a>
+</div>
+
+<div class="content">
+  <p>98-Forever runs Windows 98 SE inside QEMU 10 (<code>pc</code> i440fx, KVM, <code>acpi=off</code>)
+  on a Debian 13 micro-host. Every guest device uses a native VirtIO driver (zero IDE, NE2000, SB16,
+  AC97, or WDMSTUB). All Win98 binaries compile zero-CRT (Open Watcom 2.0 for VxD/Win16, MinGW i686
+  <code>-nostdlib</code> for Win32).</p>
+
+  <h2>System Block Diagram</h2>
+<pre>
++------------------------------ Debian 13 Host ------------------------------+
+| win98-compositor (X11/EGL/GLES3 Render Thread + Headless Wayland Server)   |
+|   ^  DMA-BUF scanout (D-Bus)        ^  SCM_RIGHTS Wayland / Xwayland       |
+|   |                                 |                                      |
+| QEMU (i440fx + KVM)        portal-hostd (:9898)   portal-trayd (:9900)     |
+|  - virtio-vga-gl (0:2)     win98-fuse   (:9899)   portal-filecmd (:9901)   |
+|  - virtio-scsi   (0:4)     win98-audio-sync       portal-appsync           |
+|  - virtio-net    (0:5)     portal-term (VTE)      portal-open / openuri    |
+|  - virtio-sound  (0:8)                  \              /                   |
+|  - ivshmem 16MB  (0:9) &lt;========== shared RAM + localhost TCP ============&gt;|
+|  - virtio-9p     (0:a)                                                     |
++------------------------------------+---------------------------------------+
+                                     | PCI Bus 0 / SLiRP 10.0.2.2
++----------------------------- Windows 98 SE --------------------------------+
+| Ring-0: vioscsi9.mpd | vionet9.sys | viogpu9.vxd | viosnd9.vxd             |
+|         viofs9.vxd   | vmmous9.vxd | viotime VTD hooks                     |
+| Ring-3: viogpu9.drv / viogpudd.dll / viogpugl.dll / glide2x/3x.dll         |
+|         viosnd9.drv  | portal98.exe | win98brg.exe | tray98.exe            |
+|         hostcmd.exe  | portalop.exe | hostgpu.exe  | vmmous9d.exe          |
++----------------------------------------------------------------------------+
+</pre>
+
+  <h2>PCI Bus 0 Pinned Layout</h2>
+  <p>Slot numbers are pinned in <code>win98-session</code> to keep Win98 PnP hardware keys stable across boots.</p>
+  <table class="grid">
+    <tr>
+      <th>Slot</th>
+      <th>QEMU Device</th>
+      <th>PCI ID</th>
+      <th>Transport</th>
+      <th>Guest Driver</th>
+    </tr>
+    <tr>
+      <td><code>00:02.0</code></td>
+      <td><code>virtio-vga-gl</code> / <code>virtio-vga</code></td>
+      <td><code>1AF4:1050</code></td>
+      <td>VirtIO 1.0 Modern MMIO</td>
+      <td><code>viogpu9.vxd</code> + <code>viogpu9.drv</code></td>
+    </tr>
+    <tr class="alt">
+      <td><code>00:04.0</code></td>
+      <td><code>virtio-scsi-pci</code></td>
+      <td><code>1AF4:1004</code></td>
+      <td>VirtIO 0.9.5 Legacy I/O</td>
+      <td><code>vioscsi9.mpd</code></td>
+    </tr>
+    <tr>
+      <td><code>00:05.0</code></td>
+      <td><code>virtio-net-pci</code></td>
+      <td><code>1AF4:1000</code></td>
+      <td>VirtIO 0.9.5 Legacy I/O</td>
+      <td><code>vionet9.sys</code></td>
+    </tr>
+    <tr class="alt">
+      <td><code>00:06.0</code></td>
+      <td><code>usb-ehci</code></td>
+      <td><code>8086:24CD</code></td>
+      <td>PCI MMIO</td>
+      <td>Win98 USB 2.0 stack (NUSB)</td>
+    </tr>
+    <tr>
+      <td><code>00:07.0</code></td>
+      <td><code>piix3-usb-uhci</code></td>
+      <td><code>8086:7020</code></td>
+      <td>PCI I/O</td>
+      <td>Win98 UHCI stack</td>
+    </tr>
+    <tr class="alt">
+      <td><code>00:08.0</code></td>
+      <td><code>virtio-sound-pci</code></td>
+      <td><code>1AF4:1059</code></td>
+      <td>VirtIO 1.2 Modern MMIO</td>
+      <td><code>viosnd9.vxd</code> + <code>viosnd9.drv</code></td>
+    </tr>
+    <tr>
+      <td><code>00:09.0</code></td>
+      <td><code>ivshmem-plain</code> (16 MB)</td>
+      <td><code>1AF4:1110</code></td>
+      <td>BAR2 Shared RAM</td>
+      <td>Mapped via <code>viogpu9</code> IOCTL <code>0x30</code></td>
+    </tr>
+    <tr class="alt">
+      <td><code>00:0a.0</code></td>
+      <td><code>virtio-9p-pci</code> (<code>linuxhost</code>)</td>
+      <td><code>1AF4:1009</code></td>
+      <td>VirtIO 1.0 Modern MMIO</td>
+      <td><code>viofs9.vxd</code></td>
+    </tr>
+  </table>
+
+  <h2>Ring-0 VxD Device IDs &amp; Load Order</h2>
+  <table class="grid">
+    <tr>
+      <th>VxD</th>
+      <th>DDB Name</th>
+      <th>Device ID</th>
+      <th>Init Order</th>
+      <th>Ring-3 Interface</th>
+    </tr>
+    <tr>
+      <td><code>viogpu9.vxd</code></td>
+      <td><code>VIOGPU9</code></td>
+      <td><code>0x4756</code> (<code>'VG'</code>)</td>
+      <td><code>0x28000000</code> (after VDD)</td>
+      <td><code>\\.\VIOGPU9</code> DIOC + PM API <code>INT 2Fh/1684h</code></td>
+    </tr>
+    <tr class="alt">
+      <td><code>viosnd9.vxd</code></td>
+      <td><code>VIOSND9</code></td>
+      <td><code>0x5356</code> (<code>'VS'</code>)</td>
+      <td><code>0x29000000</code> (after viogpu9)</td>
+      <td>PM API <code>INT 2Fh/1684h</code> + <code>DSOUND.VXD</code> HAL</td>
+    </tr>
+    <tr>
+      <td><code>vmmous9.vxd</code></td>
+      <td><code>VMMOUS9</code></td>
+      <td><code>0x0000</code> (dynamic)</td>
+      <td><code>0x80000000</code> (after VMOUSE)</td>
+      <td><code>\\.\VMMOUS9</code> DIOC (<code>vmmous9d.exe</code>)</td>
+    </tr>
+    <tr class="alt">
+      <td><code>viofs9.vxd</code></td>
+      <td><code>VIOFS9  </code></td>
+      <td><code>0x4656</code> (<code>'VF'</code>)</td>
+      <td><code>0xA0010200</code> (after IFSMgr)</td>
+      <td>IFSMgr Network FSD (<code>\\VIOFS\*</code>) + DIOC</td>
+    </tr>
+  </table>
+
+  <h2>TCP Ports &amp; Host Unix Sockets</h2>
+  <table class="grid">
+    <tr>
+      <th>Endpoint</th>
+      <th>Magic</th>
+      <th>Peers</th>
+      <th>Role</th>
+    </tr>
+    <tr>
+      <td>TCP <code>127.0.0.1:9897</code></td>
+      <td>Text</td>
+      <td><code>virtio98.exe</code> &rarr; <code>win98-setup-ctl</code></td>
+      <td>Setup phase completion, safe RAM raise, reboot trigger</td>
+    </tr>
+    <tr class="alt">
+      <td>TCP <code>127.0.0.1:9898</code></td>
+      <td><code>PT98</code></td>
+      <td><code>portal98.exe</code> / <code>portalop.exe</code> &harr; <code>portal-hostd</code></td>
+      <td>Portal window lifecycle, Stage-1/2/3 control, clipboard, DnD, terminal</td>
+    </tr>
+    <tr>
+      <td>TCP <code>127.0.0.1:9899</code></td>
+      <td><code>89RB</code></td>
+      <td><code>win98brg.exe</code> &harr; <code>win98-fuse</code></td>
+      <td>Live FUSE3 <code>/mnt/win98/C</code> + shell/HKCR RPC broker</td>
+    </tr>
+    <tr class="alt">
+      <td>TCP <code>127.0.0.1:9900</code></td>
+      <td><code>TRAY</code></td>
+      <td><code>tray98.exe</code> &harr; <code>portal-trayd</code></td>
+      <td>Tray icons, notifications, Wi-Fi, SysMon, Media, <code>.deb</code>, clock, shutdown</td>
+    </tr>
+    <tr>
+      <td>TCP <code>127.0.0.1:9901</code></td>
+      <td><code>FCMD</code></td>
+      <td><code>hostcmd.exe</code> &harr; <code>portal-filecmd</code></td>
+      <td>Host-side file copy/move/reflink/delete (64-bit, UTF-8)</td>
+    </tr>
+    <tr class="alt">
+      <td>TCP <code>127.0.0.1:4139</code></td>
+      <td>SMB1</td>
+      <td>Win98 redirector &harr; <code>win98-smb-bridge</code></td>
+      <td>Guestfwd <code>10.0.2.4:139/445</code> fallback share <code>\\LINUXHOST\SHARED</code></td>
+    </tr>
+    <tr>
+      <td><code>/run/win98-appliance/compositor-ctrl.sock</code></td>
+      <td><code>S3CT</code></td>
+      <td><code>portal-hostd</code> &harr; <code>win98-compositor</code></td>
+      <td><code>SOCK_SEQPACKET</code> + <code>SCM_RIGHTS</code> Wayland fd attach &amp; input events</td>
+    </tr>
+    <tr class="alt">
+      <td><code>/run/win98-appliance/win98-bridge.sock</code></td>
+      <td>Text</td>
+      <td>Host daemons &rarr; <code>win98-fuse</code></td>
+      <td><code>SHELL_EXEC</code>, <code>LAUNCH_PORTAL</code>, <code>QUERY_ASSOC</code>, <code>REG_ASSOC</code>, <code>MOUNT_L</code></td>
+    </tr>
+    <tr>
+      <td><code>/run/win98-appliance/portal-tray.sock</code></td>
+      <td>Text</td>
+      <td>Compositor / CLI &rarr; <code>portal-trayd</code></td>
+      <td><code>MEDIA_KEY</code>, <code>SCREENSHOT</code>, <code>MOUNT_ISO</code>, <code>DEB_OPEN</code>, <code>SHUTDOWN</code> (<code>SO_PEERCRED</code>)</td>
+    </tr>
+    <tr class="alt">
+      <td><code>/run/win98-appliance/qmp.sock</code></td>
+      <td>JSON</td>
+      <td>Host daemons &rarr; QEMU</td>
+      <td>Hot-plug USB, CD/floppy media change, vCPU PID query, shutdown</td>
+    </tr>
+  </table>
+
+  <div class="footer">
+    Next: <a href="drivers_core.html">Storage, Network, 9P FS &amp; Mouse Drivers &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

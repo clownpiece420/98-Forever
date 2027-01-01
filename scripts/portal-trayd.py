@@ -4195,6 +4195,9 @@ class PortalTrayDaemon:
                 items.append({"id": mid, "flags": 0, "label": "98-Forever User Manual (Help)..."})
                 acts[mid] = ("open_manual", None)
                 mid += 1
+                items.append({"id": mid, "flags": 0, "label": "98-Forever Technical Reference..."})
+                acts[mid] = ("open_tech_manual", None)
+                mid += 1
                 items.append({"id": mid, "flags": 0, "label": "Report a Bug / Collect Logs..."})
                 acts[mid] = ("bug_report", None)
                 mid += 1
@@ -4276,6 +4279,8 @@ class PortalTrayDaemon:
                 threading.Thread(target=self._run_update_check, args=(True,), daemon=True).start()
             elif kind == "open_manual":
                 send_unix_cmd(BRIDGE_SOCK, "SHELL_EXEC C:\\WINDOWS\\HH.EXE\tC:\\TOOLS\\98HELP.CHM\tC:\\TOOLS\n")
+            elif kind == "open_tech_manual":
+                send_unix_cmd(BRIDGE_SOCK, "SHELL_EXEC C:\\WINDOWS\\HH.EXE\tC:\\TOOLS\\98TECH.CHM\tC:\\TOOLS\n")
             elif kind == "install_update":
                 threading.Thread(target=self._run_install_update, args=(str(arg or ""),), daemon=True).start()
             elif kind == "bug_report":

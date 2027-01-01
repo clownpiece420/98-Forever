@@ -1,0 +1,140 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>TCP Daemons, FUSE, Tray &amp; Routing</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>TCP Daemons, FUSE, Tray &amp; Routing</h1>
+  <div class="sub">Control-plane daemons, binary wire protocols, cross-OS shell routing &amp; privilege boundaries</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Overview</a> |
+  <a href="drivers_core.html">Core Drivers</a> |
+  <a href="drivers_gpu.html">GPU/3D</a> |
+  <a href="drivers_audio.html">Audio</a> |
+  <a href="ivshmem.html">IVSHMEM</a> |
+  <b>IPC/Daemons</b> |
+  <a href="vm_enhancements.html">VM/Timers</a> |
+  <a href="compositor.html">Compositor</a> |
+  <a href="terminal_chrome.html">Terminal</a>
+</div>
+
+<div class="content">
+  <p>Control-plane channels run over QEMU SLIRP guestfwd (guest connects to <code>10.0.2.2</code>,
+  forwarded to host <code>127.0.0.1</code>) using little-endian length-prefixed binary framing.
+  Local host-to-host coordination uses Unix sockets in <code>/run/win98-appliance/</code>.</p>
+
+  <h2>1. Portal Host Daemon: <code>portal-hostd</code> (<code>:9898</code>, <code>PT98</code>)</h2>
+  <p>C daemon paired with guest <code>portal98.exe</code>. Header is 12 bytes
+  (<code>magic=0x50543938</code>, <code>type</code>, <code>flags</code>, <code>len</code> &le; 8 MB),
+  protocol v2.</p>
+  <ul>
+    <li><b>Session Management:</b> Launches rootless Xwayland sessions per app (or rootful fallback),
+    attaches each Xwayland client to <code>win98-compositor</code> over
+    <code>SOCK_SEQPACKET</code> <code>/run/win98-appliance/compositor-ctrl.sock</code>
+    (<code>S3CT</code>/<code>S3RP</code> + <code>SCM_RIGHTS</code> Wayland fd passing,
+    <code>S3CMD_* 1..11</code>, <code>S3EVT_* 101..106</code>), and maps X11 toplevels, dialogs,
+    and popups to native Win98 HWNDs.</li>
+    <li><b>Wire Messages:</b> Guest&rarr;Host <code>PMSG_HELLO..PMSG_TERM_CMD (1..20)</code>
+    (resize, mouse, wheel, keyboard, clipboard, focus, window state, DnD, mouse lock, terminal
+    commands); Host&rarr;Guest <code>PMSG_FRAME_BEGIN..PMSG_TERM_CTXMENU (101..128)</code>
+    (Stage-1/2 frames, title, icon, cursor, clipboard, Stage-3 bind/unbind/geometry, window
+    min/max/fullscreen, CSD drag handoff, terminal state/scroll/context-menu).</li>
+    <li><b>Clipboard &amp; DnD:</b> Bidirectional UTF-8/CP1252 text and Win98 DIB &harr; Linux PNG
+    image clipboard sync. Drag-and-drop translates guest <code>CF_HDROP</code> paths
+    (<code>C:\...</code> &harr; <code>/mnt/win98/C/...</code>, <code>L:\...</code> &harr;
+    <code>$HOME/...</code>) to X11 <code>Xdnd</code> <code>text/uri-list</code> and vice versa.</li>
+  </ul>
+
+  <h2>2. Live C: FUSE Bridge: <code>win98-fuse</code> + <code>win98brg.exe</code> (<code>:9899</code>, <code>89RB</code>)</h2>
+  <p>Mounts Win98's live <code>C:\</code> filesystem at <code>/mnt/win98/C</code> via FUSE3
+  without touching the underlying QCOW2 image offline. All host file reads/writes are served by
+  <code>win98brg.exe</code> through Win98's own Win32 API (VFAT + VCACHE), keeping both OSes
+  100% cache-coherent.</p>
+  <table class="grid">
+    <tr>
+      <th>Opcode Range</th>
+      <th>Commands</th>
+      <th>Details</th>
+    </tr>
+    <tr>
+      <td><code>1..16</code></td>
+      <td><code>BOP_PING</code> .. <code>BOP_CHMOD</code></td>
+      <td>FUSE3 VFS ops (stat, readdir, open/create, read/write &le;64 KB chunk, truncate, unlink, mkdir, rmdir, rename, statfs, utimens). Up to 64 concurrent Win32 file handles.</td>
+    </tr>
+    <tr class="alt">
+      <td><code>20..25</code></td>
+      <td><code>BOP_LAUNCH_PORTAL</code>, <code>BOP_SHELL_EXEC</code>, <code>BOP_SH_NOTIFY</code>, <code>BOP_MOUNT_L</code>, <code>BOP_QUERY_ASSOC</code>, <code>BOP_REG_ASSOC</code></td>
+      <td>Shell/registry broker exposed on Unix socket <code>/run/win98-appliance/win98-bridge.sock</code> for <code>portal-appsync</code>, <code>portal-open</code>, and <code>portal-trayd</code>.</td>
+    </tr>
+  </table>
+
+  <h2>3. System Tray &amp; Host Control: <code>portal-trayd</code> + <code>tray98.exe</code> (<code>:9900</code>, <code>TRAY</code>)</h2>
+  <p>Mirrors host status icons and Linux app tray items into Win98's native taskbar notification
+  area. Protocol magic <code>0x59415254</code> (64 KB standard frame; up to 8 MB for screenshot
+  clipboard transfer).</p>
+  <ul>
+    <li><b>Icon Namespace:</b> IDs <code>1..4</code> are built-in host applets (Network/Wi-Fi,
+    Audio/PipeWire, USB Passthrough, System Monitor &amp; Appliance Menu); IDs <code>100+</code>
+    dynamically mirror Linux apps via D-Bus <code>StatusNotifierItem</code> (SNI) and legacy X11
+    <code>XEmbed</code>.</li>
+    <li><b>Messages:</b> Host&rarr;Guest <code>TMSG_ICON_SET..TMSG_TIME_SYNC (1..15)</code>
+    (icons, Win32 popup menus, corner toasts, native SysMon/Wi-Fi/Media/Update/Deb-Installer
+    dialogs, clipboard screenshot, clock push); Guest&rarr;Host
+    <code>TMSG_HELLO..TMSG_TIME_SET (100..109)</code> (menu selections, Wi-Fi connect, CPU pinning
+    <code>TSCHED_*</code>, drive attach/eject, <code>.deb</code> install, guest clock writeback).</li>
+    <li><b>Notifications &amp; Media Keys:</b> Owns <code>org.freedesktop.Notifications</code> on the
+    host session bus (supports <code>nid</code> in-place toast replacement). Local control socket
+    <code>/run/win98-appliance/portal-tray.sock</code> verifies caller UID via
+    <code>SO_PEERCRED</code> (service user or root only) for compositor triggers (screenshots,
+    <code>XF86Audio*</code> volume/MPRIS OSD, ACPI power button).</li>
+  </ul>
+
+  <h2>4. Host File Commander: <code>portal-filecmd</code> + <code>hostcmd.exe</code> (<code>:9901</code>, <code>FCMD</code>)</h2>
+  <p>Separates UI from data plane so large file transfers between host drives and <code>L:\</code>
+  never traverse Win98's 32-bit 4 GB-limited 9P/IFSMgr stack. <code>hostcmd.exe</code> renders a
+  zero-CRT Win98 dual-pane commander while <code>portal-filecmd</code> executes every operation
+  natively on Linux:</p>
+  <ul>
+    <li><b>Wire Ops:</b> Guest&rarr;Host <code>FMSG_HELLO..FMSG_STAT_ITEM (1..10)</code>;
+    Host&rarr;Guest <code>101..106</code> (entries with 64-bit sizes, progress ticks, conflicts,
+    completion).</li>
+    <li><b>Fast Paths:</b> Same-filesystem move uses O(1) <code>os.rename</code>; CoW filesystems
+    attempt <code>FICLONE</code> reflink first; cross-device copies stream via 4 MiB
+    <code>os.copy_file_range</code>. Preserves full UTF-8 names and rejects destructive operations
+    on protected root paths (<code>/</code>, <code>/home</code>, <code>/mnt/win98</code>).</li>
+  </ul>
+
+  <h2>5. App Sync, Cross-OS Routing &amp; Privilege Boundary</h2>
+  <table class="grid">
+    <tr>
+      <th>Component</th>
+      <th>Mechanism</th>
+    </tr>
+    <tr>
+      <td><code>portal-appsync</code></td>
+      <td>Watches host <code>.desktop</code> directories; generates Win98 Start Menu <code>.lnk</code> shortcuts, multi-size 16/32px <code>.ico</code> files, stamped Win32 <code>RT_RCDATA</code> shim executables in <code>C:\TOOLS\APPS\&lt;slug&gt;.exe</code> (for Win98 Open-With &amp; pinning), and <code>apps-index.json</code>.</td>
+    </tr>
+    <tr class="alt">
+      <td><code>portal-open</code> &amp; <code>PORTALOP.EXE</code></td>
+      <td>Cross-OS URI/file router. Host <code>/usr/local/bin/xdg-open</code> wrapper and D-Bus <code>portal-xdg-openuri</code> query live Win98 <code>HKCR</code> via <code>BOP_QUERY_ASSOC</code> before falling back to Linux handlers; Win98 invokes <code>PORTALOP.EXE</code> for Linux-handled URIs and <code>.deb</code>/<code>.iso</code> files.</td>
+    </tr>
+    <tr>
+      <td><code>win98-ctl</code></td>
+      <td>Scoped privilege boundary. Unprivileged session daemons never run as root; privileged actions (ISO/host-drive QMP attach, <code>hwclock</code>/date writeback, <code>apt</code>/<code>.deb</code> updates, ACPI shutdown/reboot) execute through a strict <code>sudoers</code> whitelist into <code>win98-ctl</code> subcommands.</td>
+    </tr>
+  </table>
+
+  <div class="footer">
+    <a href="ivshmem.html">&larr; 16 MB IVSHMEM Layout</a> |
+    Next: <a href="vm_enhancements.html">VM &amp; Kernel Enhancements &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

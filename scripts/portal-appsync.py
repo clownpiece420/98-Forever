@@ -127,6 +127,15 @@ BUILTIN_SVGS = {
       <path d="M31 24 C31 19 41 19 41 24 C41 28 36 28 36 33" fill="none" stroke="#000080" stroke-width="3.6" stroke-linecap="round"/>
       <circle cx="36" cy="40" r="2.4" fill="#000080"/>
     </svg>""",
+    "techman": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+      <rect x="11" y="7" width="42" height="50" rx="3" fill="#000080" stroke="#0f172a" stroke-width="2.6"/>
+      <rect x="11" y="7" width="9" height="50" rx="2" fill="#0284c7" stroke="#0f172a" stroke-width="2.4"/>
+      <rect x="24" y="13" width="24" height="36" fill="#f8fafc" stroke="#334155" stroke-width="1.6"/>
+      <rect x="28" y="19" width="16" height="4" fill="#000080"/>
+      <rect x="28" y="27" width="12" height="3" fill="#0284c7"/>
+      <rect x="28" y="33" width="16" height="3" fill="#475569"/>
+      <rect x="28" y="39" width="10" height="3" fill="#475569"/>
+    </svg>""",
 }
 
 
@@ -1375,6 +1384,23 @@ def sync_once(renderer: IconRenderer, verbose: bool = True, force: bool = False)
         if write_if_changed(os.path.join(programs_dir, "98-Forever User Manual.lnk"), man_lnk_bytes):
             changed = True
         managed_sm_lnks.add("98-Forever User Manual.lnk")
+
+    # Native 98-Forever HTML Help Technical Reference shortcut in Start Menu\Programs\
+    if os.path.isfile(os.path.join(WIN98_C, "TOOLS", "98TECH.CHM")):
+        tech_ico_bytes = build_win98_ico(renderer, "builtin:techman", fallback_svg_key="techman")
+        if write_if_changed(os.path.join(icons_dir, "techman.ico"), tech_ico_bytes):
+            changed = True
+        managed_icos.add("techman.ico")
+        tech_lnk_bytes = build_win98_lnk(
+            target="C:\\WINDOWS\\HH.EXE",
+            args="C:\\TOOLS\\98TECH.CHM",
+            workdir="C:\\TOOLS",
+            icon_path="C:\\TOOLS\\ICONS\\techman.ico",
+            desc="98-Forever Technical Reference (Drivers, IVSHMEM, IPC, Compositor)",
+        )
+        if write_if_changed(os.path.join(programs_dir, "98-Forever Technical Reference.lnk"), tech_lnk_bytes):
+            changed = True
+        managed_sm_lnks.add("98-Forever Technical Reference.lnk")
 
     # Clean old top-level Start Menu\Programs\Discord.exe stub if present
     old_sm_discord = os.path.join(WIN98_C, "WINDOWS", "Start Menu", "Programs", "Discord.exe")

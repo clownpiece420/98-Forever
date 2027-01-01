@@ -1,0 +1,109 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Storage, Network, 9P FS &amp; Mouse Drivers</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Core VirtIO Drivers: Storage, Network, 9P FS &amp; Mouse</h1>
+  <div class="sub">vioscsi9.mpd, vionet9.sys, viofs9.vxd, and vmmous9.vxd / vmmous9d.exe</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Overview</a> |
+  <b>Core Drivers</b> |
+  <a href="drivers_gpu.html">GPU/3D</a> |
+  <a href="drivers_audio.html">Audio</a> |
+  <a href="ivshmem.html">IVSHMEM</a> |
+  <a href="ipc_daemons.html">IPC/Daemons</a> |
+  <a href="vm_enhancements.html">VM/Timers</a> |
+  <a href="compositor.html">Compositor</a> |
+  <a href="terminal_chrome.html">Terminal</a>
+</div>
+
+<div class="content">
+  <h2>1. <code>vioscsi9.mpd</code> (VirtIO-SCSI ScsiPort Miniport)</h2>
+  <p>32-bit PE miniport loaded by Windows 98 <code>IOS</code>/<code>SCSIPORT.PDR</code>. Imports
+  strictly from <code>SCSIPORT.SYS</code> (no <code>ntoskrnl</code> or <code>WDMSTUB</code>).
+  Uses exact NT4/Win98 <code>HW_INITIALIZATION_DATA</code> size (<code>0x4C</code>).</p>
+  <ul>
+    <li><b>Transport:</b> VirtIO 0.9.5 Legacy PCI BAR0 I/O at <code>00:04.0</code>
+    (<code>1AF4:1004</code>, <code>disable-legacy=off,disable-modern=on</code>) to avoid 64-bit BAR
+    reassignment issues under Win98 PnP.</li>
+    <li><b>Queues:</b> VQ0 (controlq TMF), VQ1 (eventq), VQ2 (requestq), supporting up to 1024
+    descriptors (32 KB contiguous ring allocation) for QEMU 10 defaults.</li>
+    <li><b>DMA &amp; Pipelining:</b> 32-bit physical scatter-gather DMA with adjacent-page
+    coalescing; <code>TaggedQueuing</code> and <code>MultipleRequestPerLu</code> enabled with
+    explicit backpressure.</li>
+    <li><b>Targets &amp; Flush:</b> Target 0 = boot <code>scsi-hd</code> (supports &gt;137 GB LBA),
+    Target 1 = removable <code>scsi-cd</code> (<code>D:\</code>), Targets 2&ndash;7 = optional extra
+    virtual disks from <code>extra-disks.json</code>. Emits real SCSI <code>SYNCHRONIZE CACHE (10)</code>
+    on <code>SRB_FUNCTION_FLUSH</code> / <code>SRB_FUNCTION_SHUTDOWN</code>, controlq
+    <code>ABORT_TASK</code> / <code>LOGICAL_UNIT_RESET</code> on timeouts, and clean DMA quiesce
+    in <code>HwAdapterState</code> for warm reboots.</li>
+  </ul>
+
+  <h2>2. <code>vionet9.sys</code> (VirtIO-Net NDIS 4.0 Miniport)</h2>
+  <p>32-bit PE NDIS 4.0 miniport loaded by stock Win98 <code>NDIS.VXD</code>. Imports strictly from
+  <code>NDIS.SYS</code>.</p>
+  <ul>
+    <li><b>Transport:</b> VirtIO 0.9.5 Legacy PCI BAR0 I/O at <code>00:05.0</code>
+    (<code>1AF4:1000</code>), shared PCI INTx.</li>
+    <li><b>Buffers:</b> 64 pre-posted 2 KB RX DMA buffers and 64 2 KB TX DMA buffers allocated in
+    32 KB contiguous blocks. Supports QEMU 10 queue sizes up to 1024.</li>
+    <li><b>Receive / Link:</b> Full-lookahead <code>EthFilterDprIndicateReceive</code> with
+    <code>MiniportTransferData</code> fallback, live <code>VIRTIO_NET_F_STATUS</code> link state,
+    software multicast filtering, and clean DMA teardown in <code>MiniportHalt</code> /
+    <code>MiniportShutdown</code>.</li>
+    <li><b>SLiRP Networking:</b> Connects to QEMU <code>user</code> netdev; host localhost is
+    reached via <code>10.0.2.2</code> (guestfwd <code>10.0.2.4</code> for optional SMB1).</li>
+  </ul>
+
+  <h2>3. <code>viofs9.vxd</code> (VirtIO-9P IFSMgr Network FSD)</h2>
+  <p>Ring-0 VxD (Device ID <code>0x4656</code>, Init Order <code>0xA0010200</code> right after
+  <code>IFSMgr</code>) implementing a Win98 Installable File System Driver over 9P2000.L.</p>
+  <ul>
+    <li><b>Transport:</b> VirtIO 1.0 Modern PCI MMIO at <code>00:0a.0</code> (<code>1AF4:1009</code>,
+    <code>multidevs=remap</code>), VQ0 with 8-page (32 KB) multi-page SG DMA TX and RX buffers
+    (<code>VIOFS_MSIZE = 32768</code>, zero large-contiguous allocation risk).</li>
+    <li><b>Multi-Share Topology:</b> Mounts primary share <code>\\VIOFS\LINUX</code> on
+    <code>L:\</code> (host <code>$WIN98_DATA_DIR</code>) and optional explicit per-partition host
+    mounts under <code>.win98-drives</code> onto <code>M:\</code>&ndash;<code>Z:\</code> when
+    enabled via <code>98MEDIA.CPL</code>.</li>
+    <li><b>Lossless Unicode Aliasing:</b> Linux UTF-8 filenames containing non-CP1252 characters,
+    Win32 reserved characters (<code>: * ? &quot; &lt; &gt; |</code>), or DOS device names
+    (<code>CON</code>, <code>NUL</code>, etc.) are presented to Win98 as deterministic
+    <code>~uXXXXXXXX_&lt;prefix&gt;.&lt;ext&gt;</code> aliases and mapped back to the real UTF-8
+    path on open/stat/write without renaming host files.</li>
+    <li><b>Root Safety Filter:</b> Hides host dotfiles (<code>.ssh</code>, <code>.config</code>,
+    etc.) and VM disk images (<code>*.qcow2*</code>, <code>*.raw</code>, <code>*.img</code>) at the
+    share root so Win98 cannot see or corrupt its own backing disk.</li>
+  </ul>
+
+  <h2>4. <code>vmmous9.vxd</code> + <code>vmmous9d.exe</code> (Pointer &amp; DirectInput Stack)</h2>
+  <p>Replaces nothing in Win98's native mouse stack: <code>mouse.drv</code>,
+  <code>VMOUSE.VXD</code>, <code>MSMOUSE.VXD</code>, and <code>DINPUT.VXD</code> remain 100% active
+  so legacy DirectInput games work without pointer-device errors.</p>
+  <ul>
+    <li><b>Absolute Mode:</b> <code>vmmous9d.exe</code> polls QEMU's <code>vmmouse</code> backdoor
+    port (<code>0x5658</code>) and injects calibrated absolute coordinates and scroll wheel events
+    through <code>vmmous9.vxd</code> (<code>\\.\VMMOUS9</code>).</li>
+    <li><b>FPS Relative Mode (<code>VMRM</code>):</b> When a Win98 3D game engages relative mouse
+    capture (or user presses <code>Ctrl+Alt+G</code>), <code>win98-compositor</code> writes raw
+    unclamped XInput2 <code>XI_RawMotion</code> deltas directly into IVSHMEM
+    <code>+0x00F03000</code> (<code>VMRM</code>), and <code>vmmous9d.exe</code> /
+    <code>vmmous9.vxd</code> drains them at full polling rate into Ring-0 <code>VMOUSE</code>
+    with zero screen-edge clamping.</li>
+  </ul>
+
+  <div class="footer">
+    <a href="index.html">&larr; Overview</a> |
+    Next: <a href="drivers_gpu.html">Graphics &amp; 3D Stack (viogpu9 / VirGL) &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

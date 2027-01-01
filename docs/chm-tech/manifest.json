@@ -1,0 +1,110 @@
+{
+  "title": "98-Forever Technical Reference",
+  "default_topic": "index.html",
+  "toc": [
+    {
+      "name": "Architecture Overview & Bus/IPC Map",
+      "local": "index.html"
+    },
+    {
+      "name": "Guest Drivers (Ring-0 & Win16/32)",
+      "local": "drivers_core.html",
+      "children": [
+        {
+          "name": "Storage, Network, 9P FS & Mouse",
+          "local": "drivers_core.html"
+        },
+        {
+          "name": "Graphics & 3D Stack (viogpu9 / VirGL)",
+          "local": "drivers_gpu.html"
+        },
+        {
+          "name": "Audio Stack (viosnd9 / DirectSound / WaveIn)",
+          "local": "drivers_audio.html"
+        }
+      ]
+    },
+    {
+      "name": "Nervous System (Shared Memory & IPC)",
+      "local": "ivshmem.html",
+      "children": [
+        {
+          "name": "16 MB IVSHMEM Layout (BAR2)",
+          "local": "ivshmem.html"
+        },
+        {
+          "name": "TCP Daemons, FUSE, Tray & Routing",
+          "local": "ipc_daemons.html"
+        }
+      ]
+    },
+    {
+      "name": "VM & Kernel Enhancements",
+      "local": "vm_enhancements.html"
+    },
+    {
+      "name": "Stage-3 Zero-Copy Compositor",
+      "local": "compositor.html"
+    },
+    {
+      "name": "Native Win32 Terminal Chrome",
+      "local": "terminal_chrome.html"
+    }
+  ],
+  "index": [
+    { "name": "9P2000.L (viofs9.vxd)", "local": "drivers_core.html" },
+    { "name": "Audio (viosnd9.vxd / viosnd9.drv)", "local": "drivers_audio.html" },
+    { "name": "BAR2 IVSHMEM Memory Map", "local": "ivshmem.html" },
+    { "name": "Bridge RPC (win98-fuse / :9899)", "local": "ipc_daemons.html" },
+    { "name": "Chroma-Key Phase-Key (Mode 0)", "local": "compositor.html" },
+    { "name": "CIRNO-9 BIOS Architecture", "local": "vm_enhancements.html" },
+    { "name": "Clip-Rects (Mode 1 / SYSRGN)", "local": "compositor.html" },
+    { "name": "Compositor (win98-compositor)", "local": "compositor.html" },
+    { "name": "CPU Pinning & Scheduling (TSCHED)", "local": "vm_enhancements.html" },
+    { "name": "D3D5-D3D9 / TGSI Compiler (viogpudd.dll)", "local": "drivers_gpu.html" },
+    { "name": "DirectSound Ring-0 HAL (DSOUND.VXD)", "local": "drivers_audio.html" },
+    { "name": "DMA-BUF Import & Render Thread", "local": "compositor.html" },
+    { "name": "Explicit Sync (wl_syncobj_merger)", "local": "compositor.html" },
+    { "name": "File Commander Protocol (FCMD / :9901)", "local": "ipc_daemons.html" },
+    { "name": "FUSE3 Live C: Mount (/mnt/win98/C)", "local": "ipc_daemons.html" },
+    { "name": "Glide 2.x / 3.x (glide2x / glide3x)", "local": "drivers_gpu.html" },
+    { "name": "HKCR Registry Authority (QUERY_ASSOC)", "local": "ipc_daemons.html" },
+    { "name": "Hugepages (2 MB hugetlbfs)", "local": "vm_enhancements.html" },
+    { "name": "IFSMgr FSD (viofs9.vxd)", "local": "drivers_core.html" },
+    { "name": "Invariant-TSC Timer (TSC9 / VTD Hook)", "local": "vm_enhancements.html" },
+    { "name": "IOCTL_VIOGPU_MAP_PORTAL_SHM (0x30)", "local": "ivshmem.html" },
+    { "name": "IVSHMEM 16 MB Map (1AF4:1110)", "local": "ivshmem.html" },
+    { "name": "libvte-2.91 Split-Plane Terminal", "local": "terminal_chrome.html" },
+    { "name": "Mouse Stack (vmmous9 / VMRM)", "local": "drivers_core.html" },
+    { "name": "NDIS 4.0 Miniport (vionet9.sys)", "local": "drivers_core.html" },
+    { "name": "OpenGL 1.5 ICD (viogpugl.dll)", "local": "drivers_gpu.html" },
+    { "name": "PAGEMAPGLOBAL / PAGEMARKDIRTY", "local": "drivers_audio.html" },
+    { "name": "patcher9x (3072 MB RAM)", "local": "vm_enhancements.html" },
+    { "name": "PCI Bus 0 Slot Map (00:02..00:0a)", "local": "index.html" },
+    { "name": "PipeWire IVSHMEM Sync (SND9)", "local": "drivers_audio.html" },
+    { "name": "PIT Replacement (VTD_Get_Real_Time)", "local": "vm_enhancements.html" },
+    { "name": "Portal Protocol (PT98 / :9898)", "local": "ipc_daemons.html" },
+    { "name": "PORTAL_TERM_SOCK (Terminal Control)", "local": "terminal_chrome.html" },
+    { "name": "QueryPerformanceCounter Acceleration", "local": "vm_enhancements.html" },
+    { "name": "Render Thread vs Main Thread", "local": "compositor.html" },
+    { "name": "S3RT Live Rects v2 Seqlock", "local": "ivshmem.html" },
+    { "name": "ScsiPort Miniport (vioscsi9.mpd)", "local": "drivers_core.html" },
+    { "name": "Seqlock & Epoch Protocol", "local": "ivshmem.html" },
+    { "name": "Sockets & TCP Ports Reference", "local": "index.html" },
+    { "name": "Stage-1 / Stage-2 / Stage-3 Fallback", "local": "compositor.html" },
+    { "name": "Terminal Chrome (Win32 + VTE)", "local": "terminal_chrome.html" },
+    { "name": "Tray Protocol (TRAY / :9900)", "local": "ipc_daemons.html" },
+    { "name": "Unicode Aliasing (~uXXXXXXXX_)", "local": "drivers_core.html" },
+    { "name": "VBL9 Monitor VBlank Counter", "local": "vm_enhancements.html" },
+    { "name": "viofs9.vxd (Device ID 0x4656)", "local": "drivers_core.html" },
+    { "name": "viogpu9.vxd (Device ID 0x4756)", "local": "drivers_gpu.html" },
+    { "name": "vionet9.sys (VirtIO-Net 0.9.5)", "local": "drivers_core.html" },
+    { "name": "vioscsi9.mpd (VirtIO-SCSI 0.9.5)", "local": "drivers_core.html" },
+    { "name": "viosnd9.vxd / viosnd9.drv (0x5356)", "local": "drivers_audio.html" },
+    { "name": "VTD_Update_System_Clock Hook", "local": "vm_enhancements.html" },
+    { "name": "VxD Device IDs & Init Order", "local": "index.html" },
+    { "name": "WaveIn RX Capture (widMessage)", "local": "drivers_audio.html" },
+    { "name": "Wayland Server Globals", "local": "compositor.html" },
+    { "name": "WS_VSCROLL Terminal Scrollbar Sync", "local": "terminal_chrome.html" }
+  ]
+}

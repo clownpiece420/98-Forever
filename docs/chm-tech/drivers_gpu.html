@@ -1,0 +1,109 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Graphics &amp; 3D Stack (viogpu9 / VirGL)</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Graphics &amp; 3D Stack (viogpu9 + VirGL)</h1>
+  <div class="sub">viogpu9.vxd, viogpu9.drv, viogpudd.dll, viogpugl.dll, glide2x/3x.dll, and hostgpu.exe</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Overview</a> |
+  <a href="drivers_core.html">Core Drivers</a> |
+  <b>GPU/3D</b> |
+  <a href="drivers_audio.html">Audio</a> |
+  <a href="ivshmem.html">IVSHMEM</a> |
+  <a href="ipc_daemons.html">IPC/Daemons</a> |
+  <a href="vm_enhancements.html">VM/Timers</a> |
+  <a href="compositor.html">Compositor</a> |
+  <a href="terminal_chrome.html">Terminal</a>
+</div>
+
+<div class="content">
+  <h2>1. Ring-0 Mini-VDD: <code>viogpu9.vxd</code></h2>
+  <p>Device ID <code>0x4756</code> (<code>'VG'</code>), Init Order <code>0x28000000</code>.
+  Drives VirtIO 1.0 Modern PCI MMIO at <code>00:02.0</code> (<code>1AF4:1050</code>) with two
+  virtqueues: <code>controlq</code> (VQ0) and <code>cursorq</code> (VQ1).</p>
+  <ul>
+    <li><b>Async Shared-IRQ 2D Pipeline:</b> GDI draws mark dirty rectangles in Ring-0. Instead of
+    blocking the guest CPU on every GDI call, <code>viogpu9.vxd</code> submits a single batched
+    <code>TRANSFER_TO_HOST_2D + RESOURCE_FLUSH</code> kick using an isolated 256-byte DMA slice and
+    returns immediately (~3 &micro;s). Incoming draws coalesce while QEMU uploads. A virtualized
+    shared PCI IRQ (<code>VPICD_OPT_CAN_SHARE</code>, chaining via <code>STC</code> with
+    <code>vionet9</code>) wakes <code>viogpu_on_hw_irq()</code> on completion to flush any queued
+    dirty burst immediately.</li>
+    <li><b>Hardware Cursor:</b> Updates cursor shape/position on VQ1 (<code>UPDATE_CURSOR</code> /
+    <code>MOVE_CURSOR</code>) without triggering 2D scanout flushes.</li>
+    <li><b>VirGL 3D Submission:</b> Allocates 3D contexts, resources, and host-backed command
+    streams (<code>SUBMIT_3D</code>, <code>TRANSFER_TO_HOST_3D</code>,
+    <code>TRANSFER_FROM_HOST_3D</code>). Synchronous VirGL commands intentionally omit
+    <code>VIRTIO_GPU_FLAG_FENCE</code> to avoid QEMU's 10 ms <code>virgl_fence_poll</code> stall
+    on physical GPUs.</li>
+    <li><b>Shared Infrastructure Owner:</b> Maps 16 MB IVSHMEM BAR2 (<code>1AF4:1110</code>) into
+    Win98's global <code>PR_SHARED</code> arena via <code>IOCTL_VIOGPU_MAP_PORTAL_SHM (0x30)</code>
+    for all Ring-3 agents, and installs the Ring-0 Invariant-TSC VTD timer hooks
+    (see <a href="vm_enhancements.html">VM Enhancements</a>).</li>
+  </ul>
+
+  <h2>2. 16-Bit Display Driver: <code>viogpu9.drv</code> &amp; <code>hostgpu.exe</code></h2>
+  <ul>
+    <li>Loaded via Windows 98's <code>pnpdrvr.drv</code> mini-driver architecture
+    (<code>SYSTEM.INI [boot] display.drv=pnpdrvr.drv</code>).</li>
+    <li>Exposes 20 display modes (640&times;480 up to 3840&times;2160, 16/32 bpp) with live
+    <code>ReEnable()</code> mode switching without reboot.</li>
+    <li><code>HOSTGPU.EXE</code> runs at startup, reads <code>\\LINUXHOST\SHARED\.host-gpu.txt</code>
+    (populated from host <code>lspci</code>), and updates Win98's registry <code>DriverDesc</code>
+    and <code>DeviceDesc</code> so Display Properties shows the actual installed NVIDIA/AMD/Intel
+    GPU even after swapping hardware.</li>
+  </ul>
+
+  <h2>3. DirectDraw &amp; Direct3D 5&ndash;9 HAL: <code>viogpudd.dll</code></h2>
+  <p>Native Win98 DirectDraw/Direct3D Ring-3 HAL talking directly to <code>\\.\VIOGPU9</code>:</p>
+  <ul>
+    <li><b>DirectDraw:</b> Surface creation, primary/backbuffer flipping, color-fill/stretch blits,
+    hardware overlays, and palette/gamma support.</li>
+    <li><b>Fixed-Function D3D5 / D3D6 / D3D7 / D3D8 / D3D9:</b> Hardware T&amp;L, lighting, fog,
+    alpha blending, up to 8 texture stages, stencil/depth buffers, mipmapping, compressed textures
+    (DXT1&ndash;5), and render-to-texture.</li>
+    <li><b>Shader Compiler (SM 1.x / 2.0 / 3.0 &rarr; TGSI):</b> Translates Direct3D vertex and
+    pixel shader bytecode directly into VirGL TGSI instructions with varying linkage, constant UBO
+    packing, and Vertex Texture Fetch (VTF) support.</li>
+  </ul>
+
+  <h2>4. OpenGL 1.5 ICD &amp; Native 3dfx Glide</h2>
+  <table class="grid">
+    <tr>
+      <th width="22%">Binary</th>
+      <th width="20%">API</th>
+      <th>Implementation Notes</th>
+    </tr>
+    <tr>
+      <td><code>viogpugl.dll</code></td>
+      <td>OpenGL 1.5 ICD</td>
+      <td>Registered under <code>HKLM\Software\Microsoft\Windows\CurrentVersion\OpenGLDrivers</code>
+      for stock <code>OPENGL32.DLL</code>. Translates GL state, vertex arrays, display lists,
+      multitexturing, and extensions directly into VirGL 3D streams; paces swaps via IVSHMEM
+      <code>VBL9</code> VBlank counter (<code>+0x00F04020</code>).</td>
+    </tr>
+    <tr class="alt">
+      <td><code>glide2x.dll</code><br><code>glide3x.dll</code></td>
+      <td>3dfx Glide 2.x / 3.x</td>
+      <td>Direct native ABI translation to VirGL 3D (no wrapper chain). Handles Glide color/alpha
+      combiners, chroma-key, fog tables, paletted/NCCT/YIQ textures, TMU0/TMU1 multitexture,
+      linear framebuffer lock/unlock, and <code>VBL9</code>-paced buffer swaps.</td>
+    </tr>
+  </table>
+
+  <div class="footer">
+    <a href="drivers_core.html">&larr; Core Drivers</a> |
+    Next: <a href="drivers_audio.html">Audio Stack (viosnd9) &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

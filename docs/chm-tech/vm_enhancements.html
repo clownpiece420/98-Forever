@@ -1,0 +1,136 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>VM &amp; Kernel Enhancements</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>VM &amp; Kernel Enhancements</h1>
+  <div class="sub">Zero-VMEXIT Invariant-TSC timer replacement, VBlank sync, 3 GB RAM, scheduling &amp; CIRNO-9 BIOS</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Overview</a> |
+  <a href="drivers_core.html">Core Drivers</a> |
+  <a href="drivers_gpu.html">GPU/3D</a> |
+  <a href="drivers_audio.html">Audio</a> |
+  <a href="ivshmem.html">IVSHMEM</a> |
+  <a href="ipc_daemons.html">IPC/Daemons</a> |
+  <b>VM/Timers</b> |
+  <a href="compositor.html">Compositor</a> |
+  <a href="terminal_chrome.html">Terminal</a>
+</div>
+
+<div class="content">
+  <h2>1. Zero-VMEXIT Invariant-TSC Timer Replacement (<code>TSC9</code>)</h2>
+  <p>Stock Windows 98 SE implements <code>QueryPerformanceCounter</code> (QPC),
+  <code>timeGetTime</code>, and VTD system ticks by latching and reading the legacy 8254 PIT on
+  I/O ports <code>0x40</code>/<code>0x43</code>. Under KVM, each port I/O triggers a synchronous
+  VMEXIT; tight game render loops or audio mixers querying QPC thousands of times per second stall
+  the vCPU.</p>
+  <p>98-Forever replaces the PIT read path with direct Ring-0 <code>RDTSC</code> backed by
+  host-calibrated Invariant TSC:</p>
+  <ol>
+    <li><b>Host Calibration (<code>viotime_host.h</code>):</b> Before QEMU boots, the host verifies
+    <code>CPUID 0x80000007 EDX.8</code> (Invariant TSC). It samples tightly bracketed
+    <code>(CLOCK_MONOTONIC_RAW, __rdtsc())</code> pairs (rejecting any sample whose bracket exceeds
+    1 &micro;s due to preemption) across a 50 ms window (&lt;20 ppm accuracy), solves a 31-bit
+    fixed-point multiplier <code>mult &isin; [2<sup>30</sup>, 2<sup>31</sup>&minus;1]</code> and
+    shift <code>shift &isin; [32, 48]</code> targeting Win98's exact QPC frequency
+    <code>1,193,180 Hz</code> (<code>0x1234DC</code>), and publishes <code>viotime_shm_t</code> at
+    IVSHMEM <code>+0x00F04000</code> with <code>TSC9</code> magic written last under a release
+    barrier.</li>
+    <li><b>Ring-0 Service Hooks (<code>viogpu9.vxd</code>):</b> At <code>SYS_CRITICAL_INIT</code>,
+    <code>viogpu9.vxd</code> validates <code>TSC9</code> (<code>INVARIANT | CALIBRATED</code>) and
+    hooks three kernel services via <code>VMM_Hook_Device_Service</code>:
+      <table class="grid">
+        <tr>
+          <th>Service</th>
+          <th>Service ID</th>
+          <th>Replacement Behavior</th>
+        </tr>
+        <tr>
+          <td><code>VTD_Get_Real_Time</code></td>
+          <td><code>0x00050007</code></td>
+          <td>Backs <code>QueryPerformanceCounter</code>. Reads <code>RDTSC</code>, scales 64-bit delta by <code>(mult, shift)</code> in pure integer asm (zero PIT I/O, ~50&times; faster).</td>
+        </tr>
+        <tr class="alt">
+          <td><code>VTD_Update_System_Clock</code></td>
+          <td><code>0x00050001</code></td>
+          <td>Advances Win98's millisecond system clock using a zero-CRT fixed-point ms scale derived from <code>tsc_hz</code> (<code>viotime_calc_ms_scale</code>).</td>
+        </tr>
+        <tr>
+          <td><code>VMM_Update_System_Clock</code></td>
+          <td><code>0x000100C0</code></td>
+          <td>Keeps VMM millisecond time coherent with VTD without PIT drift under load.</td>
+        </tr>
+      </table>
+    </li>
+    <li><b>Rollback Switch:</b> Setting <code>WIN98_VTD_TSC=pit</code> writes a sticky
+    <code>flags=0</code> <code>TSC9</code> header so <code>viogpu9.vxd</code> leaves the stock 8254
+    PIT path active for debugging.</li>
+  </ol>
+
+  <h2>2. Real Monitor VBlank Telemetry (<code>VBL9</code>)</h2>
+  <p>At IVSHMEM <code>+0x00F04020</code>, <code>win98-compositor</code> maintains a 16-byte
+  <code>VBL9</code> block updated immediately after every physical <code>eglSwapBuffers()</code>:
+  monotonic <code>vblank_seq</code>, measured <code>vblank_period_us</code>, and VSync active bit.
+  <code>viogpugl.dll</code> (OpenGL ICD) and <code>glide2x.dll</code>/<code>glide3x.dll</code>
+  poll <code>vblank_seq</code> directly in Ring-3 memory to pace VSync swaps to the physical
+  monitor without virtual timer jitter or VMEXITs.</p>
+
+  <h2>3. Memory: 3 GB RAM (<code>patcher9x</code>) &amp; 2 MB Hugepages</h2>
+  <ul>
+    <li><b><code>patcher9x</code> (MIT):</b> Patches Win98's <code>VMM32.VXD</code> virtual memory
+    manager and CPU speed/TLB loops so Win98 boots cleanly on modern CPUs with up to
+    <b>3,072 MB</b> RAM (bypassing the stock 512 MB&ndash;1 GB crash ceiling). Host config clamps
+    allocated guest RAM safely to <code>min(3072, host_ram &minus; 1280) MB</code> so the Debian
+    micro-host, Mesa/VirGL, and compositor always keep headroom.</li>
+    <li><b>Transparent &amp; Explicit Hugepages:</b> When <code>hugetlbfs</code> 2 MB pages are
+    provisioned, QEMU launches with <code>-mem-path</code> and <code>-mem-prealloc</code>, cutting
+    EPT TLB misses across 3D texture uploads and Win98's flat memory space.</li>
+    <li><b>Clock &amp; RTC:</b> QEMU runs with <code>-rtc base=localtime</code>. On startup and
+    timezone/NTP changes, <code>portal-trayd</code> pushes host wall time via
+    <code>TMSG_TIME_SYNC</code>; manual edits in Win98 Date/Time flow back via
+    <code>TMSG_TIME_SET</code> &rarr; <code>win98-ctl</code> &rarr; system clock + hardware CMOS
+    RTC writeback.</li>
+  </ul>
+
+  <h2>4. CPU, Scheduling &amp; Audio Quantum Alignment</h2>
+  <ul>
+    <li><b>CPU Model:</b> Production boots use KVM <code>-cpu host,-hypervisor</code> for full
+    native instruction throughput and Invariant TSC passthrough; initial Windows 98 Setup phase
+    drops to <code>-cpu pentium3</code> to avoid installer CPUID quirks.</li>
+    <li><b>Core Pinning &amp; Priority (<code>TSCHED_*</code>):</b> Optional vCPU thread pinning
+    discovers the KVM vCPU TID via QMP <code>query-cpus-fast</code> and applies
+    <code>taskset</code>. Linux Portal apps can be pinned off the Win98 vCPU core
+    (<code>TSCHED_PIN_PORTAL</code>) and normalized to <code>nice 0</code>
+    (<code>TSCHED_NICE0_PORTAL</code>) from the Win98 System Monitor dialog. Host CPU governor is
+    set to <code>performance</code> to prevent P-state wake latency spikes in games.</li>
+    <li><b>Audio Quantum Alignment:</b> QEMU's <code>-audiodev pipewire</code> runs at PipeWire's
+    native 48 kHz clock with <code>out.latency = 2 &times; quantum</code> and
+    <code>out.buffer-length = 3 &times; quantum</code>, preventing periodic underruns from 44.1/48
+    kHz fractional buffer misalignment.</li>
+  </ul>
+
+  <h2>5. CIRNO-9 BIOS &amp; QCOW2 Snapshot Chain</h2>
+  <p>Before QEMU starts, the appliance launches <code>cirno-bios</code>, a zero-dependency C/ANSI
+  TUI modeled on an Award 4.51PG BIOS (entered with <code>Delete</code>/<code>F2</code> during the
+  5-second POST delay). It edits <code>/etc/win98-appliance.conf</code> (RAM, CPU pinning, GPU
+  mode, monitor refresh/resolution, Steam CEF GPU flag, legacy PCI passthrough prep) and manages a
+  layered QCOW2 Copy-on-Write disk chain:</p>
+<pre>tier1-base.qcow2 (Golden Master, read-only)
+  +-- live-state.qcow2 (active Win98 C: overlay)
+        +-- internal/external F9 Quick Snapshots (created/restored via qemu-img)</pre>
+
+  <div class="footer">
+    <a href="ipc_daemons.html">&larr; TCP Daemons &amp; Routing</a> |
+    Next: <a href="compositor.html">Stage-3 Zero-Copy Compositor &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

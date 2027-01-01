@@ -1,0 +1,125 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Audio Stack (viosnd9 / DirectSound / WaveIn)</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Audio Stack (viosnd9 + PipeWire Sync)</h1>
+  <div class="sub">viosnd9.vxd, viosnd9.drv (WaveOut / Mixer / WaveIn), DirectSound HAL &amp; win98-audio-sync</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Overview</a> |
+  <a href="drivers_core.html">Core Drivers</a> |
+  <a href="drivers_gpu.html">GPU/3D</a> |
+  <b>Audio</b> |
+  <a href="ivshmem.html">IVSHMEM</a> |
+  <a href="ipc_daemons.html">IPC/Daemons</a> |
+  <a href="vm_enhancements.html">VM/Timers</a> |
+  <a href="compositor.html">Compositor</a> |
+  <a href="terminal_chrome.html">Terminal</a>
+</div>
+
+<div class="content">
+  <h2>1. Ring-0 VxD: <code>viosnd9.vxd</code></h2>
+  <p>Device ID <code>0x5356</code> (<code>'VS'</code>), Init Order <code>0x29000000</code>.
+  Drives VirtIO-Sound 1.2 Modern PCI MMIO at <code>00:08.0</code> (<code>1AF4:1059</code>) with
+  4 virtqueues: <code>controlq</code> (VQ0, 16), <code>eventq</code> (VQ1, 8), <code>txq</code>
+  (VQ2, 64), and <code>rxq</code> (VQ3, 32). Control requests execute under <code>CLI</code> with
+  length validation and stale-completion resync.</p>
+
+  <h3>Playback Path (Stream 0 &mdash; Output)</h3>
+  <ul>
+    <li><b>Hardware Format:</b> 44,100 Hz, 16-bit Signed Stereo, 1,024-byte periods (256 frames =
+    5.80 ms). 8 fixed TX DMA slots (2 pages); keeps &le;4 periods (~23.2 ms) in flight.</li>
+    <li><b>Software Mixer:</b> Up to 4 simultaneous WaveOut clients (each with a 64 KB dynamically
+    allocated fixed ring, 16.16 linear resampler, and per-client L/R volume) mixed together with
+    the DirectSound primary buffer. Sample-accurate <code>bytes_played</code> advances strictly on
+    <code>txq.used</code> completions.</li>
+    <li><b>Native DirectSound VxD HAL:</b> Registers COM <code>IDsDriver</code> /
+    <code>IDsDriverBuffer</code> directly with Microsoft's <code>DSOUND.VXD</code>
+    (Device ID <code>0x357E</code>). Exposes a 32 KB <code>PR_SHARED</code> fixed/locked primary
+    circular ring pumped by a 4 ms Ring-0 VMM global timeout, achieving ~25&ndash;40 ms gaming
+    latency instead of 200+ ms WaveOut emulation lag.</li>
+  </ul>
+
+  <h3>Capture Path (Stream 1 &mdash; Input / WaveIn)</h3>
+  <ul>
+    <li><b>On-Demand Lifecycle:</b> Discovers <code>VIRTIO_SND_D_INPUT</code> via
+    <code>VIRTIO_SND_R_PCM_INFO</code> at boot, but leaves the host PipeWire capture stream closed
+    until an app calls <code>waveInOpen</code> (<code>SET_PARAMS + PREPARE</code>) and
+    <code>waveInStart</code> (<code>PCM_START</code> + posts 4&times;1024 B RX DMA slots).
+    <code>waveInReset</code> issues <code>STOP + RELEASE + SET_PARAMS + PREPARE</code> to flush
+    queued QEMU RX buffers; <code>waveInClose</code> sends <code>PCM_RELEASE</code> so the host mic
+    returns to idle.</li>
+    <li><b>Capture Ring &amp; Resampler:</b> 32 KB S16 stereo ring (~185 ms buffer) with 16.16
+    linear resampler converting hardware capture to any guest PCM format (4,000&ndash;48,000 Hz,
+    8/16-bit, Mono/Stereo). Handles QEMU <code>return_rx_buffer()</code>'s packed status offset on
+    partial RX periods.</li>
+    <li><b>Cross-CR3 Memory Safety:</b> Capture buffers are locked at task time via
+    <code>_LinPageLock(..., PAGEMAPGLOBAL | PAGEMARKDIRTY)</code> (<code>owner_slot=0xFE</code>,
+    shared 96-slot lock pool) so Ring-0 writes never fault across Win32 process switches and VMM
+    never discards freshly recorded pages as clean. Ring-0 re-verifies PTE Present+Writable
+    (<code>pte &amp; 3 == 3</code>) under <code>CLI</code> before every copy.</li>
+  </ul>
+
+  <h2>2. 16-Bit Multimedia Driver: <code>viosnd9.drv</code></h2>
+  <p>PRELOAD FIXED 16-bit NE DLL registered in <code>SYSTEM.INI [drivers]</code> as
+  <code>wave=viosnd9.drv</code> and <code>mixer=viosnd9.drv</code>. Communicates with
+  <code>viosnd9.vxd</code> over Protected-Mode API <code>INT 2Fh AX=1684h BX=0x5356</code>
+  (opcodes <code>0x0001</code>&ndash;<code>0x001A</code>).</p>
+  <table class="grid">
+    <tr>
+      <th>Export</th>
+      <th>Ordinal</th>
+      <th>Function</th>
+    </tr>
+    <tr>
+      <td><code>WEP</code> / <code>DriverProc</code></td>
+      <td>1, 2</td>
+      <td>DLL load/free; unconditionally stops timers and closes leaked VxD WaveOut/WaveIn slots on unload.</td>
+    </tr>
+    <tr class="alt">
+      <td><code>wodMessage</code></td>
+      <td>3</td>
+      <td>WaveOut playback (1-shot fast sync copy + <code>PAGEMAPGLOBAL</code> looping circular buffers for Galaxy/WinMM games).</td>
+    </tr>
+    <tr>
+      <td><code>mxdMessage</code></td>
+      <td>4</td>
+      <td>Win98 Mixer API exposing per-host-sink Master Volume/Mute, Win98 Wave Volume/Mute, and Linux Portal Apps fader.</td>
+    </tr>
+    <tr class="alt">
+      <td><code>widMessage</code></td>
+      <td>5</td>
+      <td>WaveIn capture (<code>WIDM_GETNUMDEVS..WIDM_GETPOS</code>), frame-aligned buffer sizing, batched <code>WIM_DATA</code> callbacks.</td>
+    </tr>
+  </table>
+  <p><b>Interrupt Stack &amp; Concurrency Discipline:</b> WaveOut and WaveIn use separate atomic
+  <code>XCHG</code> locks (<code>g_out_lock</code>, <code>g_in_lock</code>), never held across
+  blocking VMM page-locks or <code>DRIVERCALLBACK</code>. All reset/stop/timer drains run in
+  8-header batches, keeping 16-bit stack frames tiny (<code>viosnd_timer_cb</code> = 40 B,
+  <code>widMessage</code> = 88 B, <code>wodMessage</code> = 114 B).</p>
+
+  <h2>3. Host PipeWire Sync: <code>win98-audio-sync</code></h2>
+  <p>Host daemon maintaining IVSHMEM <code>+0x00F01000</code> (<code>SND9</code>) before QEMU boots:
+  enumerates up to 8 real PipeWire sinks (names, volume, balance, mute, default sink), polls
+  <code>wpctl</code>/<code>pw-dump</code> changes into <code>host_seq</code> (250 ms poll in
+  <code>viosnd9.drv</code> fires <code>MM_MIXM_CONTROL_CHANGE</code> to update <code>SNDVOL32</code>
+  live), and drains guest SPSC mixer commands (<code>SET_MASTER</code>, <code>SET_DEFAULT</code>,
+  <code>SET_APPS</code>). QEMU's <code>-audiodev pipewire</code> runs at PipeWire's native 48 kHz
+  clock with <code>out.latency = 2&times;quantum</code> and <code>out.buffer-length = 3&times;quantum</code>
+  to avoid 44.1/48 kHz fractional underrun crackle.</p>
+
+  <div class="footer">
+    <a href="drivers_gpu.html">&larr; GPU/3D Stack</a> |
+    Next: <a href="ivshmem.html">16 MB IVSHMEM Memory Map &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>

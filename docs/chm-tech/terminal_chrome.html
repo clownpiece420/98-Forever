@@ -1,0 +1,140 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">
+<title>Native Win32 Terminal Chrome</title>
+<link rel="stylesheet" type="text/css" href="style.css">
+</head>
+<body>
+
+<div class="banner">
+  <h1>Native Win32 Terminal Chrome</h1>
+  <div class="sub">Split-plane architecture: authentic Windows 98 Win32 chrome wrapping chromeless libvte-2.91</div>
+</div>
+
+<div class="navbar">
+  <a href="index.html">Overview</a> |
+  <a href="drivers_core.html">Core Drivers</a> |
+  <a href="drivers_gpu.html">GPU/3D</a> |
+  <a href="drivers_audio.html">Audio</a> |
+  <a href="ivshmem.html">IVSHMEM</a> |
+  <a href="ipc_daemons.html">IPC/Daemons</a> |
+  <a href="vm_enhancements.html">VM/Timers</a> |
+  <a href="compositor.html">Compositor</a> |
+  <b>Terminal</b>
+</div>
+
+<div class="content">
+  <h2>1. Split-Plane Rationale</h2>
+  <p>Windows 98 SE lacks native Unicode text rendering (GDI is ANSI/CP1252 without
+  <code>unicows</code>), PTY semantics, 24-bit TrueColor, and modern xterm/VT sequences.
+  Conversely, theming a Linux GTK/Qt terminal to mimic Windows 98 looks foreign next to real Win98
+  menus, scrollbars, and dialogs.</p>
+  <p>The appliance splits the terminal into two decoupled planes communicating over the Portal
+  protocol:</p>
+<pre>Win98 Guest (portal98.exe)                    Debian Host (portal-hostd + portal-term.py)
++-----------------------------------+         +-----------------------------------------+
+| Authentic Win98 Chrome Plane      |  TCP    | Chromeless Content Plane                |
+|  - Real Win32 HMENU menu bar      |  :9898  |  - GTK3 window + libvte-2.91 widget     |
+|    (File/Edit/View/Settings/Help) | &lt;-----&gt; |    (zero GTK menubar/tabs/scrollbar)    |
+|  - Native WS_VSCROLL scrollbar    |  PT98   |  - Full UTF-8, CJK, emoji, TrueColor,   |
+|  - Native ChooseColorA dialog     |         |    xterm-256color, mouse reporting      |
+|  - Native TrackPopupMenu r-click  |  Unix   |  - Owner-only 0600 PORTAL_TERM_SOCK     |
+|  - Client area = Stage-3 DMA-BUF  |  &lt;----&gt; |  - ~/.config/win98-portal/terminal.json |
++-----------------------------------+         +-----------------------------------------+</pre>
+
+  <h2>2. Host Content Plane: <code>portal-term.py</code></h2>
+  <ul>
+    <li><b>Widget:</b> Spawns a single borderless GTK3 window containing a bare
+    <code>Vte.Terminal</code> (<code>libvte-2.91</code>) running the user's login shell with
+    10,000-line scrollback, mouse wheel/click reporting for TUI apps (<code>vim</code>,
+    <code>tmux</code>, <code>htop</code>), and full Unicode/TrueColor support.</li>
+    <li><b>Control Socket (<code>PORTAL_TERM_SOCK</code>):</b> <code>portal-hostd</code> creates a
+    per-session Unix stream socket in <code>/run/win98-appliance/</code> with mode <code>0600</code>
+    (owner-only) and passes its path via environment variable. <code>portal-term.py</code> speaks a
+    line-oriented JSON/command protocol to <code>portal-hostd</code> on that socket, which bridges
+    it to <code>PT98</code> binary packets on <code>:9898</code>.</li>
+    <li><b>Persistence:</b> Settings save atomically to
+    <code>~/.config/win98-portal/terminal.json</code> and apply immediately to live terminals:
+    7 built-in palettes (<i>Win98 Classic</i>, <i>High Contrast</i>, <i>Green Phosphor</i>,
+    <i>Amber CRT</i>, <i>Classic Blue</i>, <i>Modern Dark</i>, <i>Classic Light</i>), custom FG/BG
+    RGB, monospace font family &amp; size (7&ndash;32 pt), cursor shape (block / I-beam / underline)
+    + blink, and scrollbar visibility.</li>
+  </ul>
+
+  <h2>3. Guest Chrome Plane: <code>portal98.exe</code></h2>
+  <p>When a session opens with <code>app == "term"</code>, <code>portal98.exe</code> attaches real
+  Win98 Win32 controls around the Stage-3 client rect:</p>
+  <ul>
+    <li><b>Menu Bar (<code>HMENU</code>):</b> Real Windows 98 menus (<code>File</code>,
+    <code>Edit</code>, <code>View</code>, <code>Settings</code>, <code>Help</code>) rendered by
+    Win98 <code>USER32.DLL</code>. Checkmarks and radio dots stay synchronized with host state via
+    <code>PMSG_TERM_STATE</code>.</li>
+    <li><b>Native Scrollbar (<code>WS_VSCROLL</code>):</b> Real Win32 vertical scrollbar styled by
+    the active Windows 98 theme. VTE's <code>GtkAdjustment</code> signals
+    (<code>value-changed</code> / <code>changed</code>) coalesce in <code>portal-hostd</code> into
+    <code>PMSG_TERM_SCROLL</code>, updating <code>SetScrollInfo()</code>; Win32
+    <code>WM_VSCROLL</code> drags/clicks send <code>PTERM_SET_SCROLL</code> back to VTE.</li>
+    <li><b>Native Color Picker:</b> Custom Foreground/Background menu items invoke Win98's native
+    <code>COMDLG32!ChooseColorA</code> dialog and push the chosen <code>0x00RRGGBB</code> value via
+    <code>PTERM_SET_CUSTOM_FG</code> / <code>PTERM_SET_CUSTOM_BG</code>.</li>
+    <li><b>Right-Click Context Menu:</b> Right-clicking inside VTE (when the running TUI app has
+    not captured mouse buttons) emits <code>PMSG_TERM_CTXMENU</code> with client-relative
+    coordinates. <code>portal98.exe</code> maps those coordinates via <code>ClientToScreen</code>
+    (avoiding pointer/client-origin mismatch) and opens a native Win32 <code>TrackPopupMenu</code>
+    (Copy, Paste, Clear, Zoom, Settings).</li>
+  </ul>
+
+  <h2>4. Terminal Protocol Reference (<code>portal_proto.h</code>)</h2>
+  <table class="grid">
+    <tr>
+      <th>Message / Subcommand</th>
+      <th>ID</th>
+      <th>Direction</th>
+      <th>Payload / Action</th>
+    </tr>
+    <tr>
+      <td><code>PMSG_TERM_CMD</code></td>
+      <td><code>20</code></td>
+      <td>Win98 &rarr; Host</td>
+      <td><code>portal_term_cmd_t</code> dispatching <code>PTERM_*</code> actions <code>1..14</code>:
+      <code>COPY (1)</code>, <code>PASTE (2)</code>, <code>CLEAR (3)</code>,
+      <code>ZOOM_IN/OUT/RESET (4..6)</code>, <code>SET_SCHEME (7)</code>,
+      <code>SET_FONT_NAME/SIZE (8..9)</code>, <code>SET_CUSTOM_FG/BG (10..11)</code>,
+      <code>SET_CURSOR (12)</code>, <code>SET_SCROLLBAR (13)</code>, <code>SET_SCROLL (14)</code>.</td>
+    </tr>
+    <tr class="alt">
+      <td><code>PMSG_TERM_STATE</code></td>
+      <td><code>126</code></td>
+      <td>Host &rarr; Win98</td>
+      <td>Active palette index, font name/size, cursor shape/blink, scrollbar flag; updates Win32 menu checkmarks.</td>
+    </tr>
+    <tr>
+      <td><code>PMSG_TERM_SCROLL</code></td>
+      <td><code>127</code></td>
+      <td>Host &rarr; Win98</td>
+      <td>Coalesced VTE <code>GtkAdjustment</code> <code>(lower, upper, page_size, value)</code> driving Win32 <code>SetScrollInfo</code>.</td>
+    </tr>
+    <tr class="alt">
+      <td><code>PMSG_TERM_CTXMENU</code></td>
+      <td><code>128</code></td>
+      <td>Host &rarr; Win98</td>
+      <td>Client-local <code>(x, y)</code> + selection state; triggers native Win32 <code>TrackPopupMenu</code>.</td>
+    </tr>
+  </table>
+
+  <div class="note">
+    <b>Note &mdash; Generalizing Chrome Offload:</b> The same split-plane mechanism (Stage-3
+    chromeless DMA-BUF client + Win32 chrome owned by <code>portal98.exe</code>) allows any Linux
+    application to reuse authentic Windows 98 menus, scrollbars, and common dialogs without porting
+    its engine to Win9x APIs.
+  </div>
+
+  <div class="footer">
+    <a href="compositor.html">&larr; Stage-3 Compositor</a> |
+    Return to: <a href="index.html">Architecture Overview &rarr;</a>
+  </div>
+</div>
+
+</body>
+</html>
