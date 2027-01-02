@@ -1813,10 +1813,17 @@ static int __cdecl fs_attrib(ifs_ioreq_t *pir) {
         if (fl == SET_ATTRIBUTES) {
             err = p9_getattr(fid, &attr);
             if (!err) {
-                u32 new_mode = attr.mode & 07777u;
-                if (pir->ir_length & FA_READONLY) new_mode &= ~0222u;
-                else new_mode |= 0200u;
-                err = p9_setattr(fid, P9_SETATTR_MODE, new_mode, 0, 0, 0);
+                if ((attr.mode & P9_S_IFMT) != P9_S_IFDIR) {
+                    u32 new_mode = attr.mode & 07777u;
+                    if (pir->ir_length & FA_READONLY) new_mode &= ~0222u;
+                    else new_mode |= 0200u;
+                    err = p9_setattr(fid, P9_SETATTR_MODE, new_mode, 0, 0, 0);
+                } else if (!(pir->ir_length & FA_READONLY) && !(attr.mode & 0200u)) {
+                    /* Windows Explorer sets DOS FA_READONLY on folders to trigger
+                     * desktop.ini (e.g. Enable Thumbnail View / custom icons). Never
+                     * strip POSIX write bits (0222) from Linux directories! */
+                    err = p9_setattr(fid, P9_SETATTR_MODE, (attr.mode & 07777u) | 0200u, 0, 0, 0);
+                }
             }
         } else if (fl == SET_ATTRIB_MODIFY_DATETIME) {
             u64 sec = dostime_to_unix_sec(pir->ir_aux2);

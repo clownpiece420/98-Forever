@@ -4369,31 +4369,40 @@ static void fp_bring_to_front(HWND hwnd) {
     }
 }
 
+static void CALLBACK fp_deferred_resize(HWND hwnd, UINT uMsg, UINT idEvent, DWORD dwTime) {
+    RECT wr, wa;
+    (void)uMsg;
+    (void)dwTime;
+    KillTimer(hwnd, idEvent);
+    if (!IsWindow(hwnd)) return;
+    /* Deferring MoveWindow past CDN_INITDONE lets COMDLG32.DLL initialize its
+     * OFN_ENABLESIZING layout anchors first, so SHELLDLL_DefView and the bottom
+     * controls expand edge-to-edge cleanly without empty gray margins. */
+    if (GetWindowRect(hwnd, &wr) && SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
+        int cw = wr.right - wr.left;
+        int ch = wr.bottom - wr.top;
+        int max_w = (wa.right - wa.left) - 48;
+        int max_h = (wa.bottom - wa.top) - 48;
+        int tw = (cw < 560) ? 560 : cw;
+        int th = (ch < 400) ? 400 : ch;
+        int x, y;
+        if (tw > max_w && max_w > cw) tw = max_w;
+        if (th > max_h && max_h > ch) th = max_h;
+        x = wa.left + ((wa.right - wa.left) - tw) / 2;
+        y = wa.top  + ((wa.bottom - wa.top) - th) / 2;
+        if (x < wa.left) x = wa.left;
+        if (y < wa.top)  y = wa.top;
+        MoveWindow(hwnd, x, y, tw, th, TRUE);
+    }
+}
+
 static UINT CALLBACK fp_ofn_hook(HWND hdlg, UINT msg, WPARAM wp, LPARAM lp) {
     (void)wp;
     if (msg == WM_NOTIFY) {
         const NMHDR *nh = (const NMHDR *)lp;
         if (nh && nh->code == CDN_INITDONE) {
             HWND top = GetParent(hdlg);
-            RECT wr, wa;
             if (!top) top = hdlg;
-            /* Give OFN_ENABLESIZING dialogs a comfortable default size (~560x400)
-             * so native 96x96 Thumbnails and long filenames fit cleanly without
-             * having to drag the gripper every time. */
-            if (GetWindowRect(top, &wr) && SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
-                int cw = wr.right - wr.left;
-                int ch = wr.bottom - wr.top;
-                int max_w = (wa.right - wa.left) - 48;
-                int max_h = (wa.bottom - wa.top) - 48;
-                int tw = (cw < 560) ? 560 : cw;
-                int th = (ch < 400) ? 400 : ch;
-                if (tw > max_w && max_w > cw) tw = max_w;
-                if (th > max_h && max_h > ch) th = max_h;
-                if (tw != cw || th != ch) {
-                    SetWindowPos(top, NULL, 0, 0, tw, th,
-                                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-            }
             EnterCriticalSection(&g_fp_cs);
             g_fp_active_hwnd = top;
             if (g_fp_cancelled) {
@@ -4402,6 +4411,7 @@ static UINT CALLBACK fp_ofn_hook(HWND hdlg, UINT msg, WPARAM wp, LPARAM lp) {
             }
             LeaveCriticalSection(&g_fp_cs);
             fp_bring_to_front(top);
+            SetTimer(top, 701u, 20u, fp_deferred_resize);
         }
     }
     return 0;
