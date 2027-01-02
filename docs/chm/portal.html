@@ -71,6 +71,21 @@
     <li>Pointer-accurate right-click context menu (Copy, Paste, Select All, Clear).</li>
   </ul>
 
+  <h2>5. Native Windows 98 File Picker for Linux Apps</h2>
+  <p><code>portal-xdg-openuri</code> exposes <code>org.freedesktop.portal.FileChooser</code> (v3) on
+  the private portal D-Bus session so Chromium, Electron (Discord, VS Code), Firefox, and GTK/Qt
+  apps open the real Windows 98 SE <b>Open</b>, <b>Save As</b>, and <b>Browse for Folder</b> dialogs
+  (via <code>COMDLG32.DLL</code> / <code>SHELL32.DLL</code> in <code>TRAY98.EXE</code>):</p>
+  <ul>
+    <li>Pick or save files directly on <code>L:\</code> (Linux home), <code>C:\</code>, mounted host
+    drives (<code>M:</code>&ndash;<code>Z:</code>), or SMB/NFS network shares with automatic UTF-8
+    alias translation.</li>
+    <li>Supports multi-file selection, MIME and glob file-type filters, suggested Save As filenames,
+    and remote cancellation if the Linux app closes.</li>
+    <li>To bypass the Win98 file picker for a single Linux command, run with
+    <code>GTK_USE_PORTAL=0 NO_CHROME_XDG_PORTAL_FILE_DIALOG=1</code>.</li>
+  </ul>
+
   <div class="footer">
     <a href="integration.html">&larr; Host Integration</a> |
     Next: <a href="media.html">Drives, ISOs &amp; Removable Media &rarr;</a>

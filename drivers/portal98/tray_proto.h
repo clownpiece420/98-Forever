@@ -53,6 +53,8 @@
 #define TMSG_MEDIA_STATE    14u  /* Host pushes live CD/Floppy/Host Drives/Virtual Disks state (#71) */
 #define TMSG_TIME_SYNC      15u  /* Host pushes NTP/wall-clock local time -> Win98 SetLocalTime (#53) */
 #define TMSG_POWER_STATE    16u  /* Host pushes screensaver/DPMS inhibit & wake state -> Win98 (#30) */
+#define TMSG_FILE_PICK_REQ  17u  /* Host requests native Win98 Open/Save/Folder dialog (XDG FileChooser) */
+#define TMSG_FILE_PICK_CANCEL 18u /* Host cancels an active Win98 file picker dialog */
 
 /* Message types: Win98 -> Host */
 #define TMSG_HELLO          100u
@@ -66,6 +68,7 @@
 #define TMSG_MEDIA_REQ      108u /* Win98 Drives & Media Control Panel action request (#71) */
 #define TMSG_TIME_SET       109u /* Win98 user changed clock (WM_TIMECHANGE) -> sync host & CMOS (#53) */
 #define TMSG_POWER_SYNC     110u /* Win98 reports monitor-off timeout, screensaver state & gamepad activity (#30) */
+#define TMSG_FILE_PICK_RES  111u /* Win98 replies with selected path(s) or cancel from FileChooser */
 
 /* Click button codes */
 #define TCLICK_LEFT         0u
@@ -142,6 +145,21 @@
 #define TPWR_FLAG_FORCE_OFF   0x02u /* Explicit Win98 monitor power-off request */
 #define TPWR_FLAG_FORCE_ON    0x04u /* Explicit Win98 monitor wake request */
 #define TPWR_FLAG_GAMEPAD_ACT 0x08u /* Active Win98 joystick/gamepad movement detected */
+
+/* Native Win98 SE XDG FileChooser Portal constants (proto v8+) */
+#define TFILE_OP_OPEN           0u    /* COMDLG32 GetOpenFileNameA */
+#define TFILE_OP_SAVE           1u    /* COMDLG32 GetSaveFileNameA */
+#define TFILE_OP_DIR            2u    /* SHELL32 SHBrowseForFolderA */
+
+#define TFILE_FLAG_MULTIPLE     0x01u /* OFN_ALLOWMULTISELECT | OFN_EXPLORER */
+#define TFILE_FLAG_OVERWRITE    0x02u /* OFN_OVERWRITEPROMPT (SaveFile) */
+
+#define TFILE_RES_OK            0u    /* User selected path(s) */
+#define TFILE_RES_CANCEL        1u    /* User cancelled dialog */
+#define TFILE_RES_ERR           2u    /* Error / unsupported / busy */
+
+#define TFILE_MAX_FILTER_BYTES  4096u
+#define TFILE_MAX_RES_BYTES     32768u
 
 /* Seamless .deb Package Setup Wizard constants (#65) */
 #define TDEB_MAX_SM_FOLDERS 24u
@@ -491,6 +509,33 @@ typedef struct tray_power_sync {
     uint8_t  pad0;
     uint16_t pad1;
 } tray_power_sync_t;
+
+/* Host -> Guest Native Win98 File/Folder Picker Request (proto v8+) */
+typedef struct tray_file_pick_req {
+    uint32_t req_id;
+    uint8_t  op;                   /* TFILE_OP_* */
+    uint8_t  flags;                /* TFILE_FLAG_* */
+    uint16_t filter_len;           /* Byte length of Win32 double-NUL filter blob following */
+    char     title[96];            /* CP1252 dialog caption */
+    char     init_dir[260];        /* CP1252 initial directory (e.g. "L:\\Downloads") */
+    char     init_name[128];       /* CP1252 initial filename (SaveFile) */
+    /* Followed immediately by filter_len bytes of Win32 double-NUL filter string */
+} tray_file_pick_req_t;
+
+/* Host -> Guest Cancel Active Win98 File Picker */
+typedef struct tray_file_pick_cancel {
+    uint32_t req_id;
+} tray_file_pick_cancel_t;
+
+/* Guest -> Host Native Win98 File/Folder Picker Result (proto v8+) */
+typedef struct tray_file_pick_res {
+    uint32_t req_id;
+    uint8_t  status;               /* TFILE_RES_* */
+    uint8_t  pad;
+    uint16_t path_count;           /* Count of NUL-terminated full CP1252 paths following */
+    uint32_t data_len;             /* Total byte length of NUL-separated full paths following */
+    /* Followed immediately by data_len bytes: "L:\\dir\\a.png\0L:\\dir\\b.png\0" */
+} tray_file_pick_res_t;
 
 #pragma pack(pop)
 

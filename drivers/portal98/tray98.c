@@ -21,6 +21,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <winnetwk.h>
@@ -79,8 +80,6 @@ typedef struct {
     WORD  wPad;
 } IFS_INT21_REQ;
 
-extern void WINAPI SHChangeNotify(LONG wEventId, UINT uFlags, LPCVOID dwItem1, LPCVOID dwItem2);
-
 typedef char _chk_tray_sysmon_data_sz[(sizeof(tray_sysmon_data_t) == 196) ? 1 : -1];
 typedef char _chk_tray_proc_info_sz[(sizeof(tray_proc_info_t) == 128) ? 1 : -1];
 typedef char _chk_tray_deb_info_sz[(sizeof(tray_deb_info_t) == 904) ? 1 : -1];
@@ -94,6 +93,9 @@ typedef char _chk_tray_media_req_sz[(sizeof(tray_media_req_t) == 492) ? 1 : -1];
 typedef char _chk_tray_time_msg_sz[(sizeof(tray_time_msg_t) == 8) ? 1 : -1];
 typedef char _chk_tray_power_state_sz[(sizeof(tray_power_state_t) == 4) ? 1 : -1];
 typedef char _chk_tray_power_sync_sz[(sizeof(tray_power_sync_t) == 12) ? 1 : -1];
+typedef char _chk_tray_fp_req_sz[(sizeof(tray_file_pick_req_t) == 492) ? 1 : -1];
+typedef char _chk_tray_fp_cancel_sz[(sizeof(tray_file_pick_cancel_t) == 4) ? 1 : -1];
+typedef char _chk_tray_fp_res_sz[(sizeof(tray_file_pick_res_t) == 12) ? 1 : -1];
 
 #ifndef SPI_GETSCREENSAVETIMEOUT
 #define SPI_GETSCREENSAVETIMEOUT   0x000E
@@ -4282,6 +4284,389 @@ static void tray_sync_power_state(uint8_t extra_flags, int force_send) {
     }
 }
 
+/* ==========================================================================
+ * Native Windows 98 SE XDG FileChooser Portal Worker (proto v8+)
+ * ========================================================================== */
+static CRITICAL_SECTION g_fp_cs;
+static uint32_t         g_fp_active_req  = 0u;
+static HWND             g_fp_active_hwnd = NULL;
+static int              g_fp_cancelled   = 0;
+
+typedef struct file_pick_job {
+    tray_file_pick_req_t hdr;
+    char                 filter_buf[TFILE_MAX_FILTER_BYTES + 4u];
+} file_pick_job_t;
+
+static void fp_bring_to_front(HWND hwnd) {
+    HWND fg;
+    DWORD cur_tid, fg_tid;
+    RECT wr, wa;
+    int w, h, x, y;
+    if (!hwnd || !IsWindow(hwnd)) return;
+    /* Center cleanly on the Win98 work area so hwndOwner=NULL dialogs never jam at (0,0) */
+    if (GetWindowRect(hwnd, &wr) && SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
+        w = wr.right - wr.left;
+        h = wr.bottom - wr.top;
+        x = wa.left + ((wa.right - wa.left) - w) / 2;
+        y = wa.top  + ((wa.bottom - wa.top) - h) / 2;
+        if (x < wa.left) x = wa.left;
+        if (y < wa.top)  y = wa.top;
+        SetWindowPos(hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    fg = GetForegroundWindow();
+    cur_tid = GetCurrentThreadId();
+    fg_tid  = fg ? GetWindowThreadProcessId(fg, NULL) : 0u;
+    if (fg_tid && fg_tid != cur_tid) {
+        AttachThreadInput(fg_tid, cur_tid, TRUE);
+    }
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    if (fg_tid && fg_tid != cur_tid) {
+        AttachThreadInput(fg_tid, cur_tid, FALSE);
+    }
+}
+
+static UINT CALLBACK fp_ofn_hook(HWND hdlg, UINT msg, WPARAM wp, LPARAM lp) {
+    (void)wp;
+    if (msg == WM_NOTIFY) {
+        const NMHDR *nh = (const NMHDR *)lp;
+        if (nh && nh->code == CDN_INITDONE) {
+            HWND top = GetParent(hdlg);
+            if (!top) top = hdlg;
+            EnterCriticalSection(&g_fp_cs);
+            g_fp_active_hwnd = top;
+            if (g_fp_cancelled) {
+                PostMessageA(top, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
+                PostMessageA(top, WM_CLOSE, 0, 0);
+            }
+            LeaveCriticalSection(&g_fp_cs);
+            fp_bring_to_front(top);
+        }
+    }
+    return 0;
+}
+
+static int CALLBACK fp_bff_cb(HWND hwnd, UINT uMsg, LPARAM lParam, LPARAM lpData) {
+    (void)lParam;
+    if (uMsg == BFFM_INITIALIZED) {
+        const char *init_dir = (const char *)lpData;
+        if (init_dir && init_dir[0]) {
+            SendMessageA(hwnd, BFFM_SETSELECTIONA, TRUE, (LPARAM)init_dir);
+        }
+        EnterCriticalSection(&g_fp_cs);
+        g_fp_active_hwnd = hwnd;
+        if (g_fp_cancelled) {
+            PostMessageA(hwnd, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
+            PostMessageA(hwnd, WM_CLOSE, 0, 0);
+        }
+        LeaveCriticalSection(&g_fp_cs);
+        fp_bring_to_front(hwnd);
+    }
+    return 0;
+}
+
+static void fp_send_result(uint32_t req_id, uint8_t status, uint16_t count,
+                           const char *paths_buf, uint32_t data_len) {
+    uint32_t tot = (uint32_t)sizeof(tray_file_pick_res_t) + data_len;
+    uint8_t *pkt = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, tot);
+    tray_file_pick_res_t *res;
+    if (!pkt) return;
+    res = (tray_file_pick_res_t *)pkt;
+    m_zero(res, sizeof(*res));
+    res->req_id     = req_id;
+    res->status     = status;
+    res->path_count = count;
+    res->data_len   = data_len;
+    if (data_len > 0u && paths_buf) {
+        m_copy(pkt + sizeof(tray_file_pick_res_t), paths_buf, data_len);
+    }
+    send_host_msg(TMSG_FILE_PICK_RES, pkt, tot);
+    HeapFree(GetProcessHeap(), 0, pkt);
+}
+
+static void fp_sanitize_filename(char *dst, const char *src, size_t cap) {
+    size_t i = 0, o = 0;
+    if (!cap) return;
+    while (src && src[i] && o + 1u < cap) {
+        unsigned char c = (unsigned char)src[i++];
+        if (c < 32u || c == '\\' || c == '/' || c == ':' || c == '*' ||
+            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            continue;
+        }
+        dst[o++] = (char)c;
+    }
+    dst[o] = '\0';
+}
+
+static void fp_resolve_init_dir(char *out, size_t cap, const char *req_dir) {
+    DWORD attr;
+    if (req_dir && req_dir[0]) {
+        attr = GetFileAttributesA(req_dir);
+        if (attr != 0xFFFFFFFFu && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            s_copy(out, req_dir, cap);
+            return;
+        }
+    }
+    attr = GetFileAttributesA("L:\\");
+    if (attr != 0xFFFFFFFFu && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        s_copy(out, "L:\\", cap);
+        return;
+    }
+    s_copy(out, "C:\\", cap);
+}
+
+static DWORD WINAPI fp_worker_proc(LPVOID lp) {
+    file_pick_job_t *job = (file_pick_job_t *)lp;
+    char init_dir[260];
+    char *file_buf = NULL;
+    char *out_buf  = NULL;
+    uint32_t out_len = 0u;
+    uint16_t path_cnt = 0u;
+    uint8_t status = TFILE_RES_CANCEL;
+
+    if (!job) return 0;
+
+    fp_resolve_init_dir(init_dir, sizeof(init_dir), job->hdr.init_dir);
+
+    if (job->hdr.op == TFILE_OP_DIR) {
+        BROWSEINFOA bi;
+        char disp[MAX_PATH];
+        char picked[MAX_PATH];
+        LPITEMIDLIST pidl;
+
+        m_zero(&bi, sizeof(bi));
+        m_zero(disp, sizeof(disp));
+        m_zero(picked, sizeof(picked));
+        bi.hwndOwner      = NULL;
+        bi.pszDisplayName = disp;
+        bi.lpszTitle      = job->hdr.title[0] ? job->hdr.title : "Select Folder";
+        bi.ulFlags        = BIF_RETURNONLYFSDIRS;
+        bi.lpfn           = fp_bff_cb;
+        bi.lParam         = (LPARAM)init_dir;
+
+        pidl = SHBrowseForFolderA(&bi);
+        if (pidl) {
+            if (SHGetPathFromIDListA(pidl, picked) && picked[0]) {
+                uint32_t plen = (uint32_t)s_len(picked) + 1u;
+                out_buf = (char *)HeapAlloc(GetProcessHeap(), 0, plen);
+                if (out_buf) {
+                    m_copy(out_buf, picked, plen);
+                    out_len  = plen;
+                    path_cnt = 1u;
+                    status   = TFILE_RES_OK;
+                } else {
+                    status = TFILE_RES_ERR;
+                }
+            }
+            {
+                IMalloc *pm = NULL;
+                if (SUCCEEDED(SHGetMalloc(&pm)) && pm) {
+                    pm->lpVtbl->Free(pm, pidl);
+                    pm->lpVtbl->Release(pm);
+                }
+            }
+        }
+    } else {
+        OPENFILENAMEA ofn;
+        char def_ext[16];
+        BOOL ok;
+        const char *flt = (job->hdr.filter_len >= 4u)
+                          ? job->filter_buf
+                          : "All Files (*.*)\0*.*\0";
+
+        file_buf = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, TFILE_MAX_RES_BYTES);
+        out_buf  = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, TFILE_MAX_RES_BYTES);
+        if (!file_buf || !out_buf) {
+            status = TFILE_RES_ERR;
+        } else {
+            m_zero(def_ext, sizeof(def_ext));
+            if (job->hdr.init_name[0]) {
+                fp_sanitize_filename(file_buf, job->hdr.init_name, 128u);
+                if (job->hdr.op == TFILE_OP_SAVE) {
+                    /* Extract default extension (up to 10 alnum chars) for Save As auto-append */
+                    size_t nlen = s_len(file_buf);
+                    size_t j = nlen;
+                    while (j > 0u && file_buf[j - 1u] != '.') j--;
+                    if (j > 1u && j < nlen && (nlen - j) <= 10u) {
+                        size_t k, valid_ext = 1u;
+                        for (k = j; k < nlen; k++) {
+                            char ch = file_buf[k];
+                            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                                  (ch >= '0' && ch <= '9'))) {
+                                valid_ext = 0u;
+                                break;
+                            }
+                        }
+                        if (valid_ext) s_copy(def_ext, file_buf + j, sizeof(def_ext));
+                    }
+                }
+            }
+
+            m_zero(&ofn, sizeof(ofn));
+            ofn.lStructSize     = OPENFILENAME_SIZE_VERSION_400A;
+            ofn.hwndOwner       = NULL;
+            ofn.lpstrFilter     = flt;
+            ofn.nFilterIndex    = 1;
+            ofn.lpstrFile       = file_buf;
+            ofn.nMaxFile        = TFILE_MAX_RES_BYTES - 2u;
+            ofn.lpstrInitialDir = init_dir;
+            ofn.lpstrTitle      = job->hdr.title[0]
+                                  ? job->hdr.title
+                                  : ((job->hdr.op == TFILE_OP_SAVE) ? "Save As" : "Open");
+            ofn.lpfnHook        = fp_ofn_hook;
+            if (def_ext[0]) ofn.lpstrDefExt = def_ext;
+
+            if (job->hdr.op == TFILE_OP_SAVE) {
+                ofn.Flags = OFN_EXPLORER | OFN_ENABLEHOOK | OFN_PATHMUSTEXIST |
+                            OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+                if (job->hdr.flags & TFILE_FLAG_OVERWRITE) {
+                    ofn.Flags |= OFN_OVERWRITEPROMPT;
+                }
+                ok = GetSaveFileNameA(&ofn);
+            } else {
+                ofn.Flags = OFN_EXPLORER | OFN_ENABLEHOOK | OFN_FILEMUSTEXIST |
+                            OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+                if (job->hdr.flags & TFILE_FLAG_MULTIPLE) {
+                    ofn.Flags |= OFN_ALLOWMULTISELECT;
+                }
+                ok = GetOpenFileNameA(&ofn);
+            }
+
+            if (ok && file_buf[0]) {
+                size_t first_len = s_len(file_buf);
+                if ((job->hdr.op == TFILE_OP_OPEN) &&
+                    (job->hdr.flags & TFILE_FLAG_MULTIPLE) &&
+                    file_buf[first_len + 1u] != '\0') {
+                    /* Expand Win32 Explorer multi-select: dir\0f1\0f2\0\0 -> full NUL-separated paths */
+                    const char *dir = file_buf;
+                    const char *p   = file_buf + first_len + 1u;
+                    int need_slash  = (first_len > 0u && dir[first_len - 1u] != '\\');
+                    while (*p) {
+                        size_t fl = s_len(p);
+                        uint32_t entry_len = (uint32_t)(first_len + (need_slash ? 1u : 0u) + fl + 1u);
+                        if (out_len + entry_len > TFILE_MAX_RES_BYTES) break;
+                        m_copy(out_buf + out_len, dir, first_len);
+                        out_len += (uint32_t)first_len;
+                        if (need_slash) out_buf[out_len++] = '\\';
+                        m_copy(out_buf + out_len, p, fl + 1u);
+                        out_len += (uint32_t)(fl + 1u);
+                        path_cnt++;
+                        p += fl + 1u;
+                    }
+                    status = (path_cnt > 0u) ? TFILE_RES_OK : TFILE_RES_CANCEL;
+                } else {
+                    uint32_t entry_len = (uint32_t)first_len + 1u;
+                    if (entry_len <= TFILE_MAX_RES_BYTES) {
+                        m_copy(out_buf, file_buf, entry_len);
+                        out_len  = entry_len;
+                        path_cnt = 1u;
+                        status   = TFILE_RES_OK;
+                    } else {
+                        status = TFILE_RES_ERR;
+                    }
+                }
+            } else {
+                DWORD cderr = CommDlgExtendedError();
+                status = (cderr != 0u && !g_fp_cancelled) ? TFILE_RES_ERR : TFILE_RES_CANCEL;
+            }
+        }
+    }
+
+    EnterCriticalSection(&g_fp_cs);
+    if (g_fp_cancelled) {
+        status   = TFILE_RES_CANCEL;
+        path_cnt = 0u;
+        out_len  = 0u;
+    }
+    if (g_fp_active_req == job->hdr.req_id) {
+        g_fp_active_req  = 0u;
+        g_fp_active_hwnd = NULL;
+        g_fp_cancelled   = 0;
+    }
+    LeaveCriticalSection(&g_fp_cs);
+
+    fp_send_result(job->hdr.req_id, status, path_cnt, out_buf, out_len);
+
+    if (file_buf) HeapFree(GetProcessHeap(), 0, file_buf);
+    if (out_buf)  HeapFree(GetProcessHeap(), 0, out_buf);
+    HeapFree(GetProcessHeap(), 0, job);
+    return 0;
+}
+
+static void tray_handle_file_pick_req(const uint8_t *buf, uint32_t len) {
+    const tray_file_pick_req_t *req;
+    file_pick_job_t *job;
+    uint32_t flen;
+    HANDLE hthr;
+    DWORD tid = 0;
+
+    if (len < sizeof(tray_file_pick_req_t)) return;
+    req = (const tray_file_pick_req_t *)buf;
+
+    EnterCriticalSection(&g_fp_cs);
+    if (g_fp_active_req != 0u) {
+        LeaveCriticalSection(&g_fp_cs);
+        fp_send_result(req->req_id, TFILE_RES_ERR, 0u, NULL, 0u);
+        return;
+    }
+    g_fp_active_req  = req->req_id;
+    g_fp_active_hwnd = NULL;
+    g_fp_cancelled   = 0;
+    LeaveCriticalSection(&g_fp_cs);
+
+    job = (file_pick_job_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(file_pick_job_t));
+    if (!job) {
+        EnterCriticalSection(&g_fp_cs);
+        if (g_fp_active_req == req->req_id) g_fp_active_req = 0u;
+        LeaveCriticalSection(&g_fp_cs);
+        fp_send_result(req->req_id, TFILE_RES_ERR, 0u, NULL, 0u);
+        return;
+    }
+
+    m_copy(&job->hdr, req, sizeof(tray_file_pick_req_t));
+    job->hdr.title[sizeof(job->hdr.title) - 1u]         = '\0';
+    job->hdr.init_dir[sizeof(job->hdr.init_dir) - 1u]   = '\0';
+    job->hdr.init_name[sizeof(job->hdr.init_name) - 1u] = '\0';
+
+    flen = req->filter_len;
+    if (flen > TFILE_MAX_FILTER_BYTES) flen = TFILE_MAX_FILTER_BYTES;
+    if (sizeof(tray_file_pick_req_t) + flen > len) {
+        flen = len - (uint32_t)sizeof(tray_file_pick_req_t);
+    }
+    if (flen > 0u) {
+        m_copy(job->filter_buf, buf + sizeof(tray_file_pick_req_t), flen);
+    }
+    job->hdr.filter_len = (uint16_t)flen;
+    job->filter_buf[flen]      = '\0';
+    job->filter_buf[flen + 1u] = '\0';
+
+    hthr = CreateThread(NULL, 0, fp_worker_proc, job, 0, &tid);
+    if (hthr) {
+        CloseHandle(hthr);
+    } else {
+        EnterCriticalSection(&g_fp_cs);
+        if (g_fp_active_req == req->req_id) g_fp_active_req = 0u;
+        LeaveCriticalSection(&g_fp_cs);
+        HeapFree(GetProcessHeap(), 0, job);
+        fp_send_result(req->req_id, TFILE_RES_ERR, 0u, NULL, 0u);
+    }
+}
+
+static void tray_handle_file_pick_cancel(uint32_t req_id) {
+    EnterCriticalSection(&g_fp_cs);
+    if (g_fp_active_req != 0u && (req_id == 0u || g_fp_active_req == req_id)) {
+        g_fp_cancelled = 1;
+        if (g_fp_active_hwnd && IsWindow(g_fp_active_hwnd)) {
+            PostMessageA(g_fp_active_hwnd, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
+            PostMessageA(g_fp_active_hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    LeaveCriticalSection(&g_fp_cs);
+}
+
 static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
     switch (type) {
         case TMSG_ICON_SET:
@@ -4377,6 +4762,14 @@ static void dispatch_host_msg(uint16_t type, const uint8_t *buf, uint32_t len) {
         case TMSG_POWER_STATE:
             tray_handle_power_state(buf, len);
             break;
+        case TMSG_FILE_PICK_REQ:
+            tray_handle_file_pick_req(buf, len);
+            break;
+        case TMSG_FILE_PICK_CANCEL:
+            if (len >= sizeof(tray_file_pick_cancel_t)) {
+                tray_handle_file_pick_cancel(((const tray_file_pick_cancel_t *)buf)->req_id);
+            }
+            break;
         case TMSG_CLIP_IMG:
             tray_handle_clip_img(buf, len);
             break;
@@ -4431,6 +4824,7 @@ static LRESULT CALLBACK main_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_APP_NETDISC:
             deb_handle_net_disconnect();
             tray_set_power_inhibit(0, 0);
+            tray_handle_file_pick_cancel(0u);
             g_power_sync_valid = 0;
             return 0;
 
@@ -4543,7 +4937,7 @@ static DWORD WINAPI net_thread_proc(LPVOID unused) {
         g_sock = s;
         LeaveCriticalSection(&g_tx_cs);
 
-        hel.version = 7;
+        hel.version = 8;
         hel.flags   = 0;
         send_host_msg(TMSG_HELLO, &hel, sizeof(hel));
         if (g_hwnd) {
@@ -4641,6 +5035,7 @@ void __stdcall WinMainCRTStartup(void) {
     register_service_process();
     g_hinst = GetModuleHandleA(NULL);
     InitializeCriticalSection(&g_tx_cs);
+    InitializeCriticalSection(&g_fp_cs);
     WSAStartup(MAKEWORD(2, 2), &wsa);
     InitCommonControls();
 
@@ -4741,6 +5136,7 @@ void __stdcall WinMainCRTStartup(void) {
         CloseHandle(hThread);
     }
     WSACleanup();
+    DeleteCriticalSection(&g_fp_cs);
     DeleteCriticalSection(&g_tx_cs);
     ExitProcess(0);
 }

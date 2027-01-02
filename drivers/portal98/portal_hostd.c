@@ -4600,11 +4600,19 @@ static void setup_child_env_common(const session_t *s) {
     setenv("DISPLAY", s->disp_str, 1);
     setenv("QT_QPA_PLATFORM", "xcb", 1);
     setenv("QTWEBENGINE_DISABLE_SANDBOX", "1", 1);
-    /* Inter-app launching (#39): route xdg-open, $BROWSER & OpenURI D-Bus into portal-open! */
+    /* Inter-app launching (#39) & native Win98 FileChooser Portal (#76) */
     setenv("BROWSER", "/usr/local/bin/portal-open", 1);
     setenv("XDG_CURRENT_DESKTOP", "Portal98", 1);
     if (access("/run/win98-appliance/portal-dbus.sock", F_OK) == 0) {
         setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/win98-appliance/portal-dbus.sock", 1);
+        /* Route GTK3/GTK4/Firefox/Chromium/Electron file dialogs into Win98 COMDLG32 (#76).
+         * overwrite=0 lets users explicitly opt out with GTK_USE_PORTAL=0 when needed. */
+        setenv("GTK_USE_PORTAL", "1", 0);
+        setenv("GDK_DEBUG", "portals", 0);
+        if (access("/usr/lib/x86_64-linux-gnu/qt6/plugins/platformthemes/libqxdgdesktopportal.so", R_OK) == 0 ||
+            access("/usr/lib/x86_64-linux-gnu/qt5/plugins/platformthemes/libqxdgdesktopportal.so", R_OK) == 0) {
+            setenv("QT_QPA_PLATFORMTHEME", "xdgdesktopportal", 0);
+        }
     }
     apply_nv550_vk_sync_env();
 }
@@ -4801,6 +4809,8 @@ static pid_t launch_linux_app(const session_t *s, const char *app, const char *u
             setenv("COLORTERM", "truecolor", 1);
             setenv("GDK_BACKEND", "x11", 1);
             setenv("GTK_CSD", "0", 1);
+            /* Avoid GTK3 GDK_DEBUG warning noise in interactive terminal subshells */
+            unsetenv("GDK_DEBUG");
             if (access("/usr/share/themes/Win98-Classic/gtk-3.0/gtk.css", R_OK) == 0) {
                 setenv("GTK_THEME", "Win98-Classic", 1);
             }

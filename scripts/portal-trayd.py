@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import struct
@@ -34,6 +35,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 import zlib
 
 # =============================================================================
@@ -75,6 +77,8 @@ TMSG_GUEST_SHUTDOWN = 13
 TMSG_MEDIA_STATE = 14
 TMSG_TIME_SYNC = 15
 TMSG_POWER_STATE = 16
+TMSG_FILE_PICK_REQ = 17
+TMSG_FILE_PICK_CANCEL = 18
 
 TMSG_HELLO = 100
 TMSG_ICON_CLICK = 101
@@ -87,6 +91,7 @@ TMSG_DEB_REQ = 107
 TMSG_MEDIA_REQ = 108
 TMSG_TIME_SET = 109
 TMSG_POWER_SYNC = 110
+TMSG_FILE_PICK_RES = 111
 
 TCLICK_LEFT = 0
 TCLICK_RIGHT = 1
@@ -179,6 +184,25 @@ POWER_STATE_FMT = "<BBH"
 POWER_SYNC_FMT = "<IIBBH"
 assert struct.calcsize(POWER_STATE_FMT) == 4
 assert struct.calcsize(POWER_SYNC_FMT) == 12
+
+# Native Win98 SE XDG FileChooser Portal wire constants (proto v8+)
+TFILE_OP_OPEN = 0
+TFILE_OP_SAVE = 1
+TFILE_OP_DIR = 2
+TFILE_FLAG_MULTIPLE = 0x01
+TFILE_FLAG_OVERWRITE = 0x02
+TFILE_RES_OK = 0
+TFILE_RES_CANCEL = 1
+TFILE_RES_ERR = 2
+TFILE_MAX_FILTER_BYTES = 4096
+TFILE_MAX_RES_BYTES = 32768
+
+FILE_PICK_REQ_FMT = "<IBBH96s260s128s"
+FILE_PICK_CANCEL_FMT = "<I"
+FILE_PICK_RES_FMT = "<IBBHI"
+assert struct.calcsize(FILE_PICK_REQ_FMT) == 492
+assert struct.calcsize(FILE_PICK_CANCEL_FMT) == 4
+assert struct.calcsize(FILE_PICK_RES_FMT) == 12
 
 # Seamless .deb Setup Wizard wire constants (#65 - match tray_proto.h bit-for-bit!)
 TDEB_MAX_SM_FOLDERS = 24
@@ -1537,7 +1561,7 @@ class HostMediaBackend:
     def _resolve_viofs_path(self, base_dir: str, rel_parts: list[str]) -> str:
         cur = base_dir
         for comp in rel_parts:
-            if not comp or comp == ".":
+            if not comp or comp in (".", ".."):
                 continue
             direct = os.path.join(cur, comp)
             if os.path.exists(direct) or not os.path.isdir(cur):
@@ -1564,6 +1588,121 @@ class HostMediaBackend:
             cur = os.path.join(cur, found)
         return cur
 
+    @classmethod
+    def _linux_name_to_win98(cls, name: str) -> str:
+        """Mirror viofs9.c lossless UTF-8 -> CP1252 ~uXXXXXXXX_ aliasing for host->Win98 paths."""
+        if name in ("", ".", ".."):
+            return name
+        raw = os.fsencode(name)
+        safe = True
+        try:
+            dec = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            dec = ""
+            safe = False
+        reserved = {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        }
+        if safe:
+            base_u = dec.split(".", 1)[0].upper()
+            if (len(raw) > 220 or dec.endswith(".") or dec.endswith(" ")
+                    or base_u in reserved
+                    or (len(dec) >= 2 and dec[0] == "~" and dec[1] in ("u", "U"))):
+                safe = False
+            if safe:
+                for ch in dec:
+                    cp = ord(ch)
+                    if cp < 0x20 or cp == 0x7F or ch in '<>:"/\\|?*':
+                        safe = False
+                        break
+                    if cp > 0xFF:
+                        try:
+                            ch.encode("cp1252")
+                        except UnicodeEncodeError:
+                            safe = False
+                            break
+        if safe:
+            return dec
+        h = cls._fnv1a_32(raw)
+        dot = raw.rfind(b".")
+        if dot <= 0 or dot == len(raw) - 1:
+            dot = len(raw)
+        has_ext = False
+        if dot < len(raw) and (len(raw) - dot - 1) <= 12:
+            ext_b = raw[dot + 1:]
+            if all((65 <= c <= 90) or (97 <= c <= 122) or (48 <= c <= 57) or c in (45, 95) for c in ext_b):
+                has_ext = True
+        pfx = []
+        for c in raw[:dot]:
+            if len(pfx) >= 16:
+                break
+            if (65 <= c <= 90) or (97 <= c <= 122) or (48 <= c <= 57) or c in (45, 95):
+                pfx.append(chr(c))
+        pfx_s = "".join(pfx) or "file"
+        ext_s = ("." + raw[dot + 1:].decode("ascii")) if has_ext else ""
+        return f"~u{h:08x}_{pfx_s}{ext_s}"
+
+    def host_path_to_win98(self, host_path: str) -> str:
+        """Map a Linux host directory/file path to a Win98 drive path (M:..Z:, C:, or L:)."""
+        raw = (host_path or "").strip()
+        if not raw:
+            return "L:\\"
+        if raw.startswith("file://"):
+            import urllib.parse
+            raw = urllib.parse.unquote(urllib.parse.urlparse(raw).path)
+        if not raw.startswith("/"):
+            return "L:\\"
+        norm = os.path.normpath(raw)
+        real = os.path.realpath(norm) if os.path.exists(norm) else norm
+
+        # 1. Longest-prefix match against mounted opt-in host & network drives (M:..Z:, E:..K:)
+        best_ltr = ""
+        best_mp = ""
+        hmap = self.load_host_drives_map()
+        for ltr, rec in hmap.items():
+            if not isinstance(rec, dict) or not ltr or len(ltr) != 1:
+                continue
+            mp = str(rec.get("mountpoint") or "").strip()
+            if not mp:
+                continue
+            mp_n = os.path.normpath(mp)
+            for cand in (real, norm):
+                if (cand == mp_n or cand.startswith(mp_n + "/")) and len(mp_n) > len(best_mp):
+                    best_ltr = ltr.upper()
+                    best_mp = mp_n
+        if best_ltr and best_mp:
+            rel = os.path.relpath(real if (real == best_mp or real.startswith(best_mp + "/")) else norm, best_mp)
+            if rel in (".", ""):
+                return f"{best_ltr}:\\"
+            parts = [self._linux_name_to_win98(p) for p in rel.split("/") if p and p not in (".", "..")]
+            return f"{best_ltr}:\\" + "\\".join(parts)
+
+        # 2. C:\ via win98-fuse (/mnt/win98/C)
+        c_n = os.path.normpath(self.c_mount)
+        if c_n and (norm == c_n or norm.startswith(c_n + "/")):
+            rel = os.path.relpath(norm, c_n)
+            if rel in (".", ""):
+                return "C:\\"
+            parts = [p for p in rel.split("/") if p and p not in (".", "..")]
+            return "C:\\" + "\\".join(parts)
+
+        # 3. L:\ via virtio-9p ($WIN98_DATA_DIR / $HOME)
+        d_n = os.path.normpath(self.data_dir)
+        for cand in (real, norm):
+            if d_n and (cand == d_n or cand.startswith(d_n + "/")):
+                rel = os.path.relpath(cand, d_n)
+                if rel in (".", ""):
+                    return "L:\\"
+                first = rel.split("/", 1)[0]
+                if first.startswith("."):
+                    return "L:\\"
+                parts = [self._linux_name_to_win98(p) for p in rel.split("/") if p and p not in (".", "..")]
+                return "L:\\" + "\\".join(parts)
+
+        return "L:\\"
+
     def resolve_win98_path(self, raw: str) -> str:
         s = (raw or "").strip()
         if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
@@ -1575,8 +1714,8 @@ class HostMediaBackend:
         sl = s.lower().replace("/", "\\")
         if sl.startswith("c:\\") or sl == "c:":
             rest = s[3:] if len(s) > 3 else ""
-            parts = [p for p in rest.replace("\\", "/").split("/") if p]
-            return os.path.join(self.c_mount, *parts) if parts else self.c_mount
+            parts = [p for p in rest.replace("\\", "/").split("/") if p and p not in (".", "..")]
+            return self._resolve_viofs_path(self.c_mount, parts) if parts else self.c_mount
         if sl.startswith("l:\\") or sl == "l:":
             rest = s[3:] if len(s) > 3 else ""
             parts = [p for p in rest.replace("\\", "/").split("/") if p]
@@ -3705,6 +3844,11 @@ class PortalTrayDaemon:
         self.fg_seq = 1
         self.fg_waiters: dict[int, tuple[threading.Event, dict]] = {}
 
+        # Native Win98 SE XDG FileChooser Portal RPC waiters (proto v8+)
+        self.fp_lock = threading.Lock()
+        self.fp_seq = 1
+        self.fp_waiters: dict[int, tuple[threading.Event, dict]] = {}
+
         # Seamless .deb Setup Wizard sessions (#65)
         self._deb_lock = threading.Lock()
         self._deb_seq = 1
@@ -5829,6 +5973,26 @@ class PortalTrayDaemon:
                     self.power.force_monitor_on()
                 self.sync_power_all()
             threading.Thread(target=_do_pwr_sync, daemon=True).start()
+        elif mtype == TMSG_FILE_PICK_RES and len(payload) >= 12:
+            rid, status, _, pcnt, dlen = struct.unpack(FILE_PICK_RES_FMT, payload[:12])
+            raw_paths = payload[12:12 + min(dlen, len(payload) - 12)]
+            win_paths = [
+                p.decode("cp1252", errors="replace").strip()
+                for p in raw_paths.split(b"\x00")
+                if p
+            ][:pcnt]
+            host_paths: list[str] = []
+            for wp in win_paths:
+                hp = self.media.resolve_win98_path(wp)
+                if hp:
+                    host_paths.append(hp)
+            with self.fp_lock:
+                waiter = self.fp_waiters.get(rid)
+            if waiter:
+                ev, res_box = waiter
+                res_box["status"] = status if (status != TFILE_RES_OK or host_paths) else TFILE_RES_ERR
+                res_box["paths"] = host_paths
+                ev.set()
 
     # -------------------------------------------------------------------------
     # TCP Server Thread (127.0.0.1:9900) & Unix Control Socket Thread
@@ -5883,6 +6047,11 @@ class PortalTrayDaemon:
             with self.conn_lock:
                 if self._conn_gen == gen and self.client_sock is cli:
                     self.client_sock = None
+            with self.fp_lock:
+                for ev, res_box in list(self.fp_waiters.values()):
+                    res_box.setdefault("status", TFILE_RES_ERR)
+                    res_box.setdefault("paths", [])
+                    ev.set()
 
     def tcp_server_loop(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -6040,6 +6209,134 @@ class PortalTrayDaemon:
         except OSError:
             return False
 
+    @staticmethod
+    def build_win32_filter_blob(filters: list) -> bytes:
+        """Convert [(label, '*.png;*.jpg'), ...] into Win32 double-NUL CP1252 filter bytes."""
+        chunks: list[bytes] = []
+        has_all = False
+        if isinstance(filters, list):
+            for item in filters:
+                if not isinstance(item, (list, tuple)) or len(item) < 2:
+                    continue
+                lbl = str(item[0] or "").replace("\x00", "").strip()[:80]
+                pat = str(item[1] or "").replace("\x00", "").strip()[:240]
+                if not pat:
+                    continue
+                if not lbl:
+                    lbl = f"Files ({pat})"
+                if pat in ("*.*", "*"):
+                    pat = "*.*"
+                    has_all = True
+                entry = lbl.encode("cp1252", errors="replace") + b"\x00" + pat.encode("cp1252", errors="replace") + b"\x00"
+                if sum(len(c) for c in chunks) + len(entry) + 32 > TFILE_MAX_FILTER_BYTES:
+                    break
+                chunks.append(entry)
+        if not has_all:
+            chunks.append(b"All Files (*.*)\x00*.*\x00")
+        chunks.append(b"\x00")
+        blob = b"".join(chunks)
+        if len(blob) > TFILE_MAX_FILTER_BYTES:
+            blob = b"All Files (*.*)\x00*.*\x00\x00"
+        return blob
+
+    def request_win98_file_pick(
+        self,
+        op: int,
+        title: str,
+        init_dir_host: str,
+        init_name: str,
+        filters: list,
+        multiple: bool = False,
+        overwrite: bool = True,
+        peer_sock: socket.socket | None = None,
+        timeout: float = 900.0,
+    ) -> tuple[int, list[str]]:
+        with self.conn_lock:
+            if not self.client_sock or self.client_proto_ver < 8:
+                return TFILE_RES_ERR, []
+
+        win_dir = self.media.host_path_to_win98(init_dir_host)
+        fblob = self.build_win32_filter_blob(filters)
+        flags = 0
+        if multiple and op == TFILE_OP_OPEN:
+            flags |= TFILE_FLAG_MULTIPLE
+        if overwrite and op == TFILE_OP_SAVE:
+            flags |= TFILE_FLAG_OVERWRITE
+
+        ev = threading.Event()
+        res_box: dict = {}
+        with self.fp_lock:
+            rid = self.fp_seq
+            self.fp_seq = (self.fp_seq + 1) & 0xFFFFFFFF
+            if self.fp_seq == 0:
+                self.fp_seq = 1
+            self.fp_waiters[rid] = (ev, res_box)
+
+        try:
+            pkt = struct.pack(
+                FILE_PICK_REQ_FMT,
+                rid,
+                int(op) & 0xFF,
+                flags & 0xFF,
+                len(fblob),
+                cp1252_fixed(title or "", 96),
+                cp1252_fixed(win_dir or "L:\\", 260),
+                cp1252_fixed(init_name or "", 128),
+            ) + fblob
+            self.send_msg(TMSG_FILE_PICK_REQ, pkt)
+
+            deadline = time.monotonic() + timeout
+            while not ev.is_set():
+                if time.monotonic() >= deadline:
+                    self.send_msg(TMSG_FILE_PICK_CANCEL, struct.pack(FILE_PICK_CANCEL_FMT, rid))
+                    return TFILE_RES_CANCEL, []
+                if peer_sock is not None:
+                    try:
+                        rlist, _, _ = select.select([peer_sock], [], [], 0.2)
+                        if rlist:
+                            peek = peer_sock.recv(64)
+                            if not peek or b"CANCEL" in peek.upper():
+                                self.send_msg(TMSG_FILE_PICK_CANCEL, struct.pack(FILE_PICK_CANCEL_FMT, rid))
+                                return TFILE_RES_CANCEL, []
+                    except OSError:
+                        self.send_msg(TMSG_FILE_PICK_CANCEL, struct.pack(FILE_PICK_CANCEL_FMT, rid))
+                        return TFILE_RES_CANCEL, []
+                else:
+                    ev.wait(0.2)
+            return int(res_box.get("status", TFILE_RES_ERR)), list(res_box.get("paths") or [])
+        finally:
+            with self.fp_lock:
+                self.fp_waiters.pop(rid, None)
+
+    def _handle_ctrl_file_pick(self, sock: socket.socket, raw_json: str) -> None:
+        try:
+            try:
+                req = json.loads(raw_json)
+            except Exception:
+                sock.sendall(json.dumps({"status": TFILE_RES_ERR, "paths": [], "error": "bad_json"}).encode() + b"\n")
+                return
+            op_s = str(req.get("op", "open")).strip().lower()
+            op = TFILE_OP_SAVE if op_s == "save" else (TFILE_OP_DIR if op_s == "dir" else TFILE_OP_OPEN)
+            status, paths = self.request_win98_file_pick(
+                op=op,
+                title=str(req.get("title") or ""),
+                init_dir_host=str(req.get("init_dir") or ""),
+                init_name=str(req.get("init_name") or ""),
+                filters=req.get("filters") if isinstance(req.get("filters"), list) else [],
+                multiple=bool(req.get("multiple", False)),
+                overwrite=bool(req.get("overwrite", True)),
+                peer_sock=sock,
+            )
+            try:
+                sock.sendall((json.dumps({"status": status, "paths": paths}) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
     def ctrl_sock_loop(self) -> None:
         try:
             os.unlink(CTRL_SOCK)
@@ -6052,12 +6349,30 @@ class PortalTrayDaemon:
         while True:
             try:
                 c, _ = srv.accept()
-                with c:
+                handed_off = False
+                try:
                     c.settimeout(2.0)
                     if not self._peer_allowed(c):
                         c.sendall(b"ERR forbidden\n")
                         continue
-                    line = c.recv(4096).decode("utf-8", errors="replace").strip()
+                    raw = bytearray()
+                    while len(raw) < 16384:
+                        chunk = c.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                        if b"\n" in raw:
+                            break
+                    line = bytes(raw).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+                    if line.startswith("FILE_PICK "):
+                        c.settimeout(None)
+                        threading.Thread(
+                            target=self._handle_ctrl_file_pick,
+                            args=(c, line[10:].strip()),
+                            daemon=True,
+                        ).start()
+                        handed_off = True
+                        continue
                     if line == "STATUS":
                         with self.conn_lock:
                             conn = 1 if self.client_sock else 0
@@ -6184,6 +6499,12 @@ class PortalTrayDaemon:
                             c.sendall(b"OK\n")
                     else:
                         c.sendall(b"ERR unknown\n")
+                finally:
+                    if not handed_off:
+                        try:
+                            c.close()
+                        except OSError:
+                            pass
             except OSError:
                 pass
 
