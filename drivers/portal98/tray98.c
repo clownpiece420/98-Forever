@@ -4383,8 +4383,8 @@ static void CALLBACK fp_deferred_resize(HWND hwnd, UINT uMsg, UINT idEvent, DWOR
         int ch = wr.bottom - wr.top;
         int max_w = (wa.right - wa.left) - 48;
         int max_h = (wa.bottom - wa.top) - 48;
-        int tw = (cw < 560) ? 560 : cw;
-        int th = (ch < 400) ? 400 : ch;
+        int tw = (cw < 460) ? 460 : cw;
+        int th = (ch < 340) ? 340 : ch;
         int x, y;
         if (tw > max_w && max_w > cw) tw = max_w;
         if (th > max_h && max_h > ch) th = max_h;
