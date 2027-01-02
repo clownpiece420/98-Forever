@@ -4287,10 +4287,50 @@ static void tray_sync_power_state(uint8_t extra_flags, int force_send) {
 /* ==========================================================================
  * Native Windows 98 SE XDG FileChooser Portal Worker (proto v8+)
  * ========================================================================== */
+#ifndef OFN_ENABLESIZING
+#define OFN_ENABLESIZING 0x00800000u
+#endif
+
 static CRITICAL_SECTION g_fp_cs;
 static uint32_t         g_fp_active_req  = 0u;
 static HWND             g_fp_active_hwnd = NULL;
 static int              g_fp_cancelled   = 0;
+
+/* Register Win98 SE's native Thumbnail View ({8BEBB290-52D0-11d0-B7F4-00C04FD706EC})
+ * globally for all folders so right-click -> View -> Thumbnails works everywhere
+ * in Explorer and inside GetOpenFileNameA / GetSaveFileNameA without per-folder
+ * desktop.ini files. */
+static void fp_reg_set_sz(HKEY hk, const char *name, const char *val) {
+    DWORD len = (DWORD)s_len(val);
+    RegSetValueExA(hk, name, 0, REG_SZ, (const BYTE *)val, len + 1u);
+}
+
+static void fp_enable_win98_thumbnails(void) {
+    static const char kThumbGuid[] = "{8BEBB290-52D0-11d0-B7F4-00C04FD706EC}";
+    HKEY hk = NULL;
+    DWORD attr = 0x60000000u;
+
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\ExtShellViews\\{8BEBB290-52D0-11d0-B7F4-00C04FD706EC}",
+            0, NULL, 0, KEY_WRITE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        fp_reg_set_sz(hk, "MenuName",    "T&humbnails");
+        fp_reg_set_sz(hk, "HelpText",    "Displays items using thumbnail view.");
+        fp_reg_set_sz(hk, "TooltipText", "Thumbnails");
+        RegCloseKey(hk);
+    }
+    if (RegCreateKeyExA(HKEY_CLASSES_ROOT,
+            "Folder\\shellex\\ExtShellFolderViews\\{8BEBB290-52D0-11d0-B7F4-00C04FD706EC}",
+            0, NULL, 0, KEY_WRITE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        RegSetValueExA(hk, "Attributes", 0, REG_DWORD, (const BYTE *)&attr, sizeof(attr));
+        RegCloseKey(hk);
+    }
+    if (RegCreateKeyExA(HKEY_CLASSES_ROOT,
+            "Folder\\shellex\\ExtShellFolderViews\\{8BEBB290-52D0-11d0-B7F4-00C04FD706EC}\\ISV",
+            0, NULL, 0, KEY_WRITE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        fp_reg_set_sz(hk, NULL, kThumbGuid);
+        RegCloseKey(hk);
+    }
+}
 
 typedef struct file_pick_job {
     tray_file_pick_req_t hdr;
@@ -4335,7 +4375,25 @@ static UINT CALLBACK fp_ofn_hook(HWND hdlg, UINT msg, WPARAM wp, LPARAM lp) {
         const NMHDR *nh = (const NMHDR *)lp;
         if (nh && nh->code == CDN_INITDONE) {
             HWND top = GetParent(hdlg);
+            RECT wr, wa;
             if (!top) top = hdlg;
+            /* Give OFN_ENABLESIZING dialogs a comfortable default size (~560x400)
+             * so native 96x96 Thumbnails and long filenames fit cleanly without
+             * having to drag the gripper every time. */
+            if (GetWindowRect(top, &wr) && SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
+                int cw = wr.right - wr.left;
+                int ch = wr.bottom - wr.top;
+                int max_w = (wa.right - wa.left) - 48;
+                int max_h = (wa.bottom - wa.top) - 48;
+                int tw = (cw < 560) ? 560 : cw;
+                int th = (ch < 400) ? 400 : ch;
+                if (tw > max_w && max_w > cw) tw = max_w;
+                if (th > max_h && max_h > ch) th = max_h;
+                if (tw != cw || th != ch) {
+                    SetWindowPos(top, NULL, 0, 0, tw, th,
+                                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
             EnterCriticalSection(&g_fp_cs);
             g_fp_active_hwnd = top;
             if (g_fp_cancelled) {
@@ -4520,15 +4578,16 @@ static DWORD WINAPI fp_worker_proc(LPVOID lp) {
             if (def_ext[0]) ofn.lpstrDefExt = def_ext;
 
             if (job->hdr.op == TFILE_OP_SAVE) {
-                ofn.Flags = OFN_EXPLORER | OFN_ENABLEHOOK | OFN_PATHMUSTEXIST |
-                            OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+                ofn.Flags = OFN_EXPLORER | OFN_ENABLESIZING | OFN_ENABLEHOOK |
+                            OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
                 if (job->hdr.flags & TFILE_FLAG_OVERWRITE) {
                     ofn.Flags |= OFN_OVERWRITEPROMPT;
                 }
                 ok = GetSaveFileNameA(&ofn);
             } else {
-                ofn.Flags = OFN_EXPLORER | OFN_ENABLEHOOK | OFN_FILEMUSTEXIST |
-                            OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+                ofn.Flags = OFN_EXPLORER | OFN_ENABLESIZING | OFN_ENABLEHOOK |
+                            OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
+                            OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
                 if (job->hdr.flags & TFILE_FLAG_MULTIPLE) {
                     ofn.Flags |= OFN_ALLOWMULTISELECT;
                 }
@@ -5033,6 +5092,7 @@ void __stdcall WinMainCRTStartup(void) {
     }
 
     register_service_process();
+    fp_enable_win98_thumbnails();
     g_hinst = GetModuleHandleA(NULL);
     InitializeCriticalSection(&g_tx_cs);
     InitializeCriticalSection(&g_fp_cs);
