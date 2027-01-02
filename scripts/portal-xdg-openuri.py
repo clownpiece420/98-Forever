@@ -171,6 +171,15 @@ GIO_LIB.g_dbus_connection_emit_signal.restype = c_int
 GIO_LIB.g_dbus_connection_flush_sync.argtypes = [c_void_p, c_void_p, c_void_p]
 GIO_LIB.g_dbus_connection_flush_sync.restype = c_int
 
+SIGNAL_CB = ctypes.CFUNCTYPE(
+    None, c_void_p, c_char_p, c_char_p, c_char_p, c_char_p, c_void_p, c_void_p
+)
+GIO_LIB.g_dbus_connection_signal_subscribe.argtypes = [
+    c_void_p, c_char_p, c_char_p, c_char_p, c_char_p, c_char_p, c_uint,
+    SIGNAL_CB, c_void_p, c_void_p,
+]
+GIO_LIB.g_dbus_connection_signal_subscribe.restype = c_uint
+
 METHOD_CB = ctypes.CFUNCTYPE(
     None, c_void_p, c_char_p, c_char_p, c_char_p, c_char_p, c_void_p, c_void_p, c_void_p
 )
@@ -559,33 +568,64 @@ def spawn_portal_open(target: str, reveal: bool = False) -> None:
         pass
 
 
+def cancel_active_request(hp: str) -> None:
+    sock_to_cancel = None
+    reg_id = 0
+    conn = None
+    with REQ_LOCK:
+        entry = ACTIVE_REQUESTS.pop(hp, None)
+        if entry:
+            entry["closed"] = True
+            sock_to_cancel = entry.get("sock")
+            reg_id = entry.get("reg_id", 0)
+            conn = entry.get("conn")
+    if sock_to_cancel is not None:
+        try:
+            sock_to_cancel.sendall(b"CANCEL\n")
+        except OSError:
+            pass
+        try:
+            sock_to_cancel.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    if reg_id and conn:
+        try:
+            GIO_LIB.g_dbus_connection_unregister_object(conn, reg_id)
+        except Exception:
+            pass
+
+
+@SIGNAL_CB
+def on_name_owner_changed(conn, sender_name, obj_path, iface_name, signal_name, params, user_data):
+    if not params or GLIB_LIB.g_variant_n_children(params) < 3:
+        return
+    v_name = GLIB_LIB.g_variant_get_child_value(params, 0)
+    v_new = GLIB_LIB.g_variant_get_child_value(params, 2)
+    try:
+        nb = GLIB_LIB.g_variant_get_string(v_name, None)
+        newb = GLIB_LIB.g_variant_get_string(v_new, None)
+        name = nb.decode("utf-8", errors="ignore") if nb else ""
+        new_owner = newb.decode("utf-8", errors="ignore") if newb else ""
+    finally:
+        GLIB_LIB.g_variant_unref(v_name)
+        GLIB_LIB.g_variant_unref(v_new)
+    if new_owner or not name:
+        return
+    with REQ_LOCK:
+        dead_handles = [
+            hp for hp, ent in ACTIVE_REQUESTS.items()
+            if ent.get("sender") == name
+        ]
+    for hp in dead_handles:
+        cancel_active_request(hp)
+
+
 @METHOD_CB
 def on_request_method(conn, sender, obj_path, iface_name, method_name, params, invocation, user_data):
     m = method_name.decode("utf-8", errors="ignore") if method_name else ""
     hp = obj_path.decode("utf-8", errors="ignore") if obj_path else ""
     if m == "Close":
-        sock_to_cancel = None
-        reg_id = 0
-        with REQ_LOCK:
-            entry = ACTIVE_REQUESTS.pop(hp, None)
-            if entry:
-                entry["closed"] = True
-                sock_to_cancel = entry.get("sock")
-                reg_id = entry.get("reg_id", 0)
-        if sock_to_cancel is not None:
-            try:
-                sock_to_cancel.sendall(b"CANCEL\n")
-            except OSError:
-                pass
-            try:
-                sock_to_cancel.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        if reg_id:
-            try:
-                GIO_LIB.g_dbus_connection_unregister_object(conn, reg_id)
-            except Exception:
-                pass
+        cancel_active_request(hp)
     GIO_LIB.g_dbus_method_invocation_return_value(invocation, None)
 
 
@@ -682,6 +722,7 @@ def on_filechooser_method(conn, sender, obj_path, iface_name, method_name, param
         ACTIVE_REQUESTS[handle_path] = {
             "reg_id": reg_id,
             "conn": conn,
+            "sender": snd,
             "sock": None,
             "closed": False,
         }
@@ -757,6 +798,18 @@ def on_bus_acquired(conn, name, user_data):
     GIO_LIB.g_dbus_connection_register_object(
         conn, b"/org/freedesktop/portal/desktop", FILECHOOSER_IFACE,
         ctypes.byref(FILECHOOSER_VTABLE), None, None, None
+    )
+    GIO_LIB.g_dbus_connection_signal_subscribe(
+        conn,
+        b"org.freedesktop.DBus",
+        b"org.freedesktop.DBus",
+        b"NameOwnerChanged",
+        b"/org/freedesktop/DBus",
+        None,
+        0,
+        on_name_owner_changed,
+        None,
+        None,
     )
 
 
